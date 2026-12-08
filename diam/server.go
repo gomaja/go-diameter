@@ -213,6 +213,11 @@ type conn struct {
 	mu           sync.Mutex // guards the following
 	closeNotifyc chan struct{}
 	clientGone   bool
+
+	// Guarded by owner.mu; scoped to this generation so a retired scope
+	// cannot defer or swallow write-failure closure on a renewed generation.
+	deferWriteClose   int
+	writeClosePending bool
 }
 
 func (c *conn) closeNotify() <-chan struct{} {
@@ -619,6 +624,7 @@ func (c *conn) dictionary() *dict.Parser {
 // It implements the Conn and CloseNotifier interfaces.
 type response struct {
 	transport.Signal
+	transport.WriteCloseDefer
 	conn     *conn           // socket, reader and writer
 	xmu      sync.Mutex      // guards ctx
 	ctx      context.Context // context for this Conn
@@ -630,38 +636,43 @@ func (w *response) Write(b []byte) (int, error) {
 	if err := w.lockWriteRequest(b); err != nil {
 		return 0, err
 	}
-	defer w.unlockWrite()
-	return w.writeLocked(b, 0, false)
+	n, err, closeConn := w.writeLocked(b, 0, false)
+	w.unlockWrite()
+	if closeConn {
+		w.Close()
+	}
+	return n, err
 }
 
 // writeLocked writes a complete frame while owning the physical write gate.
 // bufio caches transport failures: no later frame may follow a partial prefix
 // on a byte stream (RFC 6733 §3).
-func (w *response) writeLocked(b []byte, stream uint, explicitStream bool) (int, error) {
+func (w *response) writeLocked(b []byte, stream uint, explicitStream bool) (int, error, bool) {
 	if w.conn.server.WriteTimeout > 0 {
 		if err := w.conn.rwc.SetWriteDeadline(time.Now().Add(w.conn.server.WriteTimeout)); err != nil {
-			return 0, err
+			return 0, err, false
 		}
 	}
 	// Deadline setup can race with retirement's interrupt deadline.
 	if err := w.writeError(); err != nil {
-		return 0, err
+		return 0, err, false
 	}
 	if msc, ok := w.conn.rwc.(MultistreamConn); ok {
 		if explicitStream {
-			return msc.WriteStream(b, stream)
+			n, err := msc.WriteStream(b, stream)
+			return n, err, false
 		}
-		return msc.Write(b)
+		n, err := msc.Write(b)
+		return n, err, false
 	}
 	n, err := w.conn.buf.Write(b)
 	if err == nil {
 		err = w.conn.buf.Flush()
 	}
 	if err != nil {
-		w.conn.owner.writeFailed.Store(true)
-		return 0, err
+		return 0, err, w.conn.recordByteStreamWriteFailure()
 	}
-	return n, nil
+	return n, nil, false
 }
 
 // WriteStream of MultistreamWriter interface.
@@ -669,8 +680,12 @@ func (w *response) WriteStream(b []byte, stream uint) (int, error) {
 	if err := w.lockWriteRequest(b); err != nil {
 		return 0, err
 	}
-	defer w.unlockWrite()
-	return w.writeLocked(b, stream, true)
+	n, err, closeConn := w.writeLocked(b, stream, true)
+	w.unlockWrite()
+	if closeConn {
+		w.Close()
+	}
+	return n, err
 }
 
 // CurrentWriterStream of MultistreamWriter interface
@@ -1040,10 +1055,16 @@ type Server struct {
 	// Handler invokes message handlers; nil uses DefaultServeMux. Set it before
 	// serving or dialing starts and do not replace it while Server is in use.
 	// Each connection captures one root for dispatch and protocol notification.
-	Handler      Handler
-	Dict         *dict.Parser  // Selected parser; nil uses the shared, initially base-only dict.Default
-	ReadTimeout  time.Duration // maximum duration before timing out read of the request
-	WriteTimeout time.Duration // maximum duration before timing out write of the response
+	Handler     Handler
+	Dict        *dict.Parser  // Selected parser; nil uses the shared, initially base-only dict.Default
+	ReadTimeout time.Duration // maximum duration before timing out read of the request
+	// WriteTimeout is the maximum duration before timing out a write. On
+	// byte-stream transports (TCP and TLS), a failed write closes the
+	// connection because a partial frame may already be on the wire and the
+	// buffered writer cannot be reused (RFC 6733 §3). On SCTP
+	// (MultistreamConn), each send is a complete message so a per-message
+	// write error is returned without closing the association.
+	WriteTimeout time.Duration
 	// TLSHandshakeTimeout limits the TLS handshake of connections accepted by
 	// Serve; dialed connections are not affected. Zero defaults to 10 seconds;
 	// a negative value disables the handshake deadline. Positive ReadTimeout

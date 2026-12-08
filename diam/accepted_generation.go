@@ -51,7 +51,11 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 		c.accepted = old.accepted
 		c.tlsState = old.tlsState
 	}
-	c.writer = &response{conn: c, Signal: transport.Signal(c.readDone)}
+	c.writer = &response{
+		conn:            c,
+		Signal:          transport.Signal(c.readDone),
+		WriteCloseDefer: transport.NewWriteCloseDefer(c.enterDeferWriteClose, c.exitDeferWriteClose),
+	}
 	if _, multi := p.rwc.(MultistreamConn); !multi {
 		if p.reader == nil {
 			p.sr = &c.sr
@@ -69,6 +73,42 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 
 func (p *physicalConn) close() error {
 	return p.closePhysical(true)
+}
+
+func (c *conn) enterDeferWriteClose() {
+	p := c.owner
+	p.mu.Lock()
+	c.deferWriteClose++
+	p.mu.Unlock()
+}
+
+func (c *conn) exitDeferWriteClose() {
+	p := c.owner
+	p.mu.Lock()
+	c.deferWriteClose--
+	closeNow := c.deferWriteClose == 0 && c.writeClosePending
+	if closeNow {
+		c.writeClosePending = false
+	}
+	p.mu.Unlock()
+	if closeNow {
+		c.writer.Close()
+	}
+}
+
+func (c *conn) recordByteStreamWriteFailure() (closeNow bool) {
+	p := c.owner
+	p.writeFailed.Store(true)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.current != c || c.retirement.Load() != 0 || p.closed {
+		return false
+	}
+	if c.deferWriteClose > 0 {
+		c.writeClosePending = true
+		return false
+	}
+	return true
 }
 
 // Transport loss does not publish Closed before callbacks for

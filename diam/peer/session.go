@@ -11,8 +11,23 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
+
+func deferWriteClose(c diam.Conn) transport.WriteCloseGuard {
+	for c != nil {
+		if guard, ok := transport.DeferWriteClose(c); ok {
+			return guard
+		}
+		if n, ok := c.(interface{ Unwrap() diam.Conn }); ok {
+			c = n.Unwrap()
+		} else {
+			return transport.WriteCloseGuard{}
+		}
+	}
+	return transport.WriteCloseGuard{}
+}
 
 var errQueueFull = errors.New("peer: queue full")
 
@@ -374,6 +389,8 @@ func (s *session) writeOne(w writeRequest) bool {
 		}
 		return true
 	}
+	writeCloseGuard := deferWriteClose(s.c)
+	defer writeCloseGuard.Release()
 	n, err := w.msg.WriteTo(s.c)
 	if err == nil && w.required && n != int64(w.msg.Len()) {
 		err = io.ErrShortWrite

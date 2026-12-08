@@ -499,6 +499,8 @@ func (s *session) writeProtocol(w writeRequest) bool {
 	if s.isRetired() || s.c.Closed() || probe && s.closing.Load() || !s.leaseAllowsWrite(w) {
 		stage, err = protocol.SkippedStage, diam.ErrConnectionRetired
 	} else {
+		writeCloseGuard := deferWriteClose(s.c)
+		defer writeCloseGuard.Release()
 		n, err = w.msg.WriteTo(s.c)
 		if n == 0 && (errors.Is(err, diam.ErrConnectionClosing) || errors.Is(err, diam.ErrConnectionRetired) || errors.Is(err, diam.ErrRequestCompleted)) {
 			stage = protocol.SkippedStage

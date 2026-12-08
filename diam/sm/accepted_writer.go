@@ -9,6 +9,7 @@ import (
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
 
 func (s *acceptedHandshake) send(e protocol.Effect, source protocol.Input, observer *acceptedObservation) {
@@ -26,6 +27,8 @@ func (s *acceptedHandshake) send(e protocol.Effect, source protocol.Input, obser
 	}
 	probe := m.Header.CommandCode == diam.DeviceWatchdog && m.Header.CommandFlags&diam.RequestFlag != 0
 	tracked := probe || s.client != nil && m.Header.CommandCode == diam.CapabilitiesExchange && m.Header.CommandFlags&diam.RequestFlag != 0
+	var writeCloseGuard transport.WriteCloseGuard
+	defer writeCloseGuard.Release()
 	var w *acceptedWatchdog
 	if probe {
 		observer.wait()
@@ -75,12 +78,15 @@ func (s *acceptedHandshake) send(e protocol.Effect, source protocol.Input, obser
 	var err error
 	if skipped {
 		err = diam.ErrConnectionClosing
-	} else if probe {
-		var count int
-		count, err = m.WriteToStream(s.conn, s.policy.stream)
-		n = int64(count)
 	} else {
-		n, err = m.WriteTo(s.conn)
+		writeCloseGuard = deferWriteClose(s.conn)
+		if probe {
+			var count int
+			count, err = m.WriteToStream(s.conn, s.policy.stream)
+			n = int64(count)
+		} else {
+			n, err = m.WriteTo(s.conn)
+		}
 	}
 	if err == nil && n != int64(m.Len()) {
 		err = io.ErrShortWrite
