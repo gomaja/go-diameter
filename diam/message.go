@@ -22,17 +22,9 @@ import (
 // MessageBufferLength is the default buffer length for Diameter messages.
 var MessageBufferLength = 1 << 10
 
+// unknownCommandAVPCap is the AVP slice capacity preallocated when a received
+// message's command is absent from the dictionary and has no rule list.
 const unknownCommandAVPCap = 32
-
-var unknownCommand = &dict.Command{
-	Name: "Unknown",
-	Request: dict.CommandRule{
-		Rule: make([]*dict.Rule, unknownCommandAVPCap),
-	},
-	Answer: dict.CommandRule{
-		Rule: make([]*dict.Rule, unknownCommandAVPCap),
-	},
-}
 
 // Message represents a Diameter message.
 type Message struct {
@@ -254,7 +246,7 @@ func (m *Message) readHeader(r io.Reader, buf *bytes.Buffer, dictionary *dict.Sn
 	if err != nil {
 		// Preserve messages for commands/applications not loaded in the
 		// dictionary, so handlers can return RFC 6733 §7.1.3 protocol errors.
-		cmd = unknownCommand
+		return nil, stream, nil
 	}
 	return cmd, stream, nil
 }
@@ -287,7 +279,12 @@ func (m *Message) readBody(r io.Reader, buf *bytes.Buffer, cmd *dict.Command, st
 	return nil
 }
 
+// maxAVPsFor returns the AVP capacity to preallocate for cmd, or
+// unknownCommandAVPCap when cmd is nil (command absent from the dictionary).
 func (m *Message) maxAVPsFor(cmd *dict.Command) int {
+	if cmd == nil {
+		return unknownCommandAVPCap
+	}
 	if m.Header.CommandFlags&RequestFlag == RequestFlag {
 		return len(cmd.Request.Rule)
 	}
