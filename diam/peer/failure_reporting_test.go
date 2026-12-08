@@ -331,7 +331,7 @@ func TestActorFailureStopsTransitionPublication(t *testing.T) {
 			} else {
 				a.step(tc.trigger, s, s.cerRequest)
 			}
-			assertFailureEvents(t, a, []PeerState{Closed, Closed}, []WatchdogState{WatchdogInitial, WatchdogInitial}, []string{"", "send CEA"})
+			assertFailureEvents(t, a, []PeerState{Closed, WaitConnAckElect, Closed}, []WatchdogState{WatchdogInitial, WatchdogInitial, WatchdogInitial}, []string{"", "", "send CEA"})
 		})
 	}
 	t.Run("reopen watchdog", func(t *testing.T) {

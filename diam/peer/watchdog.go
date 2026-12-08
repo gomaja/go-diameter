@@ -89,9 +89,7 @@ func (a *actor) reconnectTick() {
 		a.scheduleReconnect()
 		return
 	}
-	a.setState(WaitConnAck, nil)
-	a.arm(a.m.cfg.Timers.Connect)
-	a.dial()
+	a.startDial()
 }
 func (a *actor) publishWatchdog(next WatchdogState, reason error) {
 	if a.publishedWatchdog() == next {

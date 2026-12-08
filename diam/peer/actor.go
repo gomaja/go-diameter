@@ -106,7 +106,17 @@ func (a *actor) publishedWatchdog() WatchdogState {
 }
 func (a *actor) publish(err error) { a.publishHealth(a.publishedWatchdog(), err) }
 func (a *actor) publishHealth(health WatchdogState, err error) {
-	p := PeerSnapshot{Host: a.cfg.Host, State: a.state, Generation: a.nextGen, Watchdog: health}
+	prev, hasPrev := a.snapshotValue.Load().(PeerSnapshot)
+	gen := a.nextGen
+	switch {
+	case a.active != nil:
+		gen = a.active.gen
+	case a.state == WaitICEA && a.i != nil:
+		gen = a.i.gen
+	case a.state == WaitConnAck && a.dialing:
+		gen = a.pendingGen
+	}
+	p := PeerSnapshot{Host: a.cfg.Host, State: a.state, Generation: gen, Watchdog: health}
 	p.Eligible = (a.state == IOpen || a.state == ROpen) && health == WatchdogOkay && a.leaseLive() && !a.ownStop
 	if d := a.discovery.Load(); d != nil {
 		p.Dynamic = true
@@ -116,9 +126,6 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		p.Realm = a.meta.OriginRealm
 		p.Applications = append([]uint32(nil), a.meta.Applications...)
 	}
-	if a.active != nil {
-		p.Generation = a.active.gen
-	}
 	a.snapshotValue.Store(p)
 	a.activeSession.Store(a.active)
 	if p.Eligible && p.Dynamic {
@@ -127,7 +134,7 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 	} else if err != nil {
 		a.signalReady(err)
 	}
-	if err != nil || a.state == IOpen || a.state == ROpen || a.state == Closed {
+	if err != nil || !hasPrev || prev.State != a.state || a.state == IOpen || a.state == ROpen || a.state == Closed {
 		a.m.notify(PeerEvent{Peer: p, Reason: err})
 	}
 }
@@ -299,9 +306,7 @@ func (a *actor) handle(e event) {
 		// RFC 6733 §5.4.3: a BUSY or DO_NOT_WANT_TO_TALK_TO_YOU DPR received
 		// before Start also suppresses the first dial.
 		if a.state == Closed && !a.m.isClosing() && !a.suppressReconnect && a.leaseLive() && !a.ownStop {
-			a.setState(WaitConnAck, nil)
-			a.arm(a.m.cfg.Timers.Connect)
-			a.dial()
+			a.startDial()
 		}
 		return
 	}
@@ -326,7 +331,7 @@ func (a *actor) handle(e event) {
 		return
 	}
 }
-func (a *actor) dial() {
+func (a *actor) startDial() {
 	if a.dialing || !a.leaseLive() || a.ownStop {
 		return
 	}
@@ -338,6 +343,10 @@ func (a *actor) dial() {
 	m := a.m
 	ctx, cancel := context.WithTimeout(m.startContext(), m.cfg.Timers.Connect)
 	a.dialCancel = cancel
+	a.arm(m.cfg.Timers.Connect)
+	// Publish Wait-Conn-Ack with the attempt's generation before launching the
+	// dial goroutine so Peers() and OnPeerEvent observe the attempt in order.
+	a.setState(WaitConnAck, nil)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
@@ -606,6 +615,9 @@ func (a *actor) step(ev psmEvent, s *session, msg *diam.Message) {
 		a.stopTimer()
 		if a.i != nil {
 			a.i.runProtocol(protocol.Input{Kind: protocol.Start}, a.i.takeStartup(), a.delivery)
+		}
+		if a.state == Closed {
+			return
 		}
 
 	case iNack:
