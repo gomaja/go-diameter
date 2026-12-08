@@ -153,8 +153,11 @@ func TestPendingRequestOpaqueWriteClosingWire(t *testing.T) {
 				err = <-result
 				if fail {
 					var timeout net.Error
-					if !errors.Is(err, ErrConnectionClosing) && (!errors.As(err, &timeout) || !timeout.Timeout()) {
+					if !errors.Is(err, ErrConnectionClosing) && !errors.Is(err, net.ErrClosed) && (!errors.As(err, &timeout) || !timeout.Timeout()) {
 						t.Errorf("opaque failure=%v", err)
+					}
+					if !c.writer.Closed() {
+						t.Error("failed byte-stream write did not close connection")
 					}
 				} else {
 					if err != nil {
@@ -175,8 +178,8 @@ func TestPendingRequestOpaqueWriteClosingWire(t *testing.T) {
 					t.Error("opaque answer was not consumed exactly once")
 				}
 				later := NewRequest(999, 42, dict.Default)
-				if _, err := later.WriteToWithRetry(c.writer, retries); !errors.Is(err, ErrConnectionClosing) {
-					t.Errorf("post-Closing write=%v", err)
+				if _, err := later.WriteToWithRetry(c.writer, retries); fail && !errors.Is(err, net.ErrClosed) || !fail && !errors.Is(err, ErrConnectionClosing) {
+					t.Errorf("post-Closing write=%v (fail=%t)", err, fail)
 				}
 				if requests.MatchAnswer(later.Answer(Success), false) {
 					t.Error("post-Closing write gained answer ownership")
@@ -193,7 +196,7 @@ func TestPendingRequestOpaqueWriteClosingWire(t *testing.T) {
 	}
 }
 
-func TestPendingRequestCachedErrorPreservesGateOwnership(t *testing.T) {
+func TestPendingRequestFailedByteStreamWriteClosesConnAndKeepsFirstOwnership(t *testing.T) {
 	raw, peer := net.Pipe()
 	defer func() { _ = peer.Close() }()
 	transport := &pendingOpaqueTransport{Conn: raw, entered: make(chan struct{}), release: make(chan struct{}), fail: true}
@@ -205,20 +208,23 @@ func TestPendingRequestCachedErrorPreservesGateOwnership(t *testing.T) {
 	if _, err := first.WriteTo(c.writer); err == nil {
 		t.Fatal("first opaque Write did not fail")
 	}
-	if _, err := second.WriteTo(c.writer); err == nil {
-		t.Fatal("buffered write did not retain its transport error")
+	if !c.writer.Closed() {
+		t.Fatal("failed byte-stream write did not close connection")
+	}
+	if _, err := second.WriteTo(c.writer); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("write after failed byte-stream write = %v, want net.ErrClosed", err)
 	}
 	if transport.calls != 1 {
-		t.Fatalf("cached failure invoked opaque Write again: calls=%d", transport.calls)
+		t.Fatalf("closed byte-stream connection invoked opaque Write again: calls=%d", transport.calls)
 	}
 	requests.CloseAdmission()
-	if !requests.MatchAnswer(second.Answer(Success), true) {
-		t.Error("request admitted at the write gate lost ownership after cached error")
+	if requests.MatchAnswer(second.Answer(Success), true) {
+		t.Error("request rejected on closed connection gained answer ownership")
 	}
 	if !requests.MatchAnswer(first.Answer(Success), true) {
 		t.Error("actual opaque Write lost its possible in-flight request")
 	}
 	if requests.HasPending() {
-		t.Error("unstarted second write retained ownership")
+		t.Error("unexpected pending request retained ownership")
 	}
 }

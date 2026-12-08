@@ -94,12 +94,12 @@ func framingReadPrefix(t *testing.T, peer *net.TCPConn) []byte {
 	if err := peer.SetReadBuffer(1 << 20); err != nil {
 		t.Fatal(err)
 	}
-	if err := peer.SetReadDeadline(time.Now().Add(150 * time.Millisecond)); err != nil {
+	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	prefix, err := io.ReadAll(peer)
-	if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
-		t.Fatalf("drain transmitted prefix: %v", err)
+	if err != nil {
+		t.Fatalf("drain transmitted prefix after failed write closed connection: %v", err)
 	}
 	return prefix
 }

@@ -165,6 +165,8 @@ func (c *requestHandlerConn) Write(b []byte) (int, error) {
 	if err := c.checkWrite(b); err != nil {
 		return 0, err
 	}
+	writeCloseGuard := deferWriteClose(c.Conn)
+	defer writeCloseGuard.Release()
 	n, err := c.Conn.Write(b)
 	return c.writeResult(n, len(b), err)
 }
@@ -173,6 +175,8 @@ func (c *requestHandlerConn) WriteStream(b []byte, stream uint) (int, error) {
 	if err := c.checkWrite(b); err != nil {
 		return 0, err
 	}
+	writeCloseGuard := deferWriteClose(c.Conn)
+	defer writeCloseGuard.Release()
 	n, err := c.Conn.WriteStream(b, stream)
 	return c.writeResult(n, len(b), err)
 }

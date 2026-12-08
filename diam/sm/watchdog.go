@@ -63,3 +63,17 @@ func clientConnectionDone(c diam.Conn) <-chan struct{} {
 	}
 	return nil
 }
+
+func deferWriteClose(c diam.Conn) transport.WriteCloseGuard {
+	for c != nil {
+		if guard, ok := transport.DeferWriteClose(c); ok {
+			return guard
+		}
+		if n, ok := c.(interface{ Unwrap() diam.Conn }); ok {
+			c = n.Unwrap()
+		} else {
+			return transport.WriteCloseGuard{}
+		}
+	}
+	return transport.WriteCloseGuard{}
+}
