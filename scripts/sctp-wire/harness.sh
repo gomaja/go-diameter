@@ -132,7 +132,7 @@ wire_exit() {
 }
 
 wire_build() {
- local tools=$root/scripts/sctp-wire image=${SCTP_WIRE_IMAGE:-sctp-wire-tools:go1.27.2}
+ local tools=$root/scripts/sctp-wire image=${SCTP_WIRE_IMAGE:-sctp-wire-tools:go1.27.4}
  # Builder state stays in the run's scratch directory; the caller's Docker
  # context and credentials stay in effect for every command.
  mkdir -p "$rig/buildx" "$rig/out"

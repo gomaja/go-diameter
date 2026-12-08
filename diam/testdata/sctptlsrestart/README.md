@@ -10,7 +10,7 @@ without creating another generation. Missing SCTP fails the explicit harness.
 
 The runner requires Docker, Bash and Python 3. It uses
 `scripts/sctp-wire/harness.sh`, the shared Dockerfile and tshark exporter.
-It independently builds `sctp-wire-tools:go1.27.2` if absent and verifies it
+It independently builds `sctp-wire-tools:go1.27.4` if absent and verifies it
 otherwise; no sm or peer run is required first. `SCTP_WIRE_IMAGE` selects
 another tag, including a fresh tag for an independent first run. Compilation,
 peers and tshark use the immutable image ID recorded in the evidence.
