@@ -627,7 +627,7 @@ func TestProtocolErrorManagerLocalReplyFailures(t *testing.T) {
 			}
 			assertFailureRecord(t, records, slog.LevelError, "peer: "+tc.operation+" failed; closing connection", s.c.RemoteAddr().String(), cause)
 			if tc.name == "CEA build" {
-				assertFailureEvents(t, a, []PeerState{Closed, Closed}, []WatchdogState{WatchdogInitial, WatchdogInitial}, []string{"", "peer: " + tc.operation + ":"})
+				assertFailureEvents(t, a, []PeerState{Closed, WaitConnAckElect, Closed}, []WatchdogState{WatchdogInitial, WatchdogInitial, WatchdogInitial}, []string{"", "", "peer: " + tc.operation + ":"})
 			} else {
 				assertFailureEvents(t, a, []PeerState{Closed, Closed}, []WatchdogState{WatchdogOkay, WatchdogDown}, []string{"peer: " + tc.operation + ":", "peer: " + tc.operation + ":"})
 			}

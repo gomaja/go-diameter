@@ -123,9 +123,20 @@ type Config struct {
 	// low 20-bit counter. It assumes fewer than 2^20 requests per four minutes:
 	// sustained higher rates can collide across a restart (RFC 6733 §3).
 	EndToEnd func() (uint32, error)
-	// OnPeerEvent is observational. Calling Close from this callback is safe.
-	// Events are dropped when its bounded queue is full; Peers returns the
-	// current state independently. Each dropped event is logged at Warn.
+	// OnPeerEvent is observational. It receives initial peer registration, every
+	// RFC 6733 §5.6 PeerState transition (including connecting states
+	// WaitConnAck, WaitICEA, WaitConnAckElect and WaitReturns, open states
+	// IOpen and ROpen, Closing, and Closed), watchdog health transitions,
+	// discovery lease refreshes, and peer errors or retirements (Reason != nil).
+	//
+	// Events are enqueued synchronously on the peer's actor in transition order
+	// (WaitConnAck is stored and enqueued with the new attempt's Generation
+	// before dialing begins) and delivered sequentially on a single goroutine,
+	// preserving actor order for each peer. Because the callback queue is
+	// bounded by Limits.Events (default 64), events are dropped and logged at
+	// Warn when the queue is full rather than blocking the actor; OnPeerEvent
+	// is therefore not a lossless feed under load. Peers returns the current
+	// state independently. Calling Close from OnPeerEvent is safe.
 	OnPeerEvent func(PeerEvent)
 	// Logger receives the records of the connections the Manager dials, as
 	// diam.Server.Logger does, and a panic recovered from OnPeerEvent or a
@@ -138,6 +149,13 @@ type Config struct {
 	Logger         *slog.Logger
 	watchdogTiming *watchdogTiming // test-only short Tw and deterministic jitter
 }
+
+// PeerSnapshot is an immutable view of a managed peer's state.
+// Generation starts at 0 before the first attempt and increments whenever a
+// new outbound dial or inbound responder candidate is allocated. It identifies
+// the active session in IOpen, ROpen and Closing, the outbound attempt in
+// WaitConnAck and WaitICEA, and the latest allocated generation in
+// WaitConnAckElect, WaitReturns and Closed.
 type PeerSnapshot struct {
 	Host, Realm  datatype.DiameterIdentity
 	Applications []uint32

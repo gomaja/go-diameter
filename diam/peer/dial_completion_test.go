@@ -120,6 +120,14 @@ func TestRetiredDialCompletion(t *testing.T) {
 			a := &actor{m: m, cfg: PeerConfig{Host: "remote.example.net", Endpoints: []Endpoint{{Address: "remote.example.net:3868"}}}, events: make(chan event, 16), done: make(chan struct{}), state: WaitConnAck, dialing: true, pendingGen: 7, nextGen: 7}
 			a.publish(nil)
 			t.Cleanup(func() { close(a.done); a.stopTimer(); a.stopReconnect(); closeManager(t, m, nil) })
+			select {
+			case initial := <-notifications:
+				if initial.Peer.State != WaitConnAck || initial.Peer.Generation != 7 || initial.Reason != nil {
+					t.Fatalf("initial connecting notification = %+v, want Wait-Conn-Ack gen 7", initial)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("initial Wait-Conn-Ack notification missing")
+			}
 			s, err := m.dialEndpoint(context.Background(), a.cfg.Endpoints[0], a, 7)
 			if err != nil {
 				t.Fatal(err)
