@@ -321,7 +321,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 		return fail(fmt.Errorf("protocol retirement timeout"))
 	}
 	if reason == SCTPAssociationRestart && c.tlsState != nil {
-		// Go 1.27.2 crypto/tls/conn.go, readRecordOrCCS, latches a
+		// Go 1.27.4 crypto/tls/conn.go, readRecordOrCCS, latches a
 		// non-temporary transport error. This TLS reader cannot resume.
 		return fail(fmt.Errorf("TLS reader cannot resume after SCTP restart"))
 	}

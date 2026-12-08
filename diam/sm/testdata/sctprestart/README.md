@@ -3,13 +3,13 @@
 This optional harness builds the `sctprestart` tagged peer program and runs it
 in two privileged Linux Docker containers. It requires Docker with SCTP support,
 Bash and Python 3. Missing SCTP or tshark support fails the run; it never skips.
-The image pins Go 1.27.2 and installs tshark, iptables and iproute2. Each run owns
+The image pins Go 1.27.4 and installs tshark, iptables and iproute2. Each run owns
 a dedicated labeled Docker bridge, joins its children, copies captures out,
 and removes its containers and network. It mounts no host Go cache.
 
 All three restart scenarios use `scripts/sctp-wire/harness.sh`, its shared
 Dockerfile, and its tshark exporter. Each runner builds
-`sctp-wire-tools:go1.27.2` when absent and verifies it when present; no other
+`sctp-wire-tools:go1.27.4` when absent and verifies it when present; no other
 scenario needs to run first. `SCTP_WIRE_IMAGE` selects another tag, including a
 fresh tag for an independent first run. A run records the immutable image ID
 and uses it for compilation, peers and later analysis. Python 3 runs the local

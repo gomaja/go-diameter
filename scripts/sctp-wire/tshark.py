@@ -8,7 +8,7 @@ def tshark(out, capture, *arguments):
     out = pathlib.Path(out).resolve()
     run = (out / 'run-id').read_text().strip()
     image_file = out / 'image-id.txt'
-    image = image_file.read_text().strip() if image_file.exists() else 'sctp-wire-tools:go1.27.2'
+    image = image_file.read_text().strip() if image_file.exists() else 'sctp-wire-tools:go1.27.4'
     command = ['docker', 'run', '--rm', '--name', f'{run}-tshark-{uuid.uuid4().hex}',
                '--label', f'harness={run}', '--mount',
                f'type=bind,src={out},dst=/evidence,readonly', image,

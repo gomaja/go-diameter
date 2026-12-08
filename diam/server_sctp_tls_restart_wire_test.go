@@ -20,7 +20,7 @@ import (
 // TestBuiltInSCTPTLSRestartWireServer exercises ListenAndServeTLS itself. The
 // companion client runs in a separate privileged namespace; see
 // testdata/sctptlsrestart/README.md. RFC 9260 §5.2.4 covers SCTP restart and
-// RFC 9846 §6.2 covers failed TLS closure. Go 1.27.2's readRecordOrCCS caches
+// RFC 9846 §6.2 covers failed TLS closure. Go 1.27.4's readRecordOrCCS caches
 // non-temporary transport read errors, so that TLS reader cannot resume.
 func TestBuiltInSCTPTLSRestartWireServer(t *testing.T) {
 	addr := os.Getenv("SCTP_TLS_RESTART_SERVER_ADDR")

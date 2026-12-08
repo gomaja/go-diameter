@@ -31,7 +31,7 @@ class TsharkExportTest(unittest.TestCase):
             (out / 'run-id').write_text('sctp-wire-synthetic')
             with patch('subprocess.run') as run:
                 export(out, 'server.pcapng', '-T', 'jsonraw')
-            self.assertIn('sctp-wire-tools:go1.27.2', run.call_args.args[0])
+            self.assertIn('sctp-wire-tools:go1.27.4', run.call_args.args[0])
 
 
 if __name__ == '__main__':

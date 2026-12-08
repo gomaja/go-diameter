@@ -2,7 +2,7 @@ This local SCTP restart harness runs `peer.Manager` against two privileged Linux
 
 The runner requires Docker with SCTP support, Bash and Python 3. It uses
 `scripts/sctp-wire/harness.sh`, the shared Dockerfile and tshark exporter.
-Every runner independently builds `sctp-wire-tools:go1.27.2` when absent or
+Every runner independently builds `sctp-wire-tools:go1.27.4` when absent or
 verifies it when present, then records and uses its immutable image ID. No sm
 run is required first. Set `SCTP_WIRE_IMAGE` to select a different or fresh tag.
 Python 3 runs the package-local analyzer; tshark runs in the recorded image.
