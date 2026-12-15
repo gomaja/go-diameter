@@ -11,12 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"github.com/gomaja/go-sctp"
 )
@@ -41,6 +41,7 @@ type sctpDialer struct {
 	LocalAddr          *sctp.Addr
 	Timeout            time.Duration
 	PartialReliability bool
+	Config             *SCTPConfig
 }
 
 // sctpSingleStreamDialer - SCTP Dialer for stream unaware applications.
@@ -99,26 +100,37 @@ func recvSCTPData(r sctpMessageReceiver, b []byte, restartAware bool) (int, sctp
 			return 0, sctp.MsgInfo{}, fmt.Errorf("diam: parse SCTP notification: %w", err)
 		}
 		notification = notification[:0]
-		if change, ok := event.(*sctp.AssocChange); ok && change.State == sctp.AssocRestart {
-			// RFC 9260 §5.2.4 describes upper-layer restart notification.
-			// Return it on the receive path before consuming the next DATA record.
-			return 0, sctp.MsgInfo{}, &TransportRestartError{AssociationID: uint32(change.AssocID), InboundStreams: change.InStreams, OutboundStreams: change.OutStreams}
+		switch ev := event.(type) {
+		case *sctp.AssocChange:
+			if ev.State == sctp.AssocRestart {
+				// RFC 9260 §5.2.4 describes upper-layer restart notification.
+				// Return it on the receive path before consuming the next DATA record.
+				return 0, sctp.MsgInfo{}, &TransportRestartError{
+					AssociationID:   uint32(ev.AssocID),
+					InboundStreams:  ev.InStreams,
+					OutboundStreams: ev.OutStreams,
+				}
+			}
+		case *sctp.PartialDelivery:
+			// RFC 6458 §6.1.7: caller-subscribed partial delivery abort
+			// invalidates the incomplete Diameter message on that stream.
+			return 0, sctp.MsgInfo{}, fmt.Errorf("diam: SCTP partial delivery aborted on stream %d: %w", ev.Stream, sctp.ErrMessageInterrupted)
 		}
 	}
 }
 
-// diameterSCTPListenConfig subscribes before acceptance, so accepted sockets
-// inherit association notifications (RFC 6458 §§4.1.4 and 6.2.2). Dialed
-// associations retain diameterSCTPConfig's notification behavior.
+// diameterSCTPListenConfig returns the default SCTP configuration for
+// listeners. Both listeners and dialed associations subscribe to
+// EventAssocChange before setup (RFC 6458 §§4.1.4, 6.2.2; RFC 9260 §5.2.4).
 func diameterSCTPListenConfig() *sctp.Config {
-	config := diameterSCTPConfig()
-	config.Notifications = []sctp.EventType{sctp.EventAssocChange}
-	return config
+	return diameterSCTPConfig()
 }
 
 // diameterSCTPConfig applies the association defaults before dial or listen.
 // RFC 6458 §§8.1.3, 8.1.5, 8.1.19 and 8.1.31 define these socket options;
-// RFC 6733 §2.1.1 assigns Diameter PPID 46.
+// RFC 6733 §2.1.1 assigns Diameter PPID 46. Both dialed and listened sockets
+// subscribe to EventAssocChange so peer restarts cannot reuse stale Diameter
+// generations (RFC 9260 §5.2.4; RFC 6458 §6.1.1).
 func diameterSCTPConfig() *sctp.Config {
 	return &sctp.Config{
 		InitMsg:        sctp.InitMsg{OutStreams: MaxOutboundSCTPStreams, MaxInStreams: MaxInboundSCTPStreams},
@@ -127,7 +139,42 @@ func diameterSCTPConfig() *sctp.Config {
 		DefaultSndInfo: &sctp.SndInfo{PPID: DiameterPPID},
 		// RFC 3758 §4.2 recommends disabling PR-SCTP by default.
 		PartialReliability: new(false),
+		Notifications:      []sctp.EventType{sctp.EventAssocChange},
 	}
+}
+
+func buildSCTPConfig(override *SCTPConfig, partialReliability bool) *sctp.Config {
+	cfg := diameterSCTPConfig()
+	cfg.PartialReliability = new(partialReliability)
+	if override == nil {
+		return cfg
+	}
+	if override.InboundStreams > 0 {
+		cfg.InitMsg.MaxInStreams = override.InboundStreams
+	}
+	if override.OutboundStreams > 0 {
+		cfg.InitMsg.OutStreams = override.OutboundStreams
+	}
+	if override.NoDelay != nil {
+		cfg.NoDelay = new(*override.NoDelay)
+	}
+	if override.DelayedSACK != nil {
+		ds := *override.DelayedSACK
+		cfg.DelayedSACK = &ds
+	}
+	if override.ReadBuffer != nil {
+		cfg.ReadBuffer = new(*override.ReadBuffer)
+	}
+	if override.WriteBuffer != nil {
+		cfg.WriteBuffer = new(*override.WriteBuffer)
+	}
+	if override.CloseTimeout != 0 {
+		cfg.CloseTimeout = override.CloseTimeout
+	}
+	if override.PartialReliability != nil {
+		cfg.PartialReliability = new(*override.PartialReliability)
+	}
+	return cfg
 }
 
 type streamBuffer struct {
@@ -174,31 +221,37 @@ func (pq *streams) Pop() interface{} {
 	n := len(pq.streamHeap)
 	sb := pq.streamHeap[n-1]
 	delete(pq.streamMap, sb.stream)
+	pq.streamHeap[n-1] = nil
 	pq.streamHeap = pq.streamHeap[0 : n-1]
 	sb.idx = -1
 	return sb
 }
 
-// SCTPConn - MutistreamConn implementation for SCTP.
+// SCTPConn - MultistreamConn implementation for SCTP.
 type SCTPConn struct {
 	*sctp.Conn
 
 	receiver     sctpMessageReceiver
 	restartAware bool
 
-	streamBuffMu sync.Mutex
-	s            *streams
+	streamBuffMu       sync.Mutex
+	s                  *streams
+	maxBufferedBytes   int
+	maxBufferedStreams int
+	bufferedBytes      int
 	// pendingRestart shares the buffer lock so it fences buffered reads too.
-	pendingRestart error
-	receiving      bool
-	readCond       *sync.Cond
-	readEpoch      uint64
-	readErr        error
-	mu             sync.RWMutex
-	currStream     uint
-	wmu            sync.RWMutex
-	writerStream   uint
-	errorHandler   MutistreamConnErrorHandler
+	pendingRestart  error
+	receiving       bool
+	readCond        *sync.Cond
+	readEpoch       uint64
+	readErr         error
+	mu              sync.RWMutex
+	currStream      uint
+	wmu             sync.RWMutex
+	writerStream    uint
+	outStreamsState atomic.Uint64 // high 48 bits: restart epoch, low 16 bits: cached outbound streams
+	statusFn        func() (*sctp.Status, error)
+	errorHandler    atomic.Pointer[MutistreamConnErrorHandler]
 }
 
 // NewSCTPConn wraps a go-sctp connection the caller opened as a
@@ -234,23 +287,116 @@ func NewSCTPConn(sctpConn *sctp.Conn) (MultistreamConn, error) {
 	return newRestartSCTPConn(sctpConn), nil
 }
 
-// newSCTPConn wraps a connection opened from diameterSCTPConfig without
-// setting any option again. go-sctp applied the Config before the socket
-// connected or listened and failed the call if it could not, and an
-// accepted socket inherits the listening socket's options (go-sctp
-// Listener documentation).
+// newSCTPConn wraps a connection without changing socket options.
 func newSCTPConn(sctpConn *sctp.Conn) *SCTPConn {
 	msc := &SCTPConn{Conn: sctpConn, receiver: sctpConn, s: &streams{}, currStream: InvalidStreamID, writerStream: InvalidStreamID}
 	msc.readCond = sync.NewCond(&msc.streamBuffMu)
 	return msc
 }
 
-// newRestartSCTPConn wraps an accepted association whose subscription was
-// applied before listen, or a caller-owned association subscribed by NewSCTPConn.
+// newRestartSCTPConn wraps an association whose EventAssocChange subscription
+// was applied before listen/dial, or subscribed by NewSCTPConn.
 func newRestartSCTPConn(conn *sctp.Conn) *SCTPConn {
 	msc := newSCTPConn(conn)
 	msc.restartAware = true
 	return msc
+}
+
+// SetStreamBufferLimits configures aggregate bounds for unread non-active SCTP
+// stream buffers. Non-positive values remove the respective cap.
+func (msc *SCTPConn) SetStreamBufferLimits(maxBytes, maxStreams int) {
+	msc.streamBuffMu.Lock()
+	msc.maxBufferedBytes = maxBytes
+	msc.maxBufferedStreams = maxStreams
+	msc.streamBuffMu.Unlock()
+}
+
+const (
+	sctpStreamEpochStep uint64 = 1 << 16
+	sctpStreamCountMask uint64 = math.MaxUint16
+)
+
+func (msc *SCTPConn) advanceOutboundStreams(count uint16) {
+	for {
+		cur := msc.outStreamsState.Load()
+		next := ((cur &^ sctpStreamCountMask) + sctpStreamEpochStep) | uint64(count)
+		if msc.outStreamsState.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// OutboundStreams returns the negotiated outbound SCTP stream count for this
+// association, or 0 if unavailable.
+func (msc *SCTPConn) OutboundStreams() uint16 {
+	state := msc.outStreamsState.Load()
+	if cached := uint16(state & sctpStreamCountMask); cached > 0 {
+		return cached
+	}
+	var (
+		st  *sctp.Status
+		err error
+	)
+	if msc.statusFn != nil {
+		st, err = msc.statusFn()
+	} else {
+		if msc.Conn == nil {
+			return 0
+		}
+		st, err = msc.Status()
+	}
+	if err != nil || st == nil || st.OutStreams == 0 {
+		return 0
+	}
+	// Publish atomically only if no restart/reset changed the epoch since state
+	// was observed; otherwise prefer the newer epoch's stream count if known.
+	next := (state &^ sctpStreamCountMask) | uint64(st.OutStreams)
+	if msc.outStreamsState.CompareAndSwap(state, next) {
+		return st.OutStreams
+	}
+	if updated := uint16(msc.outStreamsState.Load() & sctpStreamCountMask); updated > 0 {
+		return updated
+	}
+	return st.OutStreams
+}
+
+func (msc *SCTPConn) validateExplicitStream(stream uint) (uint16, error) {
+	if stream == InvalidStreamID {
+		return 0, nil
+	}
+	if stream > math.MaxUint16 {
+		return 0, fmt.Errorf("%w: %d exceeds uint16 maximum", ErrInvalidStream, stream)
+	}
+	if out := msc.OutboundStreams(); out > 0 && stream >= uint(out) {
+		return 0, fmt.Errorf("%w: stream %d >= negotiated outbound streams %d", ErrInvalidStream, stream, out)
+	}
+	return uint16(stream), nil
+}
+
+func (msc *SCTPConn) resolveWriteStream() (uint16, error) {
+	msc.wmu.RLock()
+	stream := msc.writerStream
+	msc.wmu.RUnlock()
+	if stream != InvalidStreamID {
+		return msc.validateExplicitStream(stream)
+	}
+	// Automatic stream selection borrows the last inbound stream if valid for
+	// outbound transmission; otherwise RFC 6733 §2.1.1 permits falling back to
+	// a valid outbound stream when inbound/outbound counts are asymmetric.
+	stream = msc.CurrentStream()
+	if stream == InvalidStreamID {
+		return 0, nil
+	}
+	if out := msc.OutboundStreams(); out > 0 {
+		if stream >= uint(out) {
+			stream %= uint(out)
+		}
+		return uint16(stream), nil
+	}
+	if stream > math.MaxUint16 {
+		return 0, nil
+	}
+	return uint16(stream), nil
 }
 
 func (msc *SCTPConn) recvData(b []byte) (int, sctp.MsgInfo, error) {
@@ -263,6 +409,7 @@ func (msc *SCTPConn) recvData(b []byte) (int, sctp.MsgInfo, error) {
 	if errors.As(err, &restart) {
 		msc.streamBuffMu.Lock()
 		msc.pendingRestart = err
+		msc.advanceOutboundStreams(restart.OutboundStreams)
 		msc.readCond.Broadcast()
 		msc.streamBuffMu.Unlock()
 	}
@@ -270,8 +417,7 @@ func (msc *SCTPConn) recvData(b []byte) (int, sctp.MsgInfo, error) {
 }
 
 // ResetForRestart discards the retired generation's fragments and stream
-// selections. The caller must finish its outer read before calling this method:
-// Read holds the stream-selection lock until it returns the restart marker.
+// selections. The caller must finish its outer read before calling this method.
 // The marker remains latched until reset, preventing subsequent DATA reads.
 func (msc *SCTPConn) ResetForRestart() {
 	msc.ResetCurrentStream()
@@ -281,7 +427,14 @@ func (msc *SCTPConn) ResetForRestart() {
 	for msc.receiving {
 		msc.readCond.Wait()
 	}
+	var restart *TransportRestartError
+	var outStreams uint16
+	if errors.As(msc.pendingRestart, &restart) && restart.OutboundStreams > 0 {
+		outStreams = restart.OutboundStreams
+	}
+	msc.advanceOutboundStreams(outStreams)
 	msc.s = &streams{}
+	msc.bufferedBytes = 0
 	msc.pendingRestart = nil
 	msc.readCond.Broadcast()
 }
@@ -322,7 +475,8 @@ func (msc *SCTPConn) endRead(err error) {
 }
 
 // readBufferedLocked checks the restart fence with streamBuffMu held.
-// InvalidStreamID selects the longest buffer.
+// InvalidStreamID selects the longest buffer. Empty buffers are dropped
+// immediately to avoid retaining oversized backing arrays across idle streams.
 func (msc *SCTPConn) readBufferedLocked(b []byte, stream uint) (n int, receivedStream uint, err error, ready bool) {
 	if msc.pendingRestart != nil {
 		return 0, InvalidStreamID, msc.pendingRestart, true
@@ -339,26 +493,41 @@ func (msc *SCTPConn) readBufferedLocked(b []byte, stream uint) (n int, receivedS
 		return 0, stream, nil, false
 	}
 	n, err = sb.Read(b)
-	heap.Fix(msc.s, sb.idx)
+	msc.bufferedBytes -= n
+	if msc.bufferedBytes < 0 {
+		msc.bufferedBytes = 0
+	}
+	if sb.Len() == 0 {
+		heap.Remove(msc.s, sb.idx)
+	} else {
+		heap.Fix(msc.s, sb.idx)
+	}
 	return n, sb.stream, err, true
+}
+
+func (msc *SCTPConn) notifyReadError(err error) {
+	if err == nil {
+		return
+	}
+	var restart *TransportRestartError
+	if errors.As(err, &restart) {
+		return
+	}
+	if h := msc.errorHandler.Load(); h != nil && *h != nil {
+		(*h)(msc, err)
+	}
 }
 
 // ReadAny reads data from any association's stream (if available).
 // Returns number of bytes read and the stream number.
 func (msc *SCTPConn) ReadAny(b []byte) (n int, stream uint, err error) {
-	defer func() {
-		var restart *TransportRestartError
-		if err != nil && !errors.As(err, &restart) {
-			hptr := atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&msc.errorHandler)))
-			if hptr != nil {
-				(*(*MutistreamConnErrorHandler)(unsafe.Pointer(&hptr)))(msc, err)
-			}
-		}
-	}()
 	if n, stream, err, receive := msc.beginRead(b, InvalidStreamID); !receive {
 		return n, stream, err
 	}
 	var receiveErr error
+	// Defers run LIFO: endRead releases receiving and wakes queued readers
+	// before notifyReadError invokes the registered error handler once.
+	defer func() { msc.notifyReadError(err) }()
 	defer func() { msc.endRead(receiveErr) }()
 	var info sctp.MsgInfo
 	n, info, err = msc.recvData(b)
@@ -375,7 +544,11 @@ func (msc *SCTPConn) ReadAny(b []byte) (n int, stream uint, err error) {
 // SetErrorHandler sets reader error notification handler,
 // it'll be called on any read IO error for the connection.
 func (msc *SCTPConn) SetErrorHandler(h MutistreamConnErrorHandler) {
-	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&msc.errorHandler)), *(*unsafe.Pointer)(unsafe.Pointer(&h)))
+	if h == nil {
+		msc.errorHandler.Store(nil)
+		return
+	}
+	msc.errorHandler.Store(&h)
 }
 
 // ReadStream reads data from the specified association's stream.
@@ -384,6 +557,7 @@ func (msc *SCTPConn) ReadStream(b []byte, stream uint) (n int, err error) {
 		return n, err
 	}
 	var receiveErr error
+	defer func() { msc.notifyReadError(err) }()
 	defer func() { msc.endRead(receiveErr) }()
 	var info sctp.MsgInfo
 	var currStream uint
@@ -408,8 +582,12 @@ func (msc *SCTPConn) ReadStream(b []byte, stream uint) (n int, err error) {
 		}
 		rb := b[0:n]
 		msc.streamBuffMu.Lock()
-		msc.bufferStreamData(rb, currStream)
+		bufErr := msc.bufferStreamDataLocked(rb, currStream)
 		msc.streamBuffMu.Unlock()
+		if bufErr != nil {
+			receiveErr = bufErr
+			return 0, bufErr
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -442,7 +620,7 @@ func (msc *SCTPConn) ReadAtLeast(buf []byte, min int, strm uint) (n int, stream 
 	return
 }
 
-// verifyStreamBuff checks is there is a ready buffered data for the stream already,
+// verifyStreamBuff checks if there is ready buffered data for the stream already,
 // pipes b through the same buffer if there is and re-reads b from the beginning of the buffer.
 func (msc *SCTPConn) verifyStreamBuff(b []byte, n int, stream uint, currErr error) (int, error) {
 	var restart *TransportRestartError
@@ -453,15 +631,35 @@ func (msc *SCTPConn) verifyStreamBuff(b []byte, n int, stream uint, currErr erro
 	defer msc.streamBuffMu.Unlock()
 	if sb, ok := msc.s.streamMap[stream]; ok && sb.Len() > 0 {
 		sb.Write(b[0:n])
-		heap.Fix(msc.s, sb.idx)
-		return sb.Read(b)
+		msc.bufferedBytes += n
+		rn, rerr := sb.Read(b)
+		msc.bufferedBytes -= rn
+		if msc.bufferedBytes < 0 {
+			msc.bufferedBytes = 0
+		}
+		if sb.Len() == 0 {
+			heap.Remove(msc.s, sb.idx)
+		} else {
+			heap.Fix(msc.s, sb.idx)
+		}
+		return rn, rerr
 	}
 	return n, currErr
 }
 
-// bufferStreamData buffers b into the corresponding stream buffer.
-func (msc *SCTPConn) bufferStreamData(b []byte, stream uint) {
+// bufferStreamDataLocked buffers b into the corresponding stream buffer while
+// enforcing configured stream-buffer limits before growing buffers.
+func (msc *SCTPConn) bufferStreamDataLocked(b []byte, stream uint) error {
+	if len(b) == 0 {
+		return nil
+	}
 	sb, ok := msc.s.streamMap[stream]
+	if !ok && msc.maxBufferedStreams > 0 && len(msc.s.streamMap) >= msc.maxBufferedStreams {
+		return fmt.Errorf("%w: buffered SCTP streams exceeds limit %d", ErrDecodeLimit, msc.maxBufferedStreams)
+	}
+	if msc.maxBufferedBytes > 0 && (len(b) > msc.maxBufferedBytes || msc.bufferedBytes > msc.maxBufferedBytes-len(b)) {
+		return fmt.Errorf("%w: buffered SCTP stream bytes exceeds limit %d", ErrDecodeLimit, msc.maxBufferedBytes)
+	}
 	if ok {
 		sb.Write(b)
 		heap.Fix(msc.s, sb.idx)
@@ -470,16 +668,29 @@ func (msc *SCTPConn) bufferStreamData(b []byte, stream uint) {
 		sb.Write(b)
 		heap.Push(msc.s, sb)
 	}
+	msc.bufferedBytes += len(b)
 	msc.readCond.Broadcast()
+	return nil
 }
 
 // WriteStream writes data to the association's stream.
 func (msc *SCTPConn) WriteStream(b []byte, stream uint) (int, error) {
-	info := &sctp.SndInfo{PPID: DiameterPPID}
-	if stream != InvalidStreamID {
-		info.Stream = uint16(stream)
+	sid, err := msc.validateExplicitStream(stream)
+	if err != nil {
+		return 0, err
 	}
+	info := &sctp.SndInfo{PPID: DiameterPPID, Stream: sid}
 	return msc.SendMsg(b, sctp.SendOptions{Info: info})
+}
+
+// WriteStreamContext writes data to the association's stream honoring ctx.
+func (msc *SCTPConn) WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) {
+	sid, err := msc.validateExplicitStream(stream)
+	if err != nil {
+		return 0, err
+	}
+	info := &sctp.SndInfo{PPID: DiameterPPID, Stream: sid}
+	return msc.SendMsgContext(ctx, b, sctp.SendOptions{Info: info})
 }
 
 // CurrentStream returns the last stream read by Read 'adaptor'.
@@ -520,9 +731,8 @@ func (msc *SCTPConn) ResetWriterStream() {
 	msc.wmu.Unlock()
 }
 
-// SetWriterStream resets current write stream so the next Write adaptor call
-// will use either the current Write stream (if set), current Read stream (if set)
-// or the protocol specific default stream.
+// SetWriterStream sets current write stream so the next Write adaptor call
+// will use it.
 func (msc *SCTPConn) SetWriterStream(stream uint) uint {
 	msc.wmu.Lock()
 	stream, msc.writerStream = msc.writerStream, stream
@@ -535,64 +745,67 @@ func (msc *SCTPConn) SetWriterStream(stream uint) uint {
 // Read will guarantee that every read into a single buffer 'b' is sourced from a single stream and that
 // multiple consecutive & concurrent reads will continue from the same stream between calls to ResetCurrentStream or
 // SetCurrentStream.
-// Calls to Read & ResetCurrentStream/SetCurrentStream should be synchronized
 func (msc *SCTPConn) Read(b []byte) (n int, err error) {
-	var strm uint
-	msc.mu.RLock() // block changes to currStream during a single read
-
 	for {
-		if msc.currStream == InvalidStreamID { // first read after reset]
-			n, strm, err = msc.ReadAny(b)
-			if err == nil && msc.currStream != strm {
-				msc.mu.RUnlock()
-				msc.mu.Lock()
-				if msc.currStream == InvalidStreamID { // msc.currStream may have changed, check again
-					msc.currStream = strm
-				} else if msc.currStream != strm {
-					// Worst case scenario - concurrent read completed first and received from a different stream
-					msc.streamBuffMu.Lock()
-					msc.bufferStreamData(b[0:n], strm)
-					msc.streamBuffMu.Unlock()
-					msc.mu.Unlock()
-					msc.mu.RLock()
-					continue
-				}
-				msc.mu.Unlock()
-			} else {
-				msc.mu.RUnlock()
-			}
-			return
-		}
-		// Stream # is already set, keep reading from it until next reset
-		strm = msc.currStream
-		n, err = msc.ReadStream(b, strm)
+		msc.mu.RLock()
+		strm := msc.currStream
 		msc.mu.RUnlock()
-		return
+
+		if strm == InvalidStreamID {
+			n, strm, err = msc.ReadAny(b)
+			if err != nil {
+				return n, err
+			}
+			msc.mu.Lock()
+			if msc.currStream == InvalidStreamID {
+				msc.currStream = strm
+				msc.mu.Unlock()
+				return n, nil
+			}
+			if msc.currStream == strm {
+				msc.mu.Unlock()
+				return n, nil
+			}
+			// Another concurrent reader selected a different stream while ReadAny ran;
+			// buffer these bytes for strm and loop to read from currStream.
+			msc.streamBuffMu.Lock()
+			bufErr := msc.bufferStreamDataLocked(b[0:n], strm)
+			msc.streamBuffMu.Unlock()
+			msc.mu.Unlock()
+			if bufErr != nil {
+				return 0, bufErr
+			}
+			continue
+		}
+		return msc.ReadStream(b, strm)
 	}
 }
 
 // Write writes data to the association while maintaining stream continuity.
 // The write stream will be selected in the following order:
 //  1. If current write stream is set (is not InvalidStreamID), it'll be used for writing.
-//  2. If current read stream is set, it'll be used for writing.
+//  2. If current read stream is set, it'll be used for writing (remapped into
+//     negotiated outbound streams per RFC 6733 §2.1.1 if asymmetric).
 //  3. If neither current write nor current read streams are set, write will use default
 //     protocol stream (0 for the current SCTP implementation).
 func (msc *SCTPConn) Write(b []byte) (int, error) {
-	msc.wmu.RLock() // block changes to msc.writerStream during write
-	defer msc.wmu.RUnlock()
-
-	stream := msc.writerStream
-	// If writer stream is set by a user, stick with it
-	if stream == InvalidStreamID {
-		stream = msc.CurrentStream()
+	sid, err := msc.resolveWriteStream()
+	if err != nil {
+		return 0, err
 	}
-	info := &sctp.SndInfo{PPID: DiameterPPID}
-
-	// If writer stream is not set, stick with the reader stream #
-	if stream != InvalidStreamID {
-		info.Stream = uint16(stream)
-	}
+	info := &sctp.SndInfo{PPID: DiameterPPID, Stream: sid}
 	return msc.SendMsg(b, sctp.SendOptions{Info: info})
+}
+
+// WriteContext writes data to the association honoring ctx using the same
+// stream-selection rules as Write.
+func (msc *SCTPConn) WriteContext(ctx context.Context, b []byte) (int, error) {
+	sid, err := msc.resolveWriteStream()
+	if err != nil {
+		return 0, err
+	}
+	info := &sctp.SndInfo{PPID: DiameterPPID, Stream: sid}
+	return msc.SendMsgContext(ctx, b, sctp.SendOptions{Info: info})
 }
 
 // Dial connects to the address on the named SCTP network.

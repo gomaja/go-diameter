@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -178,5 +179,25 @@ func (c *requestHandlerConn) WriteStream(b []byte, stream uint) (int, error) {
 	writeCloseGuard := deferWriteClose(c.Conn)
 	defer writeCloseGuard.Release()
 	n, err := c.Conn.WriteStream(b, stream)
+	return c.writeResult(n, len(b), err)
+}
+
+func (c *requestHandlerConn) WriteContext(ctx context.Context, b []byte) (int, error) {
+	if err := c.checkWrite(b); err != nil {
+		return 0, err
+	}
+	writeCloseGuard := deferWriteClose(c.Conn)
+	defer writeCloseGuard.Release()
+	n, err := c.Conn.WriteContext(ctx, b)
+	return c.writeResult(n, len(b), err)
+}
+
+func (c *requestHandlerConn) WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) {
+	if err := c.checkWrite(b); err != nil {
+		return 0, err
+	}
+	writeCloseGuard := deferWriteClose(c.Conn)
+	defer writeCloseGuard.Release()
+	n, err := c.Conn.WriteStreamContext(ctx, b, stream)
 	return c.writeResult(n, len(b), err)
 }

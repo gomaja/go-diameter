@@ -29,7 +29,13 @@ func (c *blockingDisconnectConn) Write([]byte) (int, error) {
 	return 0, net.ErrClosed
 }
 func (c *blockingDisconnectConn) WriteStream(b []byte, _ uint) (int, error) { return c.Write(b) }
-func (c *blockingDisconnectConn) Close()                                    { c.mu.Do(func() { close(c.closed) }) }
+func (c *blockingDisconnectConn) WriteContext(_ context.Context, b []byte) (int, error) {
+	return c.Write(b)
+}
+func (c *blockingDisconnectConn) WriteStreamContext(_ context.Context, b []byte, s uint) (int, error) {
+	return c.WriteStream(b, s)
+}
+func (c *blockingDisconnectConn) Close() { c.mu.Do(func() { close(c.closed) }) }
 func (c *blockingDisconnectConn) Closed() bool {
 	select {
 	case <-c.closed:

@@ -2,6 +2,7 @@ package diam
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"testing"
 
@@ -20,8 +21,7 @@ func (w *streamTestWriter) WriteStream(p []byte, stream uint) (int, error) {
 	w.streams = append(w.streams, stream)
 	if w.retry {
 		w.retry = false
-		n, _ := w.Buffer.Write(p[:3])
-		return n, timeoutError{}
+		return 0, timeoutError{}
 	}
 	return w.Buffer.Write(p)
 }
@@ -36,6 +36,12 @@ type streamTestConn struct {
 
 func (c streamTestConn) Write(p []byte) (int, error) { return c.streamTestWriter.Write(p) }
 func (c streamTestConn) WriteStream(p []byte, s uint) (int, error) {
+	return c.streamTestWriter.WriteStream(p, s)
+}
+func (c streamTestConn) WriteContext(_ context.Context, p []byte) (int, error) {
+	return c.streamTestWriter.Write(p)
+}
+func (c streamTestConn) WriteStreamContext(_ context.Context, p []byte, s uint) (int, error) {
 	return c.streamTestWriter.WriteStream(p, s)
 }
 
@@ -152,6 +158,14 @@ func (c *countingConn) Write(p []byte) (int, error) {
 func (c *countingConn) WriteStream(p []byte, s uint) (int, error) {
 	c.streamWrites++
 	return c.Conn.WriteStream(p, s)
+}
+func (c *countingConn) WriteContext(ctx context.Context, p []byte) (int, error) {
+	c.writes++
+	return c.Conn.WriteContext(ctx, p)
+}
+func (c *countingConn) WriteStreamContext(ctx context.Context, p []byte, s uint) (int, error) {
+	c.streamWrites++
+	return c.Conn.WriteStreamContext(ctx, p, s)
 }
 
 // TestMessageStreamKeepsMiddlewareInPath checks that writing a message to a

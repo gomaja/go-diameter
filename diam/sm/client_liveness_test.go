@@ -173,6 +173,14 @@ func (c *errWriteConn) WriteStream([]byte, uint) (int, error) {
 	return 0, c.writeErr
 }
 
+func (c *errWriteConn) WriteContext(_ context.Context, b []byte) (int, error) {
+	return c.Write(b)
+}
+
+func (c *errWriteConn) WriteStreamContext(_ context.Context, b []byte, s uint) (int, error) {
+	return c.WriteStream(b, s)
+}
+
 func (c *errWriteConn) Closed() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.closed }
 func (c *errWriteConn) Close() {
 	c.mu.Lock()

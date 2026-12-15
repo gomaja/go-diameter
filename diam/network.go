@@ -6,6 +6,7 @@ package diam
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -49,6 +50,14 @@ type MultistreamWriter interface {
 	ResetWriterStream()
 	// SetWriterStream sets current write stream so the next Write adaptor call will be forced to write to this stream
 	SetWriterStream(uint) uint
+}
+
+// MultistreamContextWriter is an optional interface implemented by
+// MultistreamConn transports (such as *SCTPConn) that support native
+// context-aware sends without mutating the socket write deadline.
+type MultistreamContextWriter interface {
+	WriteContext(ctx context.Context, b []byte) (n int, err error)
+	WriteStreamContext(ctx context.Context, b []byte, stream uint) (n int, err error)
 }
 
 // MutistreamConnErrorHandler is a handler for Multi stream connection to be called on read errors if needed
@@ -96,6 +105,22 @@ type MultistreamConn interface {
 	SetErrorHandler(MutistreamConnErrorHandler)
 }
 
+// SCTPConfig customizes SCTP association options for listeners and dialed
+// connections opened by Server. Zero/nil fields retain Diameter defaults
+// (MaxInboundSCTPStreams/MaxOutboundSCTPStreams, NoDelay=true, DelayedSACK
+// Frequency=1, PPID 46, and reliable delivery unless PartialReliability is
+// enabled).
+type SCTPConfig struct {
+	InboundStreams     uint16
+	OutboundStreams    uint16
+	NoDelay            *bool
+	DelayedSACK        *sctp.DelayedSACK
+	ReadBuffer         *int
+	WriteBuffer        *int
+	CloseTimeout       time.Duration
+	PartialReliability *bool
+}
+
 // Dialer interface, see https://golang.org/pkg/net/#Dialer.Dial
 type Dialer interface {
 	// Dial connects to the address on the named network
@@ -105,22 +130,36 @@ type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-func getDialer(network string, timeout time.Duration, laddr net.Addr, partialReliability bool) Dialer {
+func getDialer(network string, timeout time.Duration, laddr net.Addr, partialReliability bool, sctpCfg *SCTPConfig) (Dialer, error) {
 	switch network {
 	case "sctp", "sctp4", "sctp6":
-		la, _ := laddr.(*sctp.Addr)
-		return sctpSingleStreamDialer{LocalAddr: la, Timeout: timeout, PartialReliability: partialReliability}
+		var la *sctp.Addr
+		if laddr != nil {
+			var ok bool
+			la, ok = laddr.(*sctp.Addr)
+			if !ok {
+				return nil, fmt.Errorf("diam: incompatible local address type %T for network %q (want *sctp.Addr)", laddr, network)
+			}
+		}
+		return sctpSingleStreamDialer{LocalAddr: la, Timeout: timeout, PartialReliability: partialReliability, Config: sctpCfg}, nil
 	default:
-		return &net.Dialer{Timeout: timeout, LocalAddr: laddr}
+		return &net.Dialer{Timeout: timeout, LocalAddr: laddr}, nil
 	}
 }
 
-// getMultistreamDialer returns Dailer with multistreaming support when appropriate for the network/protocol
-func getMultistreamDialer(network string, timeout time.Duration, laddr net.Addr, partialReliability bool) Dialer {
+// getMultistreamDialer returns Dialer with multistreaming support when appropriate for the network/protocol.
+func getMultistreamDialer(network string, timeout time.Duration, laddr net.Addr, partialReliability bool, sctpCfg *SCTPConfig) (Dialer, error) {
 	switch network {
 	case "sctp", "sctp4", "sctp6":
-		la, _ := laddr.(*sctp.Addr)
-		return sctpDialer{LocalAddr: la, Timeout: timeout, PartialReliability: partialReliability}
+		var la *sctp.Addr
+		if laddr != nil {
+			var ok bool
+			la, ok = laddr.(*sctp.Addr)
+			if !ok {
+				return nil, fmt.Errorf("diam: incompatible local address type %T for network %q (want *sctp.Addr)", laddr, network)
+			}
+		}
+		return sctpDialer{LocalAddr: la, Timeout: timeout, PartialReliability: partialReliability, Config: sctpCfg}, nil
 	default:
 		dialer := &net.Dialer{Timeout: timeout, LocalAddr: laddr}
 		if laddr != nil && len(laddr.String()) > 0 &&
@@ -128,7 +167,7 @@ func getMultistreamDialer(network string, timeout time.Duration, laddr net.Addr,
 
 			dialer.Control = setReuseTcpAddr
 		}
-		return dialer
+		return dialer, nil
 	}
 }
 
@@ -147,13 +186,14 @@ func (d sctpDialer) DialContext(ctx context.Context, network, address string) (n
 		ctx, cancel = context.WithTimeout(ctx, d.Timeout)
 		defer cancel()
 	}
-	config := diameterSCTPConfig()
-	config.PartialReliability = &d.PartialReliability
+	config := buildSCTPConfig(d.Config, d.PartialReliability)
 	conn, err := config.Dial(ctx, network, d.LocalAddr, addr)
 	if err != nil {
 		return nil, err
 	}
-	return newSCTPConn(conn), nil
+	// RFC 9260 §5.2.4 / RFC 6458 §6.1.1: dialed associations also subscribe to
+	// EventAssocChange so peer restarts invalidate stale Diameter state.
+	return newRestartSCTPConn(conn), nil
 }
 
 func (d sctpSingleStreamDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -182,23 +222,22 @@ func resolveAddress(network, addr string) (net.Addr, error) {
 	}
 }
 
-func listenSCTP(network, address string, partialReliability bool) (*sctp.Listener, error) {
+func listenSCTP(network, address string, partialReliability bool, sctpCfg *SCTPConfig) (*sctp.Listener, error) {
 	sctpAddr, err := sctp.ResolveAddr(network, address)
 	if err != nil {
 		return nil, err
 	}
-	config := diameterSCTPListenConfig()
-	config.PartialReliability = &partialReliability
+	config := buildSCTPConfig(sctpCfg, partialReliability)
 	return config.Listen(network, sctpAddr)
 }
 
 // Listen announces on the local network address.
 // SCTP listeners never offer PR-SCTP when an association is set up; see
-// Server.SCTPPartialReliability to opt in and for restarts.
+// Server.SCTPPartialReliability or Server.SCTPConfig to opt in and for restarts.
 func Listen(network, address string) (net.Listener, error) {
 	switch network {
 	case "sctp", "sctp4", "sctp6":
-		lis, err := listenSCTP(network, address, false)
+		lis, err := listenSCTP(network, address, false, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -210,15 +249,15 @@ func Listen(network, address string) (net.Listener, error) {
 
 // MultistreamListen returns Listener with multistreaming support when appropriate for the network/protocol.
 // SCTP listeners never offer PR-SCTP when an association is set up; see
-// Server.SCTPPartialReliability to opt in and for restarts.
+// Server.SCTPPartialReliability or Server.SCTPConfig to opt in and for restarts.
 func MultistreamListen(network, address string) (net.Listener, error) {
-	return multistreamListen(network, address, false)
+	return multistreamListen(network, address, false, nil)
 }
 
-func multistreamListen(network, address string, partialReliability bool) (net.Listener, error) {
+func multistreamListen(network, address string, partialReliability bool, sctpCfg *SCTPConfig) (net.Listener, error) {
 	switch network {
 	case "sctp", "sctp4", "sctp6":
-		lis, err := listenSCTP(network, address, partialReliability)
+		lis, err := listenSCTP(network, address, partialReliability, sctpCfg)
 		if err != nil {
 			return nil, err
 		}

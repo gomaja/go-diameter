@@ -1,6 +1,7 @@
 package diam
 
 import (
+	"context"
 	"errors"
 	"fmt"
 )
@@ -38,10 +39,19 @@ type ConnLifecycle interface {
 
 // RetireHandler stops old protocol admission and write production before a new
 // accepted generation is created. Server discovers it through HandlerAs and
-// bounds retirement to one second. It must return promptly; business callbacks
-// may finish later. Handlers without this interface cause SCTP restart closure.
+// bounds retirement to Server.RetirementTimeout (default one second). It must
+// return promptly; business callbacks may finish later. Handlers without
+// RetireHandler or RetireContextHandler cause SCTP restart closure.
 type RetireHandler interface {
 	HandleRetire(Conn, RetirementReason) error
+}
+
+// RetireContextHandler is an optional context-aware alternative to
+// RetireHandler. When implemented, Server passes a context bounded by
+// Server.RetirementTimeout (default one second) and cancels it if retirement
+// times out or Shutdown interrupts renewal.
+type RetireContextHandler interface {
+	HandleRetireContext(context.Context, Conn, RetirementReason) error
 }
 
 // AcceptedCERHandler permits opt-in CER renewal on an admitted, non-Closing

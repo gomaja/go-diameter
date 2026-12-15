@@ -63,9 +63,11 @@ type Conn interface {
 	// local_addr and remote_addr attributes. A nil configured logger resolves
 	// slog.Default on every call, including after a later slog.SetDefault.
 	Logger() *slog.Logger
-	Write(b []byte) (int, error)                    // Writes a msg to the connection
-	WriteStream(b []byte, stream uint) (int, error) // Writes a msg to the connection's stream
-	Close()                                         // Close the connection
+	Write(b []byte) (int, error)                                                // Writes a msg to the connection
+	WriteStream(b []byte, stream uint) (int, error)                             // Writes a msg to the connection's stream
+	WriteContext(ctx context.Context, b []byte) (int, error)                    // Writes a msg honoring ctx across gate and transport
+	WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) // Writes a msg to stream honoring ctx across gate and transport
+	Close()                                                                     // Close the connection
 	// Closed reports whether Close has been called, or the server has finished
 	// with the connection. It is safe to call concurrently and requires no read.
 	// On read-loop exit the server waits for pending handlers before setting it.
@@ -132,25 +134,28 @@ type liveSwitchReader struct {
 func (sr *liveSwitchReader) Read(p []byte) (n int, err error) {
 	sr.Lock()
 	sr.startPending()
-	if sr.accepted != nil && *sr.accepted {
-		r := sr.r
-		sr.Unlock()
-		return r.Read(p)
+	accepted := sr.accepted != nil && *sr.accepted
+	if !accepted {
+		sr.reading.Store(true)
 	}
-	sr.reading.Store(true)
 	r := sr.r
 	sr.Unlock()
 	n, err = r.Read(p)
-	sr.reading.Store(false)
-	if sr.switchPending.Load() {
-		sr.Lock()
-		sr.startPending()
-		sr.Unlock()
+	if !accepted {
+		sr.reading.Store(false)
+		if sr.switchPending.Load() {
+			sr.Lock()
+			sr.startPending()
+			sr.Unlock()
+		}
 	}
 	if err != nil {
 		var restart *TransportRestartError
 		if !errors.As(err, &restart) {
-			// Registration can occur while the socket read is in progress.
+			// Registration can occur while the socket read is in progress for
+			// both accepted and dialed byte streams. Latch terminal read loss
+			// so CloseNotify fires before handler drainage even if no subsequent
+			// Read will ever occur.
 			sr.Lock()
 			sr.readGone = true
 			gone := sr.onReadGone
@@ -177,23 +182,35 @@ func (sr *liveSwitchReader) startPending() {
 
 // conn represents the server side of a diameter connection.
 type conn struct {
-	owner       *physicalConn
-	generation  uint64
-	retirement  atomic.Uint32
-	onClose     func()
-	cleanupOnce sync.Once
-	cleanupErr  error
-	doneOnce    sync.Once
-	server      *Server              // the Server on which the connection arrived
-	rwc         net.Conn             // i/o connection
-	sr          liveSwitchReader     // reads from rwc
-	buf         *bufio.ReadWriter    // buffered(sr, rwc)
-	tlsState    *tls.ConnectionState // or nil when not using TLS
-	writer      *response            // the diam.Conn exposed to handlers
+	owner        *physicalConn
+	generation   uint64
+	retirement   atomic.Uint32
+	onClose      func()
+	cleanupOnce  sync.Once
+	cleanupErr   error
+	doneOnce     sync.Once
+	server       *Server                             // the Server on which the connection arrived
+	rwc          net.Conn                            // i/o connection
+	sr           liveSwitchReader                    // reads from rwc
+	writeCounter byteCountWriter                     // counts raw bytes accepted on byte streams
+	buf          *bufio.ReadWriter                   // buffered(sr, writeCounter)
+	tlsState     atomic.Pointer[tls.ConnectionState] // published before handshakeDone closes
+	writer       *response                           // the diam.Conn exposed to handlers
 
 	// handshakeDone is closed after the TLS handshake and its deadline reset.
 	// It is nil for non-TLS connections and is set before trackConn.
 	handshakeDone chan struct{}
+	// initDone closes once connection initialization (TLS handshake,
+	// HandleAccept, OnNewConnection) completes or fails, preventing
+	// OnShutdownConnection from overlapping setup.
+	initDone chan struct{}
+	initOnce sync.Once
+	initOK   atomic.Bool
+	// writeClosed is an internal side-effect-free signal closed when this
+	// generation is retired, closed, or fenced after a terminal write error.
+	writeClosed    chan struct{}
+	writeCloseOnce sync.Once
+	writeFenced    atomic.Bool
 	// accepted marks a connection taken from a listener by Serve. Dialed
 	// connections share serve but run the client side of the handshake.
 	accepted bool
@@ -201,10 +218,13 @@ type conn struct {
 
 	hwg           sync.WaitGroup // tracks in-flight handler goroutines
 	sem           chan struct{}  // bounds concurrent handlers; nil = unbounded/sequential
+	drainSem      chan struct{}  // bounds concurrent drain answers/controls; nil = unbounded/sequential
 	dispatchOrder dispatchQueue  // pending reader callbacks
 
 	drainMu       sync.Mutex
 	draining      bool
+	drainCh       chan struct{}
+	drainOnce     sync.Once
 	active        int
 	dispatchEnded bool
 	idle          chan struct{}
@@ -218,6 +238,7 @@ type conn struct {
 	// cannot defer or swallow write-failure closure on a renewed generation.
 	deferWriteClose   int
 	writeClosePending bool
+	writeAbortPending bool
 }
 
 func (c *conn) closeNotify() <-chan struct{} {
@@ -274,8 +295,12 @@ func (srv *Server) newConn(rwc net.Conn) *conn {
 	p := &physicalConn{server: srv, rwc: rwc, original: rwc, done: make(chan struct{}), shutdownDone: make(chan struct{})}
 	c := p.newGeneration(nil)
 	p.current = c
-	if _, ok := rwc.(*tls.Conn); ok {
+	if tlsConn, ok := rwc.(*tls.Conn); ok {
 		c.handshakeDone = make(chan struct{})
+		if st := tlsConn.ConnectionState(); st.HandshakeComplete {
+			c.tlsState.Store(&st)
+			close(c.handshakeDone)
+		}
 	}
 	return c
 }
@@ -301,6 +326,7 @@ func (c *conn) readMessage() (m *Message, err error) {
 func (c *conn) serve() {
 	p := c.owner
 	defer func() {
+		c.finishInit(false)
 		if v := recover(); v != nil {
 			c.logPanic(v)
 			_ = p.close()
@@ -327,30 +353,65 @@ func (c *conn) serve() {
 		c.server.untrackConn(c)
 		close(p.done)
 	}()
-	if tlsConn, ok := c.rwc.(*tls.Conn); ok {
-		err := c.handshakeTLS(tlsConn)
+	if tlsConn, ok := c.rwc.(*tls.Conn); ok && c.tlsState.Load() == nil {
+		stage, err := c.handshakeTLS(tlsConn)
+		if err == nil {
+			st := tlsConn.ConnectionState()
+			c.tlsState.Store(&st)
+		}
 		close(c.handshakeDone)
 		if err != nil {
+			c.log(slog.LevelDebug, "diam: TLS handshake failed; closing connection",
+				slog.String("stage", stage), slog.Any(logKeyError, err))
 			return
 		}
-		c.tlsState = new(tls.ConnectionState)
-		*c.tlsState = tlsConn.ConnectionState()
 	}
 	c.accept()
 	if cb := c.server.OnNewConnection; cb != nil {
 		cb(c.writer)
 	}
+	c.finishInit(true)
 	for {
 		m, err := c.readMessage()
 		if err != nil {
 			var restart *TransportRestartError
-			if c.accepted && errors.As(err, &restart) {
-				next := c.renew(SCTPAssociationRestart, restart)
-				if next == nil {
-					break
+			if errors.As(err, &restart) {
+				if c.accepted {
+					next := c.renew(SCTPAssociationRestart, restart)
+					if next == nil {
+						break
+					}
+					c = next
+					continue
 				}
-				c = next
-				continue
+				// RFC 9260 §5.2.4 / RFC 6458 §6.1.1: invalidate the stale
+				// dialed Diameter generation immediately so no stale writes
+				// leak onto the restarted association without fresh CER/CEA.
+				// Do not set c.retirement (which identifies accepted renewal)
+				// so dialed connection owners run normal transport-loss failover
+				// and reconnection.
+				if c.tlsState.Load() != nil {
+					p.tlsRestart.Store(true)
+				}
+				c.fenceWrites()
+				c.closed.Store(true)
+				if reset, ok := p.rwc.(interface{ ResetForRestart() }); ok {
+					reset.ResetForRestart()
+				}
+				c.log(slog.LevelWarn, "diam: dialed SCTP association restarted; closing connection",
+					slog.Uint64("association_id", uint64(restart.AssociationID)),
+					slog.Uint64("inbound_streams", uint64(restart.InboundStreams)),
+					slog.Uint64("outbound_streams", uint64(restart.OutboundStreams)))
+				c.notifyClientGone()
+				_ = p.abort()
+				break
+			}
+			if errors.Is(err, sctp.ErrMessageInterrupted) {
+				// RFC 6733 §2.1 / RFC 6458 §6.1.7: partial-delivery abort
+				// leaves framing unrecoverable; abort the association immediately.
+				c.log(slog.LevelWarn, "diam: SCTP partial delivery aborted; aborting connection", slog.Any(logKeyError, err))
+				_ = p.abort()
+				break
 			}
 			if c.handleReadError(m, err) {
 				continue
@@ -359,7 +420,7 @@ func (c *conn) serve() {
 		}
 		if c.accepted && c.server.RenewAcceptedCER && isAcceptedCER(m) {
 			if h, ok := HandlerAs[AcceptedCERHandler](c.server.handler()); ok {
-				if !c.waitAdmission(time.Now().Add(retirementTimeout)) {
+				if !c.waitAdmission(time.Now().Add(c.server.retirementTimeout())) {
 					c.log(slog.LevelWarn, "diam: CER renewal admission timeout; closing connection")
 					_ = p.close()
 					break
@@ -380,23 +441,29 @@ func (c *conn) serve() {
 // handshakeTLS bounds only the handshake of an accepted connection. RFC 6733
 // §2.1 and §13 require TLS before Diameter messages, so the normal message
 // read deadline starts later.
-func (c *conn) handshakeTLS(tlsConn *tls.Conn) error {
+func (c *conn) handshakeTLS(tlsConn *tls.Conn) (string, error) {
 	var limit time.Duration
 	if c.accepted {
 		limit = c.server.tlsHandshakeTimeout()
 	}
 	if limit > 0 {
 		if err := tlsConn.SetDeadline(time.Now().Add(limit)); err != nil {
-			return err
+			return "set_deadline", err
 		}
 	}
 	err := tlsConn.Handshake()
+	if err != nil {
+		if limit > 0 {
+			_ = tlsConn.SetDeadline(time.Time{})
+		}
+		return "handshake", err
+	}
 	if limit > 0 {
-		if clearErr := tlsConn.SetDeadline(time.Time{}); err == nil {
-			err = clearErr
+		if clearErr := tlsConn.SetDeadline(time.Time{}); clearErr != nil {
+			return "clear_deadline", clearErr
 		}
 	}
-	return err
+	return "", nil
 }
 
 // tlsHandshakeTimeout follows net/http.Server.tlsHandshakeTimeout's minimum
@@ -504,17 +571,60 @@ func (c *conn) handleReadError(m *Message, err error) bool {
 	return false
 }
 
+func (c *conn) beginDrain() {
+	c.drainMu.Lock()
+	c.draining = true
+	c.drainOnce.Do(func() {
+		if c.drainCh != nil {
+			close(c.drainCh)
+		}
+	})
+	c.drainMu.Unlock()
+}
+
+// admitWhileDrainingLocked evaluates whether m is needed to complete active
+// exchanges or graceful disconnect during Shutdown drainage. Caller holds c.drainMu.
+// Concurrency during drainage is bounded by c.drainSem (preserving strict reader
+// arrival order for Message.BeginDispatch without dropping valid retries after
+// rejected answers such as T=1 per RFC 6733 §3).
+func (c *conn) admitWhileDrainingLocked(m *Message, active int) bool {
+	if m == nil || m.Header == nil {
+		return false
+	}
+	h := m.Header
+	isRequest := h.CommandFlags&RequestFlag != 0
+	if h.ApplicationID == 0 {
+		switch h.CommandCode {
+		case DisconnectPeer:
+			// Admit both DPA and crossed DPR during Shutdown drainage (RFC 6733 §5.4).
+			return true
+		case DeviceWatchdog:
+			if !isRequest {
+				return true
+			}
+		}
+	}
+	if !isRequest {
+		if p := c.writer.requests.Load(); p != nil {
+			return p.MatchAnswer(m, false)
+		}
+		return active > 0
+	}
+	return false
+}
+
 // dispatch invokes the handler for m either in the current goroutine
 // (sequential, default) or in a new goroutine (concurrent), depending
 // on Server.MaxConcurrentHandlers. A positive value bounds concurrency
-// via a per-connection semaphore; a negative value is unbounded.
+// via a per-connection semaphore; a negative value is unbounded (bounded by
+// shutdownWorkerLimit during Shutdown drainage).
 func (c *conn) dispatch(m *Message) {
 	if c.retirement.Load() != 0 {
 		return
 	}
 	c.drainMu.Lock()
-	isDPA := m.Header.ApplicationID == 0 && m.Header.CommandCode == DisconnectPeer && m.Header.CommandFlags&RequestFlag == 0
-	if c.draining && !isDPA {
+	draining := c.draining
+	if draining && !c.admitWhileDrainingLocked(m, c.active) {
 		c.drainMu.Unlock()
 		return
 	}
@@ -528,8 +638,41 @@ func (c *conn) dispatch(m *Message) {
 		serverHandler{c.server}.ServeDIAM(c.writer, m)
 		return
 	}
-	if c.sem != nil {
-		c.sem <- struct{}{} // blocks when MaxConcurrentHandlers reached
+	var releaseSem chan struct{}
+	if !draining && c.sem != nil {
+		select {
+		case c.sem <- struct{}{}:
+			releaseSem = c.sem
+		case <-c.drainCh:
+			// Shutdown began while this message waited for a worker slot.
+			// Re-evaluate under draining admission so a needed answer does
+			// not deadlock behind active handlers waiting for it.
+			c.drainMu.Lock()
+			admit := c.admitWhileDrainingLocked(m, c.active-1)
+			c.drainMu.Unlock()
+			if !admit {
+				m.releaseDispatch()
+				c.finishDispatch()
+				return
+			}
+			select {
+			case c.drainSem <- struct{}{}:
+				releaseSem = c.drainSem
+			case <-c.writeClosed:
+				m.releaseDispatch()
+				c.finishDispatch()
+				return
+			}
+		}
+	} else if draining && c.drainSem != nil {
+		select {
+		case c.drainSem <- struct{}{}:
+			releaseSem = c.drainSem
+		case <-c.writeClosed:
+			m.releaseDispatch()
+			c.finishDispatch()
+			return
+		}
 	}
 	c.hwg.Add(1)
 	go func() {
@@ -537,8 +680,8 @@ func (c *conn) dispatch(m *Message) {
 		defer c.finishDispatch()
 		defer m.releaseDispatch()
 		defer func() {
-			if c.sem != nil {
-				<-c.sem
+			if releaseSem != nil {
+				<-releaseSem
 			}
 		}()
 		defer func() {
@@ -631,61 +774,393 @@ type response struct {
 	requests atomic.Pointer[PendingRequests]
 }
 
-// Write writes the message m to the connection.
+// Write writes the message bytes to the connection, bounding gate acquisition
+// and transport I/O by Server.WriteTimeout when configured.
 func (w *response) Write(b []byte) (int, error) {
-	if err := w.lockWriteRequest(b); err != nil {
-		return 0, err
+	return w.writeContext(context.Background(), b, 0, false)
+}
+
+// WriteStream writes the message bytes to the specified stream, bounding gate
+// acquisition and transport I/O by Server.WriteTimeout when configured.
+func (w *response) WriteStream(b []byte, stream uint) (int, error) {
+	return w.writeContext(context.Background(), b, stream, true)
+}
+
+// WriteContext writes the message bytes to the connection while honoring ctx
+// and Server.WriteTimeout across gate acquisition and transport I/O.
+func (w *response) WriteContext(ctx context.Context, b []byte) (int, error) {
+	return w.writeContext(ctx, b, 0, false)
+}
+
+// WriteStreamContext writes the message bytes to stream while honoring ctx and
+// Server.WriteTimeout across gate acquisition and transport I/O.
+func (w *response) WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) {
+	return w.writeContext(ctx, b, stream, true)
+}
+
+// OutboundStreams exposes the underlying SCTP association's negotiated outbound
+// stream count, or 0 for byte-stream/synthetic transports.
+func (w *response) OutboundStreams() uint16 {
+	if s, ok := w.conn.rwc.(interface{ OutboundStreams() uint16 }); ok {
+		return s.OutboundStreams()
 	}
-	n, err, closeConn := w.writeLocked(b, 0, false)
-	w.unlockWrite()
-	if closeConn {
-		w.Close()
+	return 0
+}
+
+func (w *response) writeContext(ctx context.Context, b []byte, stream uint, explicitStream bool) (int, error) {
+	if ctx == nil {
+		return 0, &WriteError{Stage: WriteGate, Delivery: NotSent, Err: errors.New("diam: nil write context")}
 	}
-	return n, err
+	var deadline time.Time
+	var fromTimeout bool
+	if d, ok := ctx.Deadline(); ok {
+		deadline = d
+	}
+	if wt := w.conn.server.WriteTimeout; wt > 0 {
+		wtDeadline := time.Now().Add(wt)
+		if deadline.IsZero() || wtDeadline.Before(deadline) {
+			deadline = wtDeadline
+			fromTimeout = true
+		}
+	}
+	ticket, err := w.lockWriteRequestContext(ctx, deadline, fromTimeout, b)
+	if err != nil {
+		return 0, wrapWriteError(WriteGate, NotSent, err)
+	}
+	delivery := DeliveryUnknown
+	var closeConn bool
+	var abortConn bool
+	defer func() {
+		if ticket != nil {
+			ticket.finish(delivery)
+		}
+		w.unlockWrite()
+		if abortConn {
+			if err := w.conn.abort(); err != nil && !errors.Is(err, net.ErrClosed) {
+				w.conn.log(slog.LevelDebug, "diam: abort connection after write failure", slog.Any(logKeyError, err))
+			}
+			return
+		}
+		if closeConn {
+			w.Close()
+		}
+	}()
+	n, deliv, shouldClose, shouldAbort, writeErr := w.writeLocked(ctx, deadline, fromTimeout, b, stream, explicitStream, &closeConn, &abortConn)
+	delivery = deliv
+	closeConn = closeConn || shouldClose
+	abortConn = abortConn || shouldAbort
+	return n, writeErr
 }
 
 // writeLocked writes a complete frame while owning the physical write gate.
 // bufio caches transport failures: no later frame may follow a partial prefix
 // on a byte stream (RFC 6733 §3).
-func (w *response) writeLocked(b []byte, stream uint, explicitStream bool) (int, error, bool) {
-	if w.conn.server.WriteTimeout > 0 {
-		if err := w.conn.rwc.SetWriteDeadline(time.Now().Add(w.conn.server.WriteTimeout)); err != nil {
-			return 0, err, false
-		}
+func (w *response) writeLocked(
+	ctx context.Context,
+	deadline time.Time,
+	fromTimeout bool,
+	b []byte,
+	stream uint,
+	explicitStream bool,
+	panicClose *bool,
+	panicAbort *bool,
+) (int, DeliveryState, bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, NotSent, false, false, wrapWriteError(WriteGate, NotSent, err)
 	}
-	// Deadline setup can race with retirement's interrupt deadline.
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return 0, NotSent, false, false, wrapWriteError(WriteGate, NotSent, gateDeadlineError(ctx, fromTimeout))
+	}
+	// Check retirement/closure before mutating transport deadlines.
 	if err := w.writeError(); err != nil {
-		return 0, err, false
+		return 0, NotSent, false, false, wrapWriteError(WriteGate, NotSent, err)
 	}
+
 	if msc, ok := w.conn.rwc.(MultistreamConn); ok {
-		if explicitStream {
-			n, err := msc.WriteStream(b, stream)
-			return n, err, false
-		}
-		n, err := msc.Write(b)
-		return n, err, false
+		n, deliv, shouldAbort, err := w.writeMultistreamLocked(ctx, deadline, fromTimeout, msc, b, stream, explicitStream, panicAbort)
+		return n, deliv, false, shouldAbort, err
 	}
-	n, err := w.conn.buf.Write(b)
-	if err == nil {
-		err = w.conn.buf.Flush()
-	}
-	if err != nil {
-		return 0, err, w.conn.recordByteStreamWriteFailure()
-	}
-	return n, nil, false
+	n, deliv, shouldClose, err := w.writeByteStreamLocked(ctx, deadline, fromTimeout, b, panicClose)
+	return n, deliv, shouldClose, false, err
 }
 
-// WriteStream of MultistreamWriter interface.
-func (w *response) WriteStream(b []byte, stream uint) (int, error) {
-	if err := w.lockWriteRequest(b); err != nil {
-		return 0, err
+func (w *response) writeMultistreamLocked(
+	ctx context.Context,
+	deadline time.Time,
+	fromTimeout bool,
+	msc MultistreamConn,
+	b []byte,
+	stream uint,
+	explicitStream bool,
+	panicAbort *bool,
+) (int, DeliveryState, bool, error) {
+	mscCtx, hasNativeCtx := msc.(MultistreamContextWriter)
+	setDeadline := false
+	// Native SCTP SendMsgContext enforces ctx directly; only install a socket
+	// write deadline when Server.WriteTimeout controls the budget (or when the
+	// transport does not implement MultistreamContextWriter).
+	if !deadline.IsZero() && (!hasNativeCtx || fromTimeout) {
+		if err := w.conn.rwc.SetWriteDeadline(deadline); err != nil {
+			return 0, NotSent, false, wrapWriteError(WriteTransport, NotSent, err)
+		}
+		setDeadline = true
+		// Deadline setup can race with retirement's interrupt deadline.
+		if err := w.writeError(); err != nil {
+			return 0, NotSent, false, wrapWriteError(WriteGate, NotSent, err)
+		}
 	}
-	n, err, closeConn := w.writeLocked(b, stream, true)
-	w.unlockWrite()
-	if closeConn {
-		w.Close()
+
+	var (
+		interrupted atomic.Bool
+		cancelStop  func() bool
+		cancelDone  chan struct{}
+	)
+	if !hasNativeCtx && ctx.Done() != nil {
+		cancelDone = make(chan struct{})
+		cancelStop = context.AfterFunc(ctx, func() {
+			interrupted.Store(true)
+			if err := w.conn.rwc.SetWriteDeadline(time.Now()); err != nil && w.writeError() == nil {
+				// Unable to interrupt blocked I/O via socket write deadline:
+				// fence and abort this generation so the writer and gate unblock.
+				w.conn.recordTerminalWriteFailure(false)
+				_ = w.conn.abort()
+			}
+			close(cancelDone)
+		})
 	}
-	return n, err
+	cleanupCancel := func() bool {
+		if cancelStop == nil {
+			return false
+		}
+		stop := cancelStop
+		cancelStop = nil
+		if !stop() {
+			<-cancelDone
+			return true
+		}
+		return false
+	}
+
+	returned := false
+	defer func() {
+		canceledFired := cleanupCancel()
+		if !returned {
+			// Unlike byte streams, multistream transports have no bufio partial
+			// frame buffer; a panic only needs AfterFunc cleanup and restoration
+			// of any internally installed socket write deadline.
+			if (setDeadline || canceledFired) && w.writeError() == nil {
+				if cerr := w.conn.rwc.SetWriteDeadline(time.Time{}); cerr != nil && w.writeError() == nil {
+					if w.conn.recordTerminalWriteFailure(false) && panicAbort != nil {
+						*panicAbort = true
+					}
+				}
+			}
+		}
+	}()
+
+	var (
+		n   int
+		err error
+	)
+	if hasNativeCtx {
+		if explicitStream {
+			n, err = mscCtx.WriteStreamContext(ctx, b, stream)
+		} else {
+			n, err = mscCtx.WriteContext(ctx, b)
+		}
+	} else {
+		if explicitStream {
+			n, err = msc.WriteStream(b, stream)
+		} else {
+			n, err = msc.Write(b)
+		}
+	}
+
+	canceledFired := cleanupCancel()
+	clearDeadlineIfNeeded := func() (abortNow bool, clearErr error) {
+		if (!setDeadline && !canceledFired) || w.writeError() != nil {
+			return false, nil
+		}
+		if cerr := w.conn.rwc.SetWriteDeadline(time.Time{}); cerr != nil && w.writeError() == nil {
+			return w.conn.recordTerminalWriteFailure(false), cerr
+		}
+		return false, nil
+	}
+
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		abortNow, clearErr := clearDeadlineIfNeeded()
+		returned = true
+		if clearErr != nil {
+			return n, Sent, abortNow, wrapWriteError(WriteTransport, Sent, clearErr)
+		}
+		return n, Sent, false, nil
+	}
+
+	delivery := NotSent
+	if n > 0 || errors.Is(err, io.ErrShortWrite) {
+		delivery = DeliveryUnknown
+	}
+	// Unexpected partial writes and association-fatal errors (including
+	// syscall.ETIMEDOUT, which also implements Timeout() == true) MUST be
+	// classified against the original transport error BEFORE caller-deadline
+	// normalization can replace it with context.DeadlineExceeded.
+	if delivery == DeliveryUnknown || isFatalSCTPWriteError(err) {
+		abortNow := w.conn.recordTerminalWriteFailure(false)
+		returned = true
+		return n, delivery, abortNow, wrapWriteError(WriteTransport, delivery, err)
+	}
+
+	callerTimedOut := false
+	if isTimeoutError(err) {
+		if interrupted.Load() && ctx.Err() != nil &&
+			(errors.Is(ctx.Err(), context.Canceled) || !fromTimeout || (!deadline.IsZero() && time.Now().Before(deadline))) {
+			err = ctx.Err()
+			callerTimedOut = true
+		} else if !fromTimeout && !deadline.IsZero() && (ctx.Err() != nil || !time.Now().Before(deadline)) {
+			// Fallback socket deadline was owned by caller ctx (not Server.WriteTimeout)
+			// and expired before context.AfterFunc ran; preserve caller deadline ownership.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			} else {
+				err = context.DeadlineExceeded
+			}
+			callerTimedOut = true
+		}
+	}
+
+	// Transport write timeout (configured WriteTimeout or synthetic transport
+	// timeout while caller ctx is live) is governed by SCTPWriteTimeoutPolicy.
+	if isTransportWriteTimeout(err, ctx, fromTimeout, callerTimedOut) {
+		if w.conn.server.SCTPWriteTimeoutPolicy == SCTPWriteTimeoutClose {
+			abortNow := w.conn.recordTerminalWriteFailure(false)
+			returned = true
+			return n, delivery, abortNow, wrapWriteError(WriteTransport, delivery, err)
+		}
+		abortNow, clearErr := clearDeadlineIfNeeded()
+		returned = true
+		if clearErr != nil {
+			return n, delivery, abortNow, wrapWriteError(WriteTransport, delivery, errors.Join(err, clearErr))
+		}
+		return n, delivery, false, wrapWriteError(WriteTransport, delivery, err)
+	}
+
+	// Confirmed zero-byte per-message rejections (EMSGSIZE, ErrInvalidStream,
+	// caller cancellation/deadline) leave the SCTP association intact (RFC 6458 §3.1.4)
+	// unless clearing the installed socket deadline fails.
+	abortNow, clearErr := clearDeadlineIfNeeded()
+	returned = true
+	if clearErr != nil {
+		return n, delivery, abortNow, wrapWriteError(WriteTransport, delivery, errors.Join(err, clearErr))
+	}
+	return n, delivery, false, wrapWriteError(WriteTransport, delivery, err)
+}
+
+func (w *response) writeByteStreamLocked(
+	ctx context.Context,
+	deadline time.Time,
+	fromTimeout bool,
+	b []byte,
+	panicClose *bool,
+) (int, DeliveryState, bool, error) {
+	setDeadline := false
+	if !deadline.IsZero() {
+		if err := w.conn.rwc.SetWriteDeadline(deadline); err != nil {
+			return 0, NotSent, false, wrapWriteError(WriteTransport, NotSent, err)
+		}
+		setDeadline = true
+		// Deadline setup can race with retirement's interrupt deadline.
+		if err := w.writeError(); err != nil {
+			return 0, NotSent, false, wrapWriteError(WriteGate, NotSent, err)
+		}
+	}
+
+	var (
+		interrupted atomic.Bool
+		cancelStop  func() bool
+		cancelDone  chan struct{}
+	)
+	if ctx.Done() != nil {
+		cancelDone = make(chan struct{})
+		cancelStop = context.AfterFunc(ctx, func() {
+			interrupted.Store(true)
+			if err := w.conn.rwc.SetWriteDeadline(time.Now()); err != nil && w.writeError() == nil {
+				w.conn.recordTerminalWriteFailure(true)
+				_ = w.conn.abort()
+			}
+			close(cancelDone)
+		})
+	}
+	cleanupCancel := func() bool {
+		if cancelStop == nil {
+			return false
+		}
+		stop := cancelStop
+		cancelStop = nil
+		if !stop() {
+			<-cancelDone
+			return true
+		}
+		return false
+	}
+
+	returned := false
+	defer func() {
+		_ = cleanupCancel()
+		if !returned {
+			// A panic inside bufio/transport leaves buffered frame state
+			// unknown: fence subsequent writers before unlocking so partial
+			// buffered bytes can never replay into a later frame.
+			if w.conn.recordTerminalWriteFailure(true) && panicClose != nil {
+				*panicClose = true
+			}
+		}
+	}()
+
+	w.conn.writeCounter.n = 0
+	n, err := w.conn.buf.Write(b)
+	if err == nil {
+		if n != len(b) {
+			err = io.ErrShortWrite
+		} else {
+			err = w.conn.buf.Flush()
+		}
+	}
+
+	canceledFired := cleanupCancel()
+	if err == nil {
+		if (setDeadline || canceledFired) && w.writeError() == nil {
+			if clearErr := w.conn.rwc.SetWriteDeadline(time.Time{}); clearErr != nil && w.writeError() == nil {
+				closeNow := w.conn.recordTerminalWriteFailure(true)
+				returned = true
+				return n, Sent, closeNow, wrapWriteError(WriteTransport, Sent, clearErr)
+			}
+		}
+		returned = true
+		return n, Sent, false, nil
+	}
+	if interrupted.Load() && ctx.Err() != nil && isTimeoutError(err) &&
+		(errors.Is(ctx.Err(), context.Canceled) || !fromTimeout || (!deadline.IsZero() && time.Now().Before(deadline))) {
+		err = ctx.Err()
+	} else if !fromTimeout && !deadline.IsZero() && isTimeoutError(err) && (ctx.Err() != nil || !time.Now().Before(deadline)) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		} else {
+			err = context.DeadlineExceeded
+		}
+	}
+	written := w.conn.writeCounter.n
+	if written < 0 {
+		written = 0
+	}
+	if written > len(b) {
+		written = len(b)
+	}
+	closeNow := w.conn.recordTerminalWriteFailure(true)
+	returned = true
+	return written, DeliveryUnknown, closeNow, wrapWriteError(WriteTransport, DeliveryUnknown, err)
 }
 
 // CurrentWriterStream of MultistreamWriter interface
@@ -730,6 +1205,9 @@ func (w *response) Close() {
 }
 
 // close publishes the local close decision before touching the transport.
+// If a terminal SCTP write failure already decided to abort this generation
+// (for example, while DeferWriteClose was active), close honors that abort
+// immediately rather than blocking on graceful SCTP shutdown.
 func (c *conn) close() error {
 	c.owner.mu.Lock()
 	if c.owner.current != c || c.retirement.Load() != 0 {
@@ -737,6 +1215,10 @@ func (c *conn) close() error {
 		return nil
 	}
 	c.closed.Store(true)
+	c.fenceWrites()
+	abort := c.writeAbortPending
+	c.writeClosePending = false
+	c.writeAbortPending = false
 	if c.owner.closed {
 		c.owner.mu.Unlock()
 		return net.ErrClosed
@@ -744,6 +1226,12 @@ func (c *conn) close() error {
 	c.owner.closed = true
 	c.owner.mu.Unlock()
 	c.notifyClientGone()
+	if abort {
+		if !c.owner.aborted.CompareAndSwap(false, true) {
+			return net.ErrClosed
+		}
+		return c.owner.abortTransport()
+	}
 	return c.owner.closeTransport()
 }
 
@@ -760,9 +1248,13 @@ func (w *response) RemoteAddr() net.Addr {
 	return w.conn.rwc.RemoteAddr()
 }
 
-// TLS returns the TLS connection state, or nil.
+// TLS returns a snapshot copy of the TLS connection state, or nil.
 func (w *response) TLS() *tls.ConnectionState {
-	return w.conn.tlsState
+	if st := w.conn.tlsState.Load(); st != nil {
+		cp := *st
+		return &cp
+	}
+	return nil
 }
 
 // Dictionary returns the dictionary parser associated to this connection.
@@ -1058,13 +1550,26 @@ type Server struct {
 	Handler     Handler
 	Dict        *dict.Parser  // Selected parser; nil uses the shared, initially base-only dict.Default
 	ReadTimeout time.Duration // maximum duration before timing out read of the request
-	// WriteTimeout is the maximum duration before timing out a write. On
-	// byte-stream transports (TCP and TLS), a failed write closes the
-	// connection because a partial frame may already be on the wire and the
-	// buffered writer cannot be reused (RFC 6733 §3). On SCTP
-	// (MultistreamConn), each send is a complete message so a per-message
-	// write error is returned without closing the association.
+	// WriteTimeout is the maximum duration for a complete write operation,
+	// covering both waiting on the connection's write gate and transport I/O.
+	// On byte-stream transports (TCP and TLS), a failed transport write fences
+	// subsequent writes and closes the connection because a partial frame may
+	// already be on the wire and the buffered writer cannot be reused (RFC 6733 §3).
+	// On SCTP (MultistreamConn), per-message unsent rejections (EMSGSIZE,
+	// ErrInvalidStream, caller cancellation with zero bytes queued) keep the
+	// association open; transport write timeouts follow SCTPWriteTimeoutPolicy
+	// (closing by default).
 	WriteTimeout time.Duration
+
+	// SCTPWriteTimeoutPolicy controls how confirmed zero-byte transport write
+	// timeouts on SCTP (MultistreamConn) connections are handled. Zero defaults
+	// to SCTPWriteTimeoutClose, retiring stalled associations fail-fast.
+	SCTPWriteTimeoutPolicy SCTPWriteTimeoutPolicy
+
+	// RetirementTimeout bounds accepted generation retirement (write quiescence,
+	// protocol admission, and HandleRetire/HandleRetireContext). Zero defaults
+	// to one second.
+	RetirementTimeout time.Duration
 	// TLSHandshakeTimeout limits the TLS handshake of connections accepted by
 	// Serve; dialed connections are not affected. Zero defaults to 10 seconds;
 	// a negative value disables the handshake deadline. Positive ReadTimeout
@@ -1101,6 +1606,12 @@ type Server struct {
 	// listener, Connection() returns the original *sctp.Conn directly.
 	// For TLS, first unwrap *tls.Conn with NetConn().
 	SCTPPartialReliability bool
+
+	// SCTPConfig optionally overrides default SCTP association parameters
+	// (stream counts, socket buffers, NoDelay, DelayedSACK, CloseTimeout,
+	// PartialReliability) for listeners and dialed connections opened by this
+	// Server. When PartialReliability is nil, SCTPPartialReliability applies.
+	SCTPConfig *SCTPConfig
 
 	// DecodeLimits bounds memory and CPU spent decoding incoming messages on
 	// this server. Zero fields keep the default protocol/dictionary limits.
@@ -1202,6 +1713,32 @@ type Server struct {
 	listeners map[net.Listener]struct{}
 	conns     map[*physicalConn]struct{}
 	closed    bool
+	stopCh    chan struct{}
+}
+
+func (srv *Server) stopSignal() <-chan struct{} {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if srv.stopCh == nil {
+		srv.stopCh = make(chan struct{})
+		if srv.closed {
+			close(srv.stopCh)
+		}
+	}
+	return srv.stopCh
+}
+
+func (srv *Server) closeStopChLocked() {
+	if srv.stopCh == nil {
+		srv.stopCh = make(chan struct{})
+		close(srv.stopCh)
+		return
+	}
+	select {
+	case <-srv.stopCh:
+	default:
+		close(srv.stopCh)
+	}
 }
 
 // ConfigureHandlerBeforeServe atomically installs a handler and chains connection
@@ -1248,14 +1785,14 @@ var ErrServerClosed = fmt.Errorf("diam: Server closed")
 // The error joins every failure to close a listener or a connection.
 func (srv *Server) Close() error {
 	srv.mu.Lock()
-	defer srv.mu.Unlock()
 	srv.closed = true
-	var errs []error
+	srv.closeStopChLocked()
+	listeners := make([]net.Listener, 0, len(srv.listeners))
 	for l := range srv.listeners {
-		if err := l.Close(); err != nil {
-			errs = append(errs, err)
-		}
+		listeners = append(listeners, l)
 	}
+	srv.listeners = nil
+	handshaking := make([]*physicalConn, 0, len(srv.conns))
 	for c := range srv.conns {
 		c.mu.Lock()
 		handshakeDone := c.current.handshakeDone
@@ -1264,19 +1801,68 @@ func (srv *Server) Close() error {
 			select {
 			case <-handshakeDone:
 			default:
-				if err := c.close(); err != nil && !errors.Is(err, net.ErrClosed) {
-					errs = append(errs, err)
-				}
+				handshaking = append(handshaking, c)
 			}
 		}
 	}
-	srv.listeners = nil
+	srv.mu.Unlock()
+
+	var errs []error
+	for _, l := range listeners {
+		if err := l.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(handshaking) > 0 {
+		errs = append(errs, abortConnectionsCollect(handshaking)...)
+	}
 	return errors.Join(errs...)
 }
 
-// Shutdown stops accepting connections, waits for active handlers, runs
-// OnShutdownConnection for each live generation, and closes their transports.
-// When ctx expires, remaining transports are closed and ctx.Err is returned.
+const (
+	shutdownWorkerLimit = 64
+	abortWorkerLimit    = 32
+)
+
+func (srv *Server) shutdownSnapshot() (listeners []net.Listener, conns []*physicalConn, handshaking []*physicalConn) {
+	srv.mu.Lock()
+	srv.closed = true
+	srv.closeStopChLocked()
+	listeners = make([]net.Listener, 0, len(srv.listeners))
+	for l := range srv.listeners {
+		listeners = append(listeners, l)
+	}
+	srv.listeners = nil
+	conns = make([]*physicalConn, 0, len(srv.conns))
+	for p := range srv.conns {
+		conns = append(conns, p)
+		p.mu.Lock()
+		p.draining = true
+		c := p.current
+		handshakeDone := c.handshakeDone
+		c.beginDrain()
+		p.mu.Unlock()
+		if handshakeDone != nil {
+			select {
+			case <-handshakeDone:
+			default:
+				handshaking = append(handshaking, p)
+			}
+		}
+	}
+	srv.mu.Unlock()
+	return listeners, conns, handshaking
+}
+
+// Shutdown stops accepting connections, waits for initialization and active
+// handlers (while continuing to admit matched pending answers and base
+// DPR/DPA/DWA), runs OnShutdownConnection for each initialized live generation,
+// and closes their transports. During drainage, concurrent callbacks are bounded
+// by MaxConcurrentHandlers (or 64 when negative) on a separate drain semaphore
+// in reader arrival order, so drain callbacks handling pending answers or base
+// DPR/DPA/DWA should return promptly without waiting on further inbound messages
+// from the same connection; if all drain slots stall until ctx expires,
+// remaining transports are aborted concurrently and ctx.Err is returned.
 // A caller can use the hook to send a DPR before each transport closes.
 // Shutdown abandons any renewal in progress and closes its physical connection.
 // A retired generation does not receive the hook: after an association restart
@@ -1285,42 +1871,128 @@ func (srv *Server) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("diam: nil shutdown context")
 	}
-	srv.mu.Lock()
-	srv.closed = true
-	conns := make([]*physicalConn, 0, len(srv.conns))
-	for p := range srv.conns {
-		conns = append(conns, p)
-		p.mu.Lock()
-		p.draining = true
-		c := p.current
-		c.drainMu.Lock()
-		c.draining = true
-		c.drainMu.Unlock()
-		p.mu.Unlock()
+	listeners, conns, handshaking := srv.shutdownSnapshot()
+	var shutdownErrs []error
+	for _, l := range listeners {
+		if err := l.Close(); err != nil {
+			shutdownErrs = append(shutdownErrs, err)
+		}
 	}
-	srv.mu.Unlock()
-	closeErr := srv.Close()
-	for _, p := range conns {
-		p.shutdownOnce.Do(func() { go srv.shutdownConn(ctx, p) })
+	// Connections still in TLS handshake have no Diameter session to drain;
+	// abort them concurrently so graceful SCTP/TLS close cannot stall Shutdown.
+	if len(handshaking) > 0 {
+		abortConnections(handshaking, true)
+	}
+	if len(conns) > 0 {
+		workers := min(len(conns), shutdownWorkerLimit)
+		work := make(chan *physicalConn, len(conns))
+		for _, p := range conns {
+			work <- p
+		}
+		close(work)
+		for range workers {
+			go func() {
+				for p := range work {
+					p.shutdownOnce.Do(func() { srv.shutdownConn(ctx, p) })
+				}
+			}()
+		}
 	}
 	for _, p := range conns {
 		for _, done := range []<-chan struct{}{p.shutdownDone, p.done} {
 			select {
 			case <-done:
 			case <-ctx.Done():
-				for _, pending := range conns {
-					_ = pending.close()
-				}
+				abortConnections(conns, false)
 				return ctx.Err()
 			}
 		}
+		if p.shutdownErr != nil {
+			shutdownErrs = append(shutdownErrs, p.shutdownErr)
+		}
 	}
-	return closeErr
+	return errors.Join(shutdownErrs...)
+}
+
+const abortJoinGrace = 100 * time.Millisecond
+
+func abortConnectionsCollect(conns []*physicalConn) []error {
+	if len(conns) == 0 {
+		return nil
+	}
+	workers := min(len(conns), abortWorkerLimit)
+	work := make(chan *physicalConn, len(conns))
+	for _, p := range conns {
+		work <- p
+	}
+	close(work)
+	var (
+		mu   sync.Mutex
+		errs []error
+		wg   sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for p := range work {
+				if err := p.abort(); err != nil && !errors.Is(err, net.ErrClosed) {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return errs
+}
+
+func abortConnections(conns []*physicalConn, async bool) {
+	if len(conns) == 0 {
+		return
+	}
+	workers := min(len(conns), abortWorkerLimit)
+	work := make(chan *physicalConn, len(conns))
+	for _, p := range conns {
+		work <- p
+	}
+	close(work)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for p := range work {
+				_ = p.abort()
+			}
+		}()
+	}
+	if async {
+		return
+	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(abortJoinGrace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 func (srv *Server) shutdownConn(ctx context.Context, p *physicalConn) {
 	defer close(p.shutdownDone)
-	defer func() { _ = p.close() }()
+	defer func() {
+		if ctx.Err() != nil {
+			_ = p.abort()
+			return
+		}
+		_ = p.close()
+	}()
 	p.mu.Lock()
 	c, retired := p.current, p.retired
 	if p.closed || c.retirement.Load() != 0 {
@@ -1328,6 +2000,20 @@ func (srv *Server) shutdownConn(ctx context.Context, p *physicalConn) {
 		return
 	}
 	p.mu.Unlock()
+	// Wait for connection initialization (TLS handshake, HandleAccept,
+	// OnNewConnection) before draining or running OnShutdownConnection.
+	if c.initDone != nil {
+		select {
+		case <-c.initDone:
+		case <-c.done:
+			return
+		case <-ctx.Done():
+			return
+		}
+		if !c.initOK.Load() {
+			return
+		}
+	}
 	if retired != nil {
 		select {
 		case <-retired.done:
@@ -1358,7 +2044,15 @@ func (srv *Server) shutdownConn(ctx context.Context, p *physicalConn) {
 	default:
 	}
 	if srv.OnShutdownConnection != nil {
-		srv.OnShutdownConnection(ctx, c.writer)
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					c.logPanic(v)
+					p.shutdownErr = fmt.Errorf("diam: shutdown callback panicked: %v", v)
+				}
+			}()
+			srv.OnShutdownConnection(ctx, c.writer)
+		}()
 	}
 }
 
@@ -1465,7 +2159,7 @@ func (srv *Server) ListenAndServe() (err error) {
 	if len(addr) == 0 {
 		addr = ":3868"
 	}
-	l, e := multistreamListen(network, addr, srv.SCTPPartialReliability)
+	l, e := multistreamListen(network, addr, srv.SCTPPartialReliability, srv.SCTPConfig)
 	if e != nil {
 		return e
 	}
@@ -1485,6 +2179,7 @@ func (srv *Server) Serve(l net.Listener) error {
 		return ErrServerClosed
 	}
 	defer srv.trackListener(l, false)
+	stopCh := srv.stopSignal()
 	var tempDelay time.Duration // how long to sleep on accept failure
 	for {
 		rw, e := l.Accept()
@@ -1505,7 +2200,13 @@ func (srv *Server) Serve(l net.Listener) error {
 					slog.Any(logKeyError, e), slog.Duration(logKeyRetryIn, tempDelay))
 				srv.logger().LogAttrs(context.Background(), slog.LevelWarn,
 					"diam: accept failed; retrying", attrs...)
-				time.Sleep(tempDelay)
+				timer := time.NewTimer(tempDelay)
+				select {
+				case <-timer.C:
+				case <-stopCh:
+					timer.Stop()
+					return ErrServerClosed
+				}
 				continue
 			}
 			// Returned, not logged: the caller decides how to report it,
@@ -1595,7 +2296,7 @@ func (srv *Server) ListenAndServeTLS(certFile, keyFile string) (err error) {
 			return err
 		}
 	}
-	conn, err := multistreamListen(network, addr, srv.SCTPPartialReliability)
+	conn, err := multistreamListen(network, addr, srv.SCTPPartialReliability, srv.SCTPConfig)
 	if err != nil {
 		return err
 	}

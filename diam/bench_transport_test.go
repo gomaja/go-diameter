@@ -43,7 +43,10 @@ func benchmarkDiamTransport(b *testing.B, network string) {
 	}()
 
 	// Use the same dialer the library uses internally
-	dialer := getMultistreamDialer(network, 0, nil, false)
+	dialer, err := getMultistreamDialer(network, 0, nil, false, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
 	rwc, err := dialer.Dial(network, ln.Addr().String())
 	if err != nil {
 		b.Skipf("cannot dial %s: %v", network, err)

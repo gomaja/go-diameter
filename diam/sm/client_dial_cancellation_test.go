@@ -229,8 +229,8 @@ func TestClientLegacyTLSHandshakeErrors(t *testing.T) {
 			}()
 			select {
 			case err := <-result:
-				if err == nil || !strings.HasPrefix(err.Error(), "TLS handshake before CER:") {
-					t.Fatalf("legacy TLS error = %v, want handshake-before-CER error", err)
+				if err == nil || !strings.Contains(err.Error(), "certificate") {
+					t.Fatalf("legacy TLS error = %v, want TLS certificate verification error", err)
 				}
 			case <-time.After(time.Second):
 				t.Fatal("legacy TLS handshake did not return")

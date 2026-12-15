@@ -127,7 +127,7 @@ func retiredConnection(c diam.Conn) bool {
 	l, ok := diam.ConnAs[diam.ConnLifecycle](c)
 	return ok && l.RetirementReason() != 0
 }
-func (s *session) isRetired() bool { return s.retired.Load() || retiredConnection(s.c) }
+func (s *session) isRetired() bool { return s.retired.Load() || (s.inbound && retiredConnection(s.c)) }
 
 // CanRenewAcceptedCER is a pure eligibility check. Ordered actor admission
 // commits a preceding DPR before this check (RFC 6733 §§5.4, 5.6).

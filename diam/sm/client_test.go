@@ -559,15 +559,21 @@ type testLocalAddrDiamConn struct {
 
 func (d *testLocalAddrDiamConn) Write(b []byte) (int, error)                    { return 0, nil }
 func (d *testLocalAddrDiamConn) WriteStream(b []byte, stream uint) (int, error) { return 0, nil }
-func (d *testLocalAddrDiamConn) Close()                                         { d.closed.Store(true) }
-func (d *testLocalAddrDiamConn) Closed() bool                                   { return d.closed.Load() }
-func (d *testLocalAddrDiamConn) LocalAddr() net.Addr                            { return d.localAddr }
-func (d *testLocalAddrDiamConn) RemoteAddr() net.Addr                           { return nil }
-func (d *testLocalAddrDiamConn) TLS() *tls.ConnectionState                      { return nil }
-func (d *testLocalAddrDiamConn) Dictionary() *dict.Parser                       { return nil }
-func (d *testLocalAddrDiamConn) Context() context.Context                       { return context.Background() }
-func (d *testLocalAddrDiamConn) SetContext(c context.Context)                   {}
-func (d *testLocalAddrDiamConn) Connection() net.Conn                           { return nil }
+func (d *testLocalAddrDiamConn) WriteContext(_ context.Context, b []byte) (int, error) {
+	return d.Write(b)
+}
+func (d *testLocalAddrDiamConn) WriteStreamContext(_ context.Context, b []byte, s uint) (int, error) {
+	return d.WriteStream(b, s)
+}
+func (d *testLocalAddrDiamConn) Close()                       { d.closed.Store(true) }
+func (d *testLocalAddrDiamConn) Closed() bool                 { return d.closed.Load() }
+func (d *testLocalAddrDiamConn) LocalAddr() net.Addr          { return d.localAddr }
+func (d *testLocalAddrDiamConn) RemoteAddr() net.Addr         { return nil }
+func (d *testLocalAddrDiamConn) TLS() *tls.ConnectionState    { return nil }
+func (d *testLocalAddrDiamConn) Dictionary() *dict.Parser     { return nil }
+func (d *testLocalAddrDiamConn) Context() context.Context     { return context.Background() }
+func (d *testLocalAddrDiamConn) SetContext(c context.Context) {}
+func (d *testLocalAddrDiamConn) Connection() net.Conn         { return nil }
 
 func newTestLocalAddrDiamConn(localAddrValue string) diam.Conn {
 	return &testLocalAddrDiamConn{

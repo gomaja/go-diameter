@@ -528,6 +528,14 @@ func (c *messageErrorCaptureConn) WriteStream(b []byte, _ uint) (int, error) {
 	return c.Write(b)
 }
 
+func (c *messageErrorCaptureConn) WriteContext(_ context.Context, b []byte) (int, error) {
+	return c.Write(b)
+}
+
+func (c *messageErrorCaptureConn) WriteStreamContext(_ context.Context, b []byte, s uint) (int, error) {
+	return c.WriteStream(b, s)
+}
+
 func (c *messageErrorCaptureConn) Close()                         { c.closed.Store(true) }
 func (c *messageErrorCaptureConn) Closed() bool                   { return c.closed.Load() }
 func (c *messageErrorCaptureConn) LocalAddr() net.Addr            { return nil }

@@ -61,7 +61,7 @@ func TestAcceptedCERWithoutEligibilityDoesNotWaitForRetirement(t *testing.T) {
 				synctest.Wait()
 				// Unsupported renewal retains normal ordered dispatch even when
 				// the previous callback takes longer than retirement permits.
-				time.Sleep(retirementTimeout + time.Millisecond)
+				time.Sleep(defaultRetirementTimeout + time.Millisecond)
 				synctest.Wait()
 				select {
 				case <-transport.closed:

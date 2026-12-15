@@ -5,6 +5,7 @@
 package diamtest
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -16,11 +17,25 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/dict"
 )
+
+const defaultCloseTimeout = 500 * time.Millisecond
+
+type onceCloseListener struct {
+	net.Listener
+	once sync.Once
+}
+
+func (l *onceCloseListener) Close() error {
+	err := net.ErrClosed
+	l.once.Do(func() { err = l.Listener.Close() })
+	return err
+}
 
 // A Server is a Diameter server listening on a system-chosen port on the
 // local loopback interface, for use in end-to-end tests.
@@ -30,6 +45,12 @@ type Server struct {
 	Listener net.Listener
 	TLS      *tls.Config
 	Config   *diam.Server
+
+	mu        sync.Mutex
+	starting  bool
+	started   bool
+	closed    bool
+	serveDone chan struct{}
 }
 
 // NewServer starts and returns a new Server.
@@ -64,8 +85,12 @@ func NewServerNetwork(network string, handler diam.Handler, dp *dict.Parser) *Se
 //
 // The caller should call Close when finished, to shut it down.
 func NewUnstartedServerNetwork(network string, handler diam.Handler, dp *dict.Parser) *Server {
+	if len(network) == 0 {
+		network = "tcp"
+	}
 	return &Server{
-		Listener: newLocalListener(network),
+		Network:  network,
+		Listener: &onceCloseListener{Listener: newLocalListener(network)},
 		Config: &diam.Server{
 			Network: network,
 			Handler: handler,
@@ -78,12 +103,26 @@ func newLocalListener(network string) net.Listener {
 	if len(network) == 0 {
 		network = "tcp"
 	}
+	switch network {
+	case "tcp6", "sctp6":
+		l, err := diam.MultistreamListen(network, "[::1]:0")
+		if err != nil {
+			panic(fmt.Sprintf("diamtest: failed to listen on network %s: %v", network, err))
+		}
+		return l
+	case "tcp4", "sctp4":
+		l, err := diam.MultistreamListen(network, "127.0.0.1:0")
+		if err != nil {
+			panic(fmt.Sprintf("diamtest: failed to listen on network %s: %v", network, err))
+		}
+		return l
+	}
 	l, err := diam.MultistreamListen(network, "127.0.0.1:0")
 	if err == nil {
 		return l
 	}
-	// Fall back to IPv6 loopback, as net/http/httptest does. The IPv4
-	// failure is reported only if the fallback fails as well.
+	// Fall back to IPv6 loopback for family-unspecified networks, as
+	// net/http/httptest does. Report the IPv4 error only if IPv6 also fails.
 	var fallback string
 	switch network {
 	case "sctp":
@@ -102,12 +141,29 @@ func newLocalListener(network string) net.Listener {
 
 // Start starts a server from NewUnstartedServer.
 func (s *Server) Start() {
-	if s.Addr != "" {
+	s.mu.Lock()
+	if s.starting || s.started || s.Addr != "" {
+		s.mu.Unlock()
 		panic("Server already started")
 	}
-	s.Addr = s.Listener.Addr().String()
+	if s.closed {
+		s.mu.Unlock()
+		panic("Server already closed")
+	}
+	if _, wrapped := s.Listener.(*onceCloseListener); !wrapped {
+		s.Listener = &onceCloseListener{Listener: s.Listener}
+	}
+	ln := s.Listener
+	s.Addr = ln.Addr().String()
+	s.starting = true
+	s.started = true
+	done := make(chan struct{})
+	s.serveDone = done
+	s.mu.Unlock()
+
 	go func() {
-		if err := s.Config.Serve(s.Listener); err != nil && !errors.Is(err, diam.ErrServerClosed) {
+		defer close(done)
+		if err := s.Config.Serve(ln); err != nil && !errors.Is(err, diam.ErrServerClosed) {
 			panic(err)
 		}
 	}()
@@ -115,39 +171,116 @@ func (s *Server) Start() {
 
 // StartTLS starts TLS on a server from NewUnstartedServer.
 func (s *Server) StartTLS() {
-	if s.Addr != "" {
+	s.mu.Lock()
+	if s.starting || s.started || s.Addr != "" {
+		s.mu.Unlock()
 		panic("Server already started")
 	}
+	if s.closed {
+		s.mu.Unlock()
+		panic("Server already closed")
+	}
+	s.starting = true
+	baseTLS := s.TLS
+	baseListener := s.Listener
+	s.mu.Unlock()
+
 	cert, err := newLocalhostCertificate()
 	if err != nil {
+		s.mu.Lock()
+		s.starting = false
+		s.mu.Unlock()
 		panic(fmt.Sprintf("diamtest: NewTLSServer: %v", err))
 	}
-	if s.TLS != nil {
-		s.TLS = diam.TLSConfigClone(s.TLS)
+	var tlsCfg *tls.Config
+	if baseTLS != nil {
+		tlsCfg = diam.TLSConfigClone(baseTLS)
 	} else {
-		s.TLS = new(tls.Config)
+		tlsCfg = new(tls.Config)
 	}
-	/*
-		if s.TLS.NextProtos == nil {
-			s.TLS.NextProtos = []string{"diameter"}
-		}
-	*/
-	if len(s.TLS.Certificates) == 0 {
-		s.TLS.Certificates = []tls.Certificate{cert}
+	if len(tlsCfg.Certificates) == 0 {
+		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
-	tlsListener := tls.NewListener(s.Listener, s.TLS)
+	tlsListener := &onceCloseListener{Listener: tls.NewListener(baseListener, tlsCfg)}
+
+	s.mu.Lock()
+	if s.closed {
+		s.starting = false
+		s.mu.Unlock()
+		_ = tlsListener.Close()
+		panic("Server already closed")
+	}
+	s.TLS = tlsCfg
 	s.Listener = tlsListener
-	s.Addr = s.Listener.Addr().String()
+	s.Addr = tlsListener.Addr().String()
+	s.started = true
+	done := make(chan struct{})
+	s.serveDone = done
+	s.mu.Unlock()
+
 	go func() {
-		if err := s.Config.Serve(s.Listener); err != nil && !errors.Is(err, diam.ErrServerClosed) {
+		defer close(done)
+		if err := s.Config.Serve(tlsListener); err != nil && !errors.Is(err, diam.ErrServerClosed) {
 			panic(err)
 		}
 	}()
 }
 
-// Close shuts down the server.
+// CloseContext shuts down the server, closes any unstarted listener, drains
+// established connections within ctx (aborting remaining transports if ctx
+// expires), and waits for the serve goroutine to exit.
+func (s *Server) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	s.closed = true
+	started := s.started
+	serveDone := s.serveDone
+	ln := s.Listener
+	s.mu.Unlock()
+
+	if !started {
+		var errs []error
+		if ln != nil {
+			if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
+		}
+		if s.Config != nil {
+			if err := s.Config.Close(); err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	var errs []error
+	if err := s.Config.Shutdown(ctx); err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		errs = append(errs, err)
+	}
+	if ln != nil {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	if serveDone != nil {
+		select {
+		case <-serveDone:
+		case <-ctx.Done():
+			errs = append(errs, ctx.Err())
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Close shuts down the server, closes its listener even if never started,
+// drains established connections with a bounded grace period (aborting any
+// remaining transports on timeout), and joins the serve goroutine.
 func (s *Server) Close() {
-	if err := s.Config.Close(); err != nil && !errors.Is(err, diam.ErrServerClosed) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCloseTimeout)
+	defer cancel()
+	if err := s.CloseContext(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		panic(err)
 	}
 }
