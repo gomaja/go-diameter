@@ -113,6 +113,12 @@ func (c *Core) receive(es []Effect, in Input) (out []Effect) {
 		return c.discard(es, in, diam.ProtocolUnexpectedMessage, 0)
 	}
 	if in.Error != nil {
+		// RFC 3539 Appendix A: discard recoverable non-base application messages
+		// during REOPEN rather than emitting application error answers, while
+		// preserving fatal framing errors and base-protocol handling.
+		if c.phase == Open && !base.IsCommand(m) && c.cfg.Watchdog && c.wd.State == "REOPEN" && !originalFatal && !in.Error.Fatal {
+			return c.discard(es, in, "", 0)
+		}
 		return c.messageError(es, in, originalFatal)
 	}
 	if in.ErrorInput {
@@ -133,7 +139,17 @@ func (c *Core) receive(es []Effect, in Input) (out []Effect) {
 		}
 		return c.reject(es, in, diam.ProtocolInvalidRequest, err)
 	}
+	// RFC 3539 Appendix A: discard non-base application messages while in REOPEN
+	// before application-level rejection or dispatch.
+	if c.phase == Open && !base.IsCommand(m) && c.cfg.Watchdog && c.wd.State == "REOPEN" {
+		return c.discard(es, in, "", 0)
+	}
 	if rejection := base.ValidateRequest(m, c.caps.LocalApplications, c.cfg.ValidateRequests, c.cfg.RejectUnknownMandatoryAVPs); rejection != nil {
+		// Supported-application unknown commands credit valid peer activity identically
+		// whether rejected by ValidateRequests or by the unhandled-command path.
+		if c.phase == Open && rejection.Kind == diam.ProtocolUnsupportedCommand && base.SupportsApplication(c.caps.LocalApplications, m.Header.ApplicationID) {
+			es = c.validActivity(es)
+		}
 		return c.requestError(es, in, rejection)
 	}
 	if c.phase == PreCER {

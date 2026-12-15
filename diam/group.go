@@ -27,12 +27,28 @@ func DecodeGrouped(data datatype.Grouped, application uint32, dictionary *dict.P
 	return DecodeGroupedFromBytes([]byte(data), application, dictionary)
 }
 
+// DecodeGroupedWithSnapshot decodes a Grouped AVP against an explicit immutable
+// dictionary Snapshot. A nil snapshot falls back to dict.Default.Snapshot().
+func DecodeGroupedWithSnapshot(data datatype.Grouped, application uint32, snapshot *dict.Snapshot) (*GroupedAVP, error) {
+	if snapshot == nil {
+		snapshot = dict.Default.Snapshot()
+	}
+	g, err := decodeGroupedFromBytes([]byte(data), application, snapshot, 1, snapshot.MaxGroupedDepth(), false, nil)
+	if err != nil {
+		for _, a := range g.AVP {
+			ownAVPData(a)
+		}
+	}
+	return g, err
+}
+
 // DecodeGroupedFromBytes decodes a Grouped AVP directly from a raw byte slice,
 // avoiding the intermediate datatype.Grouped copy. b is the payload of a
 // Grouped AVP at level 1; nesting is limited, and dictionary used, as
 // described for DecodeAVP.
 func DecodeGroupedFromBytes(b []byte, application uint32, dictionary *dict.Parser) (*GroupedAVP, error) {
-	g, err := decodeGroupedFromBytes(b, application, decodingSnapshot(dictionary), 1, false)
+	snapshot := decodingSnapshot(dictionary)
+	g, err := decodeGroupedFromBytes(b, application, snapshot, 1, snapshot.MaxGroupedDepth(), false, nil)
 	if err != nil {
 		// The members are returned to the caller, so the fallback bytes of
 		// the ones that failed must not alias b.
@@ -45,12 +61,15 @@ func DecodeGroupedFromBytes(b []byte, application uint32, dictionary *dict.Parse
 
 // decodeGroupedFromBytes decodes the payload of a Grouped AVP whose members
 // are enclosed by depth Grouped AVPs.
-func decodeGroupedFromBytes(b []byte, application uint32, dictionary *dict.Snapshot, depth int, failedAVP bool) (*GroupedAVP, error) {
+func decodeGroupedFromBytes(b []byte, application uint32, dictionary *dict.Snapshot, depth, maxDepth int, failedAVP bool, budget *decodeBudget) (*GroupedAVP, error) {
 	g := &GroupedAVP{}
 	var errs *decodeErrors
 	for n := 0; n < len(b); {
-		a, err := decodeAVP(b[n:], application, dictionary, depth, failedAVP)
+		a, err := decodeAVPWithLimits(b[n:], application, dictionary, depth, maxDepth, failedAVP, budget)
 		if err != nil {
+			if errors.Is(err, ErrDecodeLimit) {
+				return g, err
+			}
 			var lengthErr *avpLengthError
 			if errors.As(err, &lengthErr) {
 				return g, lengthErr
@@ -98,15 +117,12 @@ func (g *GroupedAVP) Serialize() []byte {
 	b := make([]byte, g.Len())
 	var n int
 	for _, a := range g.AVP {
+		if a == nil {
+			continue
+		}
 		var payload []byte
-		switch data := a.Data.(type) {
-		case nil:
-		case *datatype.Address:
-			if data != nil {
-				payload = data.Serialize()
-			}
-		default:
-			payload = data.Serialize()
+		if !isNilDatatype(a.Data) {
+			payload = a.Data.Serialize()
 		}
 		hl := a.serializeHeaderTo(b[n:], len(payload))
 		copy(b[n+hl:], payload)

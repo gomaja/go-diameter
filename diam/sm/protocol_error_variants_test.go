@@ -294,12 +294,12 @@ func TestProtocolErrorValidationResultVariantsWire(t *testing.T) {
 					}
 					wantLog := ""
 					wantLevel := slog.LevelWarn
-					if validate {
-						assertProtocolEvent(t, protocolEvent(t, p.events), p.conn, &header, diam.ProtocolInvalidRequest, tc.code, false, diam.ProtocolReplyWritten, tc.code)
-						wantLog = "sm: invalid request"
-					} else if tc.code == 3001 {
+					if tc.code == 3001 {
 						assertProtocolEvent(t, protocolEvent(t, p.events), p.conn, &header, diam.ProtocolUnsupportedCommand, 3001, false, diam.ProtocolReplyWritten, 3001)
 						wantLog, wantLevel = "sm: unsupported command answered", slog.LevelInfo
+					} else if validate {
+						assertProtocolEvent(t, protocolEvent(t, p.events), p.conn, &header, diam.ProtocolInvalidRequest, tc.code, false, diam.ProtocolReplyWritten, tc.code)
+						wantLog = "sm: invalid request"
 					}
 					p.usable(t)
 					select {

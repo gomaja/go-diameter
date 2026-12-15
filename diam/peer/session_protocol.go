@@ -591,7 +591,7 @@ func (s *session) recordProtocol(in protocol.Input, n protocol.Notification) {
 			text = "peer: error answer failed; closing connection"
 		case n.Protocol == diam.ProtocolCERRejected:
 			text = "peer: build rejected CER answer failed; closing connection"
-		case n.Diagnostic == "unhandled":
+		case n.Diagnostic == "unhandled" || n.Protocol == diam.ProtocolUnsupportedCommand || n.Protocol == diam.ProtocolUnsupportedApplication:
 			if msg != nil {
 				s.m.report(s, msg, fmt.Errorf("peer: unhandled message %d/%d", msg.Header.ApplicationID, msg.Header.CommandCode))
 			}
@@ -645,14 +645,14 @@ func (s *session) recordProtocol(in protocol.Input, n protocol.Notification) {
 		}
 		return
 	}
-	if n.Diagnostic == "unhandled" && msg != nil {
+	if (n.Diagnostic == "unhandled" || n.Protocol == diam.ProtocolUnsupportedCommand || n.Protocol == diam.ProtocolUnsupportedApplication) && msg != nil {
 		s.m.report(s, msg, fmt.Errorf("peer: unhandled message %d/%d", msg.Header.ApplicationID, msg.Header.CommandCode))
 		return
 	}
 	if n.Protocol == diam.ProtocolCERRejected && n.CauseError == nil {
 		return
 	}
-	if n.CauseError == nil && (n.Protocol == diam.ProtocolInvalidRequest || n.Protocol == diam.ProtocolUnsupportedAVP || n.Protocol == diam.ProtocolUnsupportedApplication) {
+	if n.CauseError == nil && (n.Protocol == diam.ProtocolInvalidRequest || n.Protocol == diam.ProtocolUnsupportedAVP) {
 		return
 	}
 	if n.Protocol == diam.ProtocolMalformedMessage && in.ErrorInput && n.Diagnostic != "reject-cer" {

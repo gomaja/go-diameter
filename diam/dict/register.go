@@ -77,15 +77,21 @@ func (p *Parser) RegisterAVP(app uint32, avps ...*AVP) error {
 	}
 	return p.update(func(cur *Snapshot) (*Snapshot, error) {
 		var regs []registration
-	each:
+		batchByName := make(map[string]*AVP, len(defs))
+		batchByCode := make(map[codeIdx]*AVP, len(defs))
 		for _, d := range defs {
-			for _, r := range regs {
-				if r.avp.Name == d.Name || r.avp.Code == d.Code && r.avp.VendorID == d.VendorID {
-					if sameAVP(r.avp, d) {
-						continue each
-					}
-					return nil, conflictError(app, d, r.avp)
+			key := codeIdx{app, d.Code, d.VendorID}
+			if existing := batchByName[d.Name]; existing != nil {
+				if sameAVP(existing, d) {
+					continue
 				}
+				return nil, conflictError(app, d, existing)
+			}
+			if existing := batchByCode[key]; existing != nil {
+				if sameAVP(existing, d) {
+					continue
+				}
+				return nil, conflictError(app, d, existing)
 			}
 			identical := false
 			if have, err := cur.FindAVP(app, d.Code, d.VendorID); err == nil {
@@ -100,6 +106,8 @@ func (p *Parser) RegisterAVP(app uint32, avps ...*AVP) error {
 			if have, err := cur.FindAVPByName(app, d.Name); err == nil && !sameAVP(have, d) {
 				return nil, conflictError(app, d, have)
 			}
+			batchByName[d.Name] = d
+			batchByCode[key] = d
 			if !identical { // An identical definition changes nothing.
 				regs = append(regs, registration{app, d})
 			}

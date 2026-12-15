@@ -93,7 +93,14 @@ func TestErrorBuilderSessionOptionScope(t *testing.T) {
 		m.AVP = m.AVP[:3]
 		m.AVP[0].Data = datatype.Unsigned32(result)
 		err := m.ValidateErrorAnswer(validation.WithoutSessionID())
-		if (err == nil) != (result >= 3000 && result < 6000) {
+		if result >= 3000 && result < 4000 {
+			// RFC 6733 §7.1.3: 3xxx answers without the E bit are invalid.
+			if err == nil || err.ResultCode != InvalidHDRBits {
+				t.Fatalf("result %d without E bit: %v, want InvalidHDRBits", result, err)
+			}
+			continue
+		}
+		if (err == nil) != (result >= 4000 && result < 6000) {
 			t.Fatalf("result %d: %v", result, err)
 		}
 		if err := m.ValidateErrorAnswer(validation.ErrorAnswer{}); err == nil {

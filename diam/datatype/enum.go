@@ -12,12 +12,20 @@ type Enumerated Integer32
 // DecodeEnumerated decodes an Enumerated data type from byte array.
 func DecodeEnumerated(b []byte) (Type, error) {
 	v, err := DecodeInteger32(b)
-	return Enumerated(v.(Integer32)), err
+	if err != nil {
+		return Enumerated(0), fmt.Errorf("%w: Enumerated expects 4 bytes, got %d", ErrInvalidLength, len(b))
+	}
+	return Enumerated(v.(Integer32)), nil
 }
 
 // Serialize implements the Type interface.
 func (n Enumerated) Serialize() []byte {
 	return Integer32(n).Serialize()
+}
+
+// SerializeTo implements SerializerTo.
+func (n Enumerated) SerializeTo(b []byte) (int, error) {
+	return Integer32(n).SerializeTo(b)
 }
 
 // Len implements the Type interface.

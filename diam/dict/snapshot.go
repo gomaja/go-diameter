@@ -36,10 +36,14 @@ type Snapshot struct {
 
 	strict          bool
 	maxGroupedDepth int // Zero means DefaultMaxGroupedDepth
+	version         uint64
 }
 
 // emptySnapshot is the state of a Parser before its first change.
 var emptySnapshot = &Snapshot{strict: true}
+
+// Version returns the monotonic revision number of this Snapshot.
+func (s *Snapshot) Version() uint64 { return s.version }
 
 // Strict reports whether a message decode fails on AVPs that cannot be
 // decoded; see Parser.SetStrict.
@@ -62,8 +66,25 @@ func (s *Snapshot) with(files []*File, regs []registration) (*Snapshot, error) {
 		regs:            slices.Concat(s.regs, regs),
 		strict:          s.strict,
 		maxGroupedDepth: s.maxGroupedDepth,
+		version:         s.version + 1,
 	}
-	if err := next.build(s); err != nil {
+	if err := next.build(nil); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+// replace returns a Snapshot built solely from files plus s's programmatic
+// registrations and policy, discarding superseded XML sources.
+func (s *Snapshot) replace(files []*File) (*Snapshot, error) {
+	next := &Snapshot{
+		files:           slices.Clone(files),
+		regs:            slices.Clone(s.regs),
+		strict:          s.strict,
+		maxGroupedDepth: s.maxGroupedDepth,
+		version:         s.version + 1,
+	}
+	if err := next.build(nil); err != nil {
 		return nil, err
 	}
 	return next, nil
@@ -81,12 +102,29 @@ func (s *Snapshot) with(files []*File, regs []registration) (*Snapshot, error) {
 // definition whatever the order of the changes that produced it. The
 // indexes are sized after those of prev, the Snapshot being changed.
 func (s *Snapshot) build(prev *Snapshot) error {
+	var appCap, appTypeCap, cmdCap, avpCap int
+	if prev != nil {
+		appCap = len(prev.appcode)
+		appTypeCap = len(prev.apptype)
+		cmdCap = len(prev.command)
+		avpCap = len(prev.avpcode)
+	} else {
+		avpCap = len(s.regs)
+		for _, f := range s.files {
+			appCap += len(f.App)
+			appTypeCap += len(f.App)
+			for _, app := range f.App {
+				cmdCap += len(app.Command)
+				avpCap += len(app.AVP)
+			}
+		}
+	}
 	s.parents = make(map[uint32][]uint32)
-	s.appcode = make(map[uint32]*App, len(prev.appcode))
-	s.apptype = make(map[appIdTypeIdx]*App, len(prev.apptype))
-	s.command = make(map[commandIdx]*Command, len(prev.command))
-	s.avpcode = make(map[codeIdx]*AVP, len(prev.avpcode))
-	s.avpname = make(map[appNameIdx]*AVP, len(prev.avpname))
+	s.appcode = make(map[uint32]*App, appCap)
+	s.apptype = make(map[appIdTypeIdx]*App, appTypeCap)
+	s.command = make(map[commandIdx]*Command, cmdCap)
+	s.avpcode = make(map[codeIdx]*AVP, avpCap)
+	s.avpname = make(map[appNameIdx]*AVP, avpCap)
 	for _, f := range s.files {
 		for _, app := range f.App {
 			for _, parent := range app.Inherits {

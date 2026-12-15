@@ -28,12 +28,13 @@ func (m *Message) PrettyDump() string {
 }
 
 func prettyDumpMessage(w io.Writer, m *Message, depth int) {
+	snapshot := m.DictionarySnapshot()
 	requestFlag, errorFlag, proxyFlag, retransmittedFlag := flagsToString(m.Header)
 
 	prettyFprintf(w, "%s(%d) %s(%d) %s%s%s%s %d, %d\n",
-		cmdToString(m.Dictionary(), m.Header),
+		cmdToString(snapshot, m.Header),
 		m.Header.CommandCode,
-		appIdToString(int(m.Header.ApplicationID)),
+		appNameToString(snapshot, m.Header.ApplicationID),
 		m.Header.ApplicationID,
 		requestFlag,
 		errorFlag,
@@ -90,8 +91,8 @@ func prettyFprintf(w io.Writer, format string, args ...interface{}) {
 	}
 }
 
-func cmdToString(dictionary *dict.Parser, header *Header) string {
-	if dictCMD, err := dictionary.FindCommand(
+func cmdToString(snapshot *dict.Snapshot, header *Header) string {
+	if dictCMD, err := snapshot.FindCommand(
 		header.ApplicationID,
 		header.CommandCode,
 	); err != nil {
@@ -99,6 +100,13 @@ func cmdToString(dictionary *dict.Parser, header *Header) string {
 	} else {
 		return dictCMD.Name
 	}
+}
+
+func appNameToString(snapshot *dict.Snapshot, appID uint32) string {
+	if app, err := snapshot.App(appID); err == nil && app.Name != "" {
+		return app.Name
+	}
+	return appIdToString(int(appID))
 }
 
 func appIdToString(appId int) string {
@@ -163,14 +171,18 @@ func avpToString(m *Message, a *AVP) (string, string, string, bool) {
 	var avpData string
 	var isGrouped bool
 
-	if dictAVP, err := m.Dictionary().FindAVP(
+	if dictAVP, err := m.DictionarySnapshot().FindAVP(
 		m.Header.ApplicationID,
 		a.Code,
 		a.VendorID,
 	); err != nil {
 		avpName = "Unknown"
 		avpType = "Unknown"
-		avpData = fmt.Sprint(a.Data)
+		if isNilDatatype(a.Data) {
+			avpData = "<nil>"
+		} else {
+			avpData = fmt.Sprint(a.Data)
+		}
 		isGrouped = false
 	} else if group, ok := a.Data.(*GroupedAVP); ok && group != nil {
 		avpName = dictAVP.Name
@@ -181,10 +193,14 @@ func avpToString(m *Message, a *AVP) (string, string, string, bool) {
 		if a.Data == nil || (reflect.ValueOf(a.Data).Kind() == reflect.Pointer && reflect.ValueOf(a.Data).IsNil()) {
 			return dictAVP.Name, "Unknown", "<nil>", false
 		}
-		for k, v := range datatype.Available {
-			if v == a.Data.Type() {
-				avpType = k
-				break
+		if name := datatype.TypeName(a.Data.Type()); name != "" {
+			avpType = name
+		} else {
+			for k, v := range datatype.Available {
+				if v == a.Data.Type() {
+					avpType = k
+					break
+				}
 			}
 		}
 		avpName = dictAVP.Name

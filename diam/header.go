@@ -7,6 +7,7 @@ package diam
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 )
 
 // Header is the header representation of a Diameter message.
@@ -26,6 +27,9 @@ const (
 	// MaxMessageLength is the largest value representable by the 24-bit
 	// Diameter Message Length field defined by RFC 6733 Section 3.
 	MaxMessageLength = 1<<24 - 1
+	// MaxCommandCode is the largest value representable by the 24-bit
+	// Diameter Command Code field defined by RFC 6733 Section 3.
+	MaxCommandCode = 1<<24 - 1
 )
 
 // Command flags.
@@ -101,6 +105,25 @@ func (h *Header) SerializeTo(b []byte) {
 	binary.BigEndian.PutUint32(b[8:12], h.ApplicationID)
 	binary.BigEndian.PutUint32(b[12:16], h.HopByHopID)
 	binary.BigEndian.PutUint32(b[16:20], h.EndToEndID)
+}
+
+// SerializeToChecked validates 24-bit header fields and destination capacity
+// before serializing the header into b.
+func (h *Header) SerializeToChecked(b []byte) error {
+	if h == nil {
+		return fmt.Errorf("nil Diameter header")
+	}
+	if h.MessageLength > MaxMessageLength {
+		return fmt.Errorf("diameter message length %d exceeds 24-bit maximum %d", h.MessageLength, MaxMessageLength)
+	}
+	if h.CommandCode > MaxCommandCode {
+		return fmt.Errorf("diameter command code %d exceeds 24-bit maximum %d", h.CommandCode, MaxCommandCode)
+	}
+	if len(b) < HeaderLength {
+		return io.ErrShortBuffer
+	}
+	h.SerializeTo(b)
+	return nil
 }
 
 func (h *Header) String() string {

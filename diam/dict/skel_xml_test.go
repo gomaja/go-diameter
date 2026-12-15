@@ -69,7 +69,7 @@ func sortedKeys[V any](m map[string]V) []string {
 
 func TestStrictDictionaryXMLNamesAttribute(t *testing.T) {
 	for _, tc := range []struct{ old, replacement, want string }{
-		{`must="M"`, `must="M" must_not="V"`, `unexpected attribute "must_not" on <avp>`},
+		{`must="M,V"`, `must="M,V" must_not="P"`, `unexpected attribute "must_not" on <avp>`},
 		{`name="Supplier"`, `name="Supplier" xmlns:x="urn:foreign" x:extra="x"`, `unexpected attribute "xmlns:x" on <vendor>`},
 	} {
 		input := strings.Replace(strictXMLSample, tc.old, tc.replacement, 1)
@@ -103,9 +103,14 @@ func TestRuleXMLRoundTrip(t *testing.T) {
 	if strings.Contains(out.String(), `avp="Unbounded" max=`) {
 		t.Fatalf("unbounded rule written with a maximum: %s", out.String())
 	}
-	back, err := parseFile(&out)
-	if err != nil {
-		t.Fatalf("reload: %v", err)
+	// parseFile rejects semantically invalid negative rule bounds, whereas raw
+	// XML unmarshaling preserves them faithfully for diagnostics/round-tripping.
+	if _, err := parseFile(bytes.NewReader(out.Bytes())); err == nil {
+		t.Fatal("parseFile accepted negative rule bounds")
+	}
+	var back File
+	if err := xml.Unmarshal(out.Bytes(), &back); err != nil {
+		t.Fatalf("xml.Unmarshal: %v", err)
 	}
 	got := back.App[0].AVP[0].Data.Rule
 	if len(got) != len(rules) {

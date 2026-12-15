@@ -4,7 +4,10 @@
 
 package datatype
 
-import "fmt"
+import (
+	"fmt"
+	"io"
+)
 
 // OctetString data type.
 type OctetString string
@@ -19,6 +22,14 @@ func DecodeOctetString(b []byte) (Type, error) {
 // Serialize implements the Type interface.
 func (s OctetString) Serialize() []byte {
 	return []byte(s)
+}
+
+// SerializeTo implements SerializerTo.
+func (s OctetString) SerializeTo(b []byte) (int, error) {
+	if len(b) < len(s) {
+		return 0, io.ErrShortBuffer
+	}
+	return copy(b, s), nil
 }
 
 // Len implements the Type interface.

@@ -290,9 +290,9 @@ func (c *conn) readMessage() (m *Message, err error) {
 	if msc, isMulti := c.rwc.(MultistreamConn); isMulti {
 		// If it's a multi-stream association - reset the stream to "undefined" prior to reading next message
 		msc.ResetCurrentStream()
-		m, err = ReadMessage(msc, c.dictionary()) // MultistreamConn has it's own buffering
+		m, err = ReadMessageWithLimits(msc, c.dictionary(), c.server.DecodeLimits) // MultistreamConn has its own buffering
 	} else {
-		m, err = ReadMessage(c.buf.Reader, c.dictionary())
+		m, err = ReadMessageWithLimits(c.buf.Reader, c.dictionary(), c.server.DecodeLimits)
 	}
 	return m, err
 }
@@ -879,7 +879,7 @@ func (mux *ServeMux) Handler(m *Message) (Handler, bool) {
 		if e, ok := mux.idxMap[idx]; ok {
 			return e.h, true
 		}
-		if cmd, err := m.Dictionary().FindCommand(h.ApplicationID, h.CommandCode); err == nil {
+		if cmd, err := m.DictionarySnapshot().FindCommand(h.ApplicationID, h.CommandCode); err == nil {
 			name := cmd.Short + "A"
 			if idx.Request {
 				name = cmd.Short + "R"
@@ -1101,6 +1101,10 @@ type Server struct {
 	// listener, Connection() returns the original *sctp.Conn directly.
 	// For TLS, first unwrap *tls.Conn with NetConn().
 	SCTPPartialReliability bool
+
+	// DecodeLimits bounds memory and CPU spent decoding incoming messages on
+	// this server. Zero fields keep the default protocol/dictionary limits.
+	DecodeLimits DecodeLimits
 
 	// MaxConcurrentHandlers controls per-connection handler dispatch.
 	//   0 (default) - sequential dispatch: each message is handled to

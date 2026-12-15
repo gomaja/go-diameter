@@ -7,6 +7,7 @@ package datatype
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 )
 
@@ -16,7 +17,7 @@ type Float32 float32
 // DecodeFloat32 decodes a Float32 data type from a byte array.
 func DecodeFloat32(b []byte) (Type, error) {
 	if len(b) != 4 {
-		return Float32(0), nil
+		return Float32(0), fmt.Errorf("%w: Float32 expects 4 bytes, got %d", ErrInvalidLength, len(b))
 	}
 	return Float32(math.Float32frombits(binary.BigEndian.Uint32(b))), nil
 }
@@ -26,6 +27,15 @@ func (n Float32) Serialize() []byte {
 	b := make([]byte, 4)
 	binary.BigEndian.PutUint32(b, math.Float32bits(float32(n)))
 	return b
+}
+
+// SerializeTo implements SerializerTo.
+func (n Float32) SerializeTo(b []byte) (int, error) {
+	if len(b) < 4 {
+		return 0, io.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint32(b[:4], math.Float32bits(float32(n)))
+	return 4, nil
 }
 
 // Len implements the Type interface.

@@ -111,7 +111,12 @@ func TestLoadAcceptsValidFlags(t *testing.T) {
 	for _, value := range []string{"", "-", "M", "V", "P", "M,V", "MV", " P, VM ", "M,M"} {
 		for _, attr := range []string{"must", "may", "must-not"} {
 			p := new(dict.Parser)
-			src := fmt.Sprintf(`<diameter><application id="42"><avp name="Example" code="99" %s="%s"><data type="Unsigned32"/></avp></application></diameter>`, attr, value)
+			vendorAttr := ""
+			if attr == "must" {
+				// RFC 6733 §4.1: requiring V requires a non-zero vendor-id.
+				vendorAttr = ` vendor-id="10415"`
+			}
+			src := fmt.Sprintf(`<diameter><application id="42"><avp name="Example" code="99"%s %s="%s"><data type="Unsigned32"/></avp></application></diameter>`, vendorAttr, attr, value)
 			if err := p.Load(strings.NewReader(src)); err != nil {
 				t.Errorf("%s=%q: %v", attr, value, err)
 			}
@@ -146,7 +151,7 @@ func FuzzDictionaryFlagRules(f *testing.F) {
 		if err := xml.EscapeText(&value, []byte(s)); err != nil {
 			return
 		}
-		src := `<diameter><application id="42"><avp name="Example" code="99" must="` + value.String() + `"><data type="Unsigned32"/></avp></application></diameter>`
+		src := `<diameter><application id="42"><avp name="Example" code="99" vendor-id="10415" must="` + value.String() + `"><data type="Unsigned32"/></avp></application></diameter>`
 		// EscapeText replaces characters forbidden by XML 1.0 (for example
 		// form feed). Only compare flag parsing for losslessly represented input.
 		var attr struct {

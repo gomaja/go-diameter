@@ -14,7 +14,7 @@ const strictXMLSample = `<?xml version="1.0"?>
       <request proxiable="true"><rule avp="Example-AVP" required="true" max="1"/></request>
       <answer><rule avp="Example-AVP"/></answer>
     </command>
-    <avp name="Example-AVP" code="123" must="M" may="P" must-not="V" may-encrypt="N" vendor-id="42">
+    <avp name="Example-AVP" code="123" must="M,V" may="P" must-not="" may-encrypt="N" vendor-id="42">
       <data type="Enumerated"><item code="1" name="One"/></data>
     </avp>
     <avp name="Example-Group" code="124">
@@ -35,7 +35,7 @@ func TestStrictDictionaryXML(t *testing.T) {
 		{"command attribute", `short="EX"`, `short="EX" unknowable="x"`},
 		{"request attribute", `<request proxiable="true">`, `<request proxiable="true" unknown="x">`},
 		{"answer attribute", `<answer>`, `<answer unknown="x">`},
-		{"avp attribute", `must="M"`, `must="M" must_not="V"`},
+		{"avp attribute", `must="M,V"`, `must="M,V" must_not="P"`},
 		{"data attribute", `type="Enumerated"`, `type="Enumerated" unexpected="x"`},
 		{"item attribute", `name="One"`, `name="One" unexpected="x"`},
 		{"rule attribute in request", `max="1"`, `max="1" mmax="1"`},

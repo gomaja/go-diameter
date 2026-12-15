@@ -4,7 +4,10 @@
 
 package datatype
 
-import "fmt"
+import (
+	"fmt"
+	"io"
+)
 
 // DiameterIdentity data type.
 type DiameterIdentity OctetString
@@ -19,6 +22,14 @@ func DecodeDiameterIdentity(b []byte) (Type, error) {
 // Serialize implements the Type interface.
 func (s DiameterIdentity) Serialize() []byte {
 	return []byte(s)
+}
+
+// SerializeTo implements SerializerTo.
+func (s DiameterIdentity) SerializeTo(b []byte) (int, error) {
+	if len(b) < len(s) {
+		return 0, io.ErrShortBuffer
+	}
+	return copy(b, s), nil
 }
 
 // Len implements the Type interface.

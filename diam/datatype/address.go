@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 )
 
@@ -139,6 +140,20 @@ func (addr Address) Serialize() []byte {
 	binary.BigEndian.PutUint16(b, uint16(addr.Family))
 	copy(b[2:], addr.Value)
 	return b
+}
+
+// SerializeTo validates addr and writes its wire representation into b.
+func (addr Address) SerializeTo(b []byte) (int, error) {
+	if err := addr.Valid(); err != nil {
+		return 0, err
+	}
+	n := addr.Len()
+	if len(b) < n {
+		return 0, io.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint16(b[:2], uint16(addr.Family))
+	copy(b[2:n], addr.Value)
+	return n, nil
 }
 
 // Len implements the Type interface.

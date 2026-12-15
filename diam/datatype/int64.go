@@ -7,6 +7,7 @@ package datatype
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 )
 
 // Integer64 data type.
@@ -15,7 +16,7 @@ type Integer64 int64
 // DecodeInteger64 decodes an Integer64 data type from byte array.
 func DecodeInteger64(b []byte) (Type, error) {
 	if len(b) != 8 {
-		return Integer64(0), nil
+		return Integer64(0), fmt.Errorf("%w: Integer64 expects 8 bytes, got %d", ErrInvalidLength, len(b))
 	}
 	return Integer64(binary.BigEndian.Uint64(b)), nil
 }
@@ -25,6 +26,15 @@ func (n Integer64) Serialize() []byte {
 	b := make([]byte, 8)
 	binary.BigEndian.PutUint64(b, uint64(n))
 	return b
+}
+
+// SerializeTo implements SerializerTo.
+func (n Integer64) SerializeTo(b []byte) (int, error) {
+	if len(b) < 8 {
+		return 0, io.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint64(b[:8], uint64(n))
+	return 8, nil
 }
 
 // Len implements the Type interface.

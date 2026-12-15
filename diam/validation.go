@@ -2,8 +2,11 @@ package diam
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
@@ -87,7 +90,7 @@ func (m *Message) validate(outgoing bool, options ...errorAnswerOption) *Validat
 	if m == nil || m.Header == nil {
 		return &ValidationError{ResultCode: InvalidHDRBits, Reason: "missing Diameter header"}
 	}
-	dictionary := m.Dictionary().Snapshot()
+	dictionary := m.DictionarySnapshot()
 	h := m.Header
 	// RFC 6733 §3: reserved command bits are zero on send and ignored on
 	// receipt. The defined R/E and R/T combinations remain constrained.
@@ -119,8 +122,8 @@ func (m *Message) validate(outgoing bool, options ...errorAnswerOption) *Validat
 		var code uint32
 		for _, a := range m.AVP {
 			if a != nil && a.Code == avp.ResultCode && a.VendorID == 0 {
-				if v, ok := a.Data.(datatype.Unsigned32); ok {
-					code = uint32(v)
+				if v, ok := resultCodeValue(a.Data); ok {
+					code = v
 				}
 				break
 			}
@@ -133,6 +136,17 @@ func (m *Message) validate(outgoing bool, options ...errorAnswerOption) *Validat
 			return &ValidationError{ResultCode: InvalidHDRBits, Reason: "E bit requires a 3xxx result code, or 5xxx on receipt"}
 		}
 		return validateAVPs(m.AVP, genericErrorRules, h.ApplicationID, dictionary, echoes)
+	}
+	// RFC 6733 §7.1.3: protocol error answers (3xxx) require the E bit.
+	if h.CommandFlags&RequestFlag == 0 {
+		for _, a := range m.AVP {
+			if a != nil && a.Code == avp.ResultCode && a.VendorID == 0 {
+				if v, ok := resultCodeValue(a.Data); ok && v >= 3000 && v < 4000 {
+					return &ValidationError{ResultCode: InvalidHDRBits, Reason: "3xxx result requires E bit (RFC 6733 §7.1.3)"}
+				}
+				break
+			}
+		}
 	}
 	command, err := dictionary.FindCommand(h.ApplicationID, h.CommandCode)
 	if err != nil {
@@ -172,12 +186,21 @@ func (m *Message) validate(outgoing bool, options ...errorAnswerOption) *Validat
 	return validateAVPs(m.AVP, rules, h.ApplicationID, dictionary, echoes)
 }
 
+func resultCodeValue(data datatype.Type) (uint32, bool) {
+	if isNilDatatype(data) {
+		return 0, false
+	}
+	unwrapped, _ := unwrapBuiltinDatatype(data)
+	v, ok := unwrapped.(datatype.Unsigned32)
+	return uint32(v), ok
+}
+
 // RFC 6733 §7.1: 3xxx, 4xxx and 5xxx are error classes. Informational
 // and success answers retain all mandatory command members.
 func errorAnswer(items []*AVP) bool {
 	for _, a := range items {
 		if a != nil && a.Code == avp.ResultCode && a.VendorID == 0 {
-			if result, ok := a.Data.(datatype.Unsigned32); ok {
+			if result, ok := resultCodeValue(a.Data); ok {
 				return result >= 3000 && result < 6000
 			}
 			return false
@@ -342,21 +365,9 @@ func validateAVPs(items []*AVP, rules []*dict.Rule, appID uint32, dictionary *di
 			}
 			continue
 		}
-		if known == nil && definition.Data.Type == datatype.GroupedType && len(definition.Data.Rule) > 0 {
-			if _, ok := a.Data.(*GroupedAVP); ok {
-				if childErr := validateAVPs(members(a), definition.Data.Rule, appID, dictionary); childErr != nil {
-					example := &GroupedAVP{}
-					if childErr.FailedAVP != nil {
-						example.AVP = []*AVP{childErr.FailedAVP}
-					}
-					childErr.FailedAVP = newAVPWithFlags(a.Code, a.Flags, a.VendorID, example)
-					return childErr
-				}
-				if definition.Code == avp.VendorSpecificApplicationID && definition.VendorID == 0 {
-					if choiceErr := validateVendorApplicationChoice(a, members(a)); choiceErr != nil {
-						return choiceErr
-					}
-				}
+		if known == nil {
+			if dataErr := validateKnownAVPData(a, definition, appID, dictionary); dataErr != nil {
+				return dataErr
 			}
 		}
 	}
@@ -379,6 +390,127 @@ func validateAVPs(items []*AVP, rules []*dict.Rule, appID uint32, dictionary *di
 
 func hasMaximum(rule *dict.Rule) bool { return rule.MaxSet || rule.Max > 0 }
 
+func validateKnownAVPData(a *AVP, definition *dict.AVP, appID uint32, dictionary *dict.Snapshot) *ValidationError {
+	if isNilDatatype(a.Data) {
+		return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: fmt.Sprintf("%s has nil data", definition.Name)}
+	}
+	data, _ := unwrapBuiltinDatatype(a.Data)
+	if definition.Data.Type == datatype.GroupedType {
+		switch v := data.(type) {
+		case *GroupedAVP:
+			if v == nil {
+				return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: fmt.Sprintf("%s has nil GroupedAVP", definition.Name)}
+			}
+			return validateGroupedMembers(a, v.AVP, definition, appID, dictionary)
+		case datatype.Grouped:
+			if err := v.Valid(); err != nil {
+				return &ValidationError{ResultCode: InvalidAVPLength, FailedAVP: a, Reason: fmt.Sprintf("%s: %v", definition.Name, err)}
+			}
+			decoded, err := decodeGroupedFromBytes(v, appID, dictionary, 1, dictionary.MaxGroupedDepth(), false, nil)
+			if err != nil {
+				code := uint32(InvalidAVPValue)
+				var lengthErr *avpLengthError
+				if errors.As(err, &lengthErr) {
+					code = InvalidAVPLength
+				}
+				return &ValidationError{ResultCode: code, FailedAVP: a, Reason: fmt.Sprintf("%s: invalid raw Grouped payload: %v", definition.Name, err)}
+			}
+			return validateGroupedMembers(a, decoded.AVP, definition, appID, dictionary)
+		default:
+			return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: fmt.Sprintf("%s expects Grouped data, got %T", definition.Name, a.Data)}
+		}
+	}
+	// RFC 6733 §§4.2, 4.3.1, 7.1.5: check fixed-width payload length (5014)
+	// before concrete value/type mismatch (5004), including for opaque Unknown values.
+	switch definition.Data.Type {
+	case datatype.Integer32Type, datatype.Unsigned32Type, datatype.EnumeratedType, datatype.Float32Type, datatype.TimeType, datatype.IPv4Type:
+		if data.Len() != 4 {
+			return &ValidationError{ResultCode: InvalidAVPLength, FailedAVP: a, Reason: fmt.Sprintf("%s expects 4 bytes, got %d", definition.Name, data.Len())}
+		}
+	case datatype.Integer64Type, datatype.Unsigned64Type, datatype.Float64Type:
+		if data.Len() != 8 {
+			return &ValidationError{ResultCode: InvalidAVPLength, FailedAVP: a, Reason: fmt.Sprintf("%s expects 8 bytes, got %d", definition.Name, data.Len())}
+		}
+	case datatype.IPv6Type:
+		if data.Len() != 16 {
+			return &ValidationError{ResultCode: InvalidAVPLength, FailedAVP: a, Reason: fmt.Sprintf("%s expects 16 bytes, got %d", definition.Name, data.Len())}
+		}
+	}
+	if data.Type() != definition.Data.Type {
+		return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: fmt.Sprintf("%s expects %s, got %s", definition.Name, definition.Data.TypeName, datatype.TypeName(data.Type()))}
+	}
+	switch v := data.(type) {
+	case datatype.Address:
+		if err := v.Valid(); err != nil {
+			code := uint32(InvalidAVPValue)
+			if v.Family == datatype.AddressFamilyIPv4 || v.Family == datatype.AddressFamilyIPv6 {
+				code = InvalidAVPLength
+			}
+			return &ValidationError{ResultCode: code, FailedAVP: a, Reason: fmt.Sprintf("%s: %v", definition.Name, err)}
+		}
+	case datatype.IPv4:
+		if err := v.Valid(); err != nil {
+			return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: fmt.Sprintf("%s: %v", definition.Name, err)}
+		}
+	case datatype.IPv6:
+		if err := v.Valid(); err != nil {
+			return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: fmt.Sprintf("%s: %v", definition.Name, err)}
+		}
+	case datatype.Time:
+		if err := v.Valid(); err != nil {
+			return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: fmt.Sprintf("%s: %v", definition.Name, err)}
+		}
+	case datatype.UTF8String:
+		if !utf8.ValidString(string(v)) {
+			return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: fmt.Sprintf("%s contains invalid UTF-8", definition.Name)}
+		}
+	}
+	return nil
+}
+
+func validateGroupedMembers(a *AVP, children []*AVP, definition *dict.AVP, appID uint32, dictionary *dict.Snapshot) *ValidationError {
+	if len(definition.Data.Rule) == 0 {
+		for i, child := range children {
+			if child == nil {
+				return &ValidationError{ResultCode: AVPNotAllowed, FailedAVP: a, Reason: fmt.Sprintf("nil grouped AVP at position %d", i)}
+			}
+			if child.Code == avp.FailedAVP && child.VendorID == 0 {
+				if err := validateFailedEvidence(child); err != nil {
+					return wrapGroupedValidationError(a, err)
+				}
+				continue
+			}
+			if childDef, err := dictionary.FindAVP(appID, child.Code, child.VendorID); err == nil {
+				if invalidAVPFlags(child.Flags, childDef) {
+					return wrapGroupedValidationError(a, &ValidationError{ResultCode: InvalidAVPBits, FailedAVP: child, Reason: "AVP flags disagree with dictionary"})
+				}
+				if childErr := validateKnownAVPData(child, childDef, appID, dictionary); childErr != nil {
+					return wrapGroupedValidationError(a, childErr)
+				}
+			}
+		}
+		return nil
+	}
+	if childErr := validateAVPs(children, definition.Data.Rule, appID, dictionary); childErr != nil {
+		return wrapGroupedValidationError(a, childErr)
+	}
+	if definition.Code == avp.VendorSpecificApplicationID && definition.VendorID == 0 {
+		if choiceErr := validateVendorApplicationChoice(a, children); choiceErr != nil {
+			return choiceErr
+		}
+	}
+	return nil
+}
+
+func wrapGroupedValidationError(parent *AVP, childErr *ValidationError) *ValidationError {
+	example := &GroupedAVP{}
+	if childErr.FailedAVP != nil {
+		example.AVP = []*AVP{childErr.FailedAVP}
+	}
+	childErr.FailedAVP = newAVPWithFlags(parent.Code, parent.Flags, parent.VendorID, example)
+	return childErr
+}
+
 // RFC 6733 §§7.1.5 and 7.5 require the missing AVP's Vendor-Id and a
 // zero-valued payload of the correct minimum length. Grouped examples keep
 // required child structure so the recipient can identify the missing field.
@@ -386,6 +518,39 @@ func missingAVPExample(definition *dict.AVP, appID uint32, dictionary *dict.Snap
 	flags := requiredFlags(definition)
 	key := validationKey{definition.Code, definition.VendorID}
 	switch definition.Data.Type {
+	case datatype.Integer32Type:
+		return NewAVP(key.code, flags, key.vendor, datatype.Integer32(0))
+	case datatype.Unsigned32Type:
+		return NewAVP(key.code, flags, key.vendor, datatype.Unsigned32(0))
+	case datatype.EnumeratedType:
+		return NewAVP(key.code, flags, key.vendor, datatype.Enumerated(0))
+	case datatype.Integer64Type:
+		return NewAVP(key.code, flags, key.vendor, datatype.Integer64(0))
+	case datatype.Unsigned64Type:
+		return NewAVP(key.code, flags, key.vendor, datatype.Unsigned64(0))
+	case datatype.Float32Type:
+		return NewAVP(key.code, flags, key.vendor, datatype.Float32(0))
+	case datatype.Float64Type:
+		return NewAVP(key.code, flags, key.vendor, datatype.Float64(0))
+	case datatype.OctetStringType:
+		return NewAVP(key.code, flags, key.vendor, datatype.OctetString(""))
+	case datatype.UTF8StringType:
+		return NewAVP(key.code, flags, key.vendor, datatype.UTF8String(""))
+	case datatype.DiameterIdentityType:
+		return NewAVP(key.code, flags, key.vendor, datatype.DiameterIdentity(""))
+	case datatype.DiameterURIType:
+		return NewAVP(key.code, flags, key.vendor, datatype.DiameterURI(""))
+	case datatype.IPFilterRuleType:
+		return NewAVP(key.code, flags, key.vendor, datatype.IPFilterRule(""))
+	case datatype.QoSFilterRuleType:
+		return NewAVP(key.code, flags, key.vendor, datatype.QoSFilterRule(""))
+	case datatype.IPv4Type:
+		return NewAVP(key.code, flags, key.vendor, datatype.IPv4{0, 0, 0, 0})
+	case datatype.IPv6Type:
+		return NewAVP(key.code, flags, key.vendor, datatype.IPv6(make([]byte, 16)))
+	case datatype.TimeType:
+		// 2036-02-07 06:28:16 UTC encodes to 0x00000000 under RFC 6733 §4.3.1.
+		return NewAVP(key.code, flags, key.vendor, datatype.Time(time.Unix(2085978496, 0).UTC()))
 	case datatype.AddressType:
 		return NewAVP(key.code, flags, key.vendor, datatype.Unknown(make([]byte, minimumAVPPayloadLength(datatype.AddressType))))
 	case datatype.GroupedType:
@@ -427,8 +592,8 @@ func validateVendorApplicationChoice(parent *AVP, children []*AVP) *ValidationEr
 	code := uint32(MissingAVP)
 	if len(choices) == 0 {
 		choices = []*AVP{
-			NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unknown(make([]byte, 4))),
-			NewAVP(avp.AcctApplicationID, avp.Mbit, 0, datatype.Unknown(make([]byte, 4))),
+			NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(0)),
+			NewAVP(avp.AcctApplicationID, avp.Mbit, 0, datatype.Unsigned32(0)),
 		}
 	} else {
 		code = AVPOccursTooManyTimes
@@ -532,7 +697,12 @@ func walkOutgoingFlags(items []*AVP, appID uint32, dictionary *dict.Snapshot, an
 			}
 			continue
 		}
-		if group, ok := a.Data.(*GroupedAVP); ok {
+		if isNilDatatype(a.Data) {
+			return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: "nil outgoing AVP data"}
+		}
+		unwrapped, _ := unwrapBuiltinDatatype(a.Data)
+		switch group := unwrapped.(type) {
+		case *GroupedAVP:
 			if group == nil {
 				return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: "nil outgoing Grouped AVP"}
 			}
@@ -557,6 +727,33 @@ func walkOutgoingFlags(items []*AVP, appID uint32, dictionary *dict.Snapshot, an
 				}
 				return err
 			}
+		case datatype.Grouped:
+			if err := group.Valid(); err != nil {
+				return &ValidationError{ResultCode: InvalidAVPLength, FailedAVP: a, Reason: fmt.Sprintf("outgoing raw Grouped AVP %d/%d: %v", a.Code, a.VendorID, err)}
+			}
+			decoded, err := decodeGroupedFromBytes(group, appID, dictionary, 1, dictionary.MaxGroupedDepth(), false, nil)
+			if err != nil {
+				code := uint32(InvalidAVPValue)
+				var lengthErr *avpLengthError
+				if errors.As(err, &lengthErr) {
+					code = InvalidAVPLength
+				}
+				return &ValidationError{ResultCode: code, FailedAVP: a, Reason: fmt.Sprintf("outgoing raw Grouped AVP %d/%d: %v", a.Code, a.VendorID, err)}
+			}
+			var memberRules []*dict.Rule
+			if lookupErr == nil {
+				memberRules = definition.Data.Rule
+			}
+			if childErr := walkOutgoingFlags(decoded.AVP, appID, dictionary, ancestors, memberRules); childErr != nil {
+				if childErr.FailedAVP == nil {
+					childErr.FailedAVP = a
+				} else {
+					parent := *a
+					parent.Data = &GroupedAVP{AVP: []*AVP{childErr.FailedAVP}}
+					childErr.FailedAVP = &parent
+				}
+				return childErr
+			}
 		}
 	}
 	return nil
@@ -567,20 +764,26 @@ func walkOutgoingFlags(items []*AVP, appID uint32, dictionary *dict.Snapshot, an
 // dictionaries and the compact form ("MV") that user dictionaries may use are
 // both accepted, so a formatting choice never weakens validation.
 func flagListed(list, flag string) bool {
-	if flag != "M" && flag != "V" && flag != "P" {
+	if len(flag) != 1 || (flag[0] != 'M' && flag[0] != 'V' && flag[0] != 'P') {
 		return false
 	}
+	want := flag[0]
 	found := false
-	for _, item := range strings.Split(list, ",") {
+	for rest := list; rest != ""; {
+		var item string
+		item, rest, _ = strings.Cut(rest, ",")
 		item = strings.TrimSpace(item)
 		if item == "" || item == "-" {
 			continue
 		}
-		for _, c := range item {
+		for i := 0; i < len(item); i++ {
+			c := item[i]
 			if c != 'M' && c != 'V' && c != 'P' {
 				return false
 			}
-			found = found || string(c) == flag
+			if c == want {
+				found = true
+			}
 		}
 	}
 	return found

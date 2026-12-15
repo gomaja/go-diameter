@@ -243,7 +243,7 @@ type AIA struct {
 	ResultCode         datatype.Unsigned32       `avp:"Result-Code"`
 	OriginHost         datatype.DiameterIdentity `avp:"Origin-Host"`
 	OriginRealm        datatype.DiameterIdentity `avp:"Origin-Realm"`
-	AuthSessionState   datatype.UTF8String       `avp:"Auth-Session-State"`
+	AuthSessionState   datatype.Enumerated       `avp:"Auth-Session-State"`
 	ExperimentalResult ExperimentalResult        `avp:"Experimental-Result"`
 	AIs                []AuthenticationInfo      `avp:"Authentication-Info"`
 }

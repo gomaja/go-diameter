@@ -2,6 +2,7 @@ package base
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
@@ -12,7 +13,7 @@ import (
 // rebuildAnswerAVP preserves a received value while applying RFC 6733 §4.1's
 // sending rules at every level. Receive-side tolerance of M and reserved bits
 // must not prevent the answers required by §§6.2 and 7 from being sent.
-func rebuildAnswerAVP(received *diam.AVP, appID uint32, dictionary *dict.Parser, definitions *dict.Snapshot, depth int) *diam.AVP {
+func rebuildAnswerAVP(received *diam.AVP, appID uint32, definitions *dict.Snapshot, depth int) *diam.AVP {
 	if received == nil || received.Data == nil {
 		return nil
 	}
@@ -21,6 +22,9 @@ func rebuildAnswerAVP(received *diam.AVP, appID uint32, dictionary *dict.Parser,
 	if err == nil {
 		if _, raw := received.Data.(datatype.Unknown); raw {
 			// Undecoded known values cannot be reused as ordinary answer fields.
+			return nil
+		}
+		if definition.Data.Type != datatype.GroupedType && !reusableKnownValue(received.Data, definition.Data.Type) {
 			return nil
 		}
 		flags = 0
@@ -49,7 +53,7 @@ func rebuildAnswerAVP(received *diam.AVP, appID uint32, dictionary *dict.Parser,
 				return nil
 			}
 		case datatype.Grouped:
-			group, err = diam.DecodeGrouped(value, appID, dictionary)
+			group, err = diam.DecodeGroupedWithSnapshot(value, appID, definitions)
 			if err != nil {
 				return nil
 			}
@@ -60,7 +64,7 @@ func rebuildAnswerAVP(received *diam.AVP, appID uint32, dictionary *dict.Parser,
 			}
 			copied := &diam.GroupedAVP{AVP: make([]*diam.AVP, 0, len(group.AVP))}
 			for _, child := range group.AVP {
-				rebuilt := rebuildAnswerAVP(child, appID, dictionary, definitions, depth+1)
+				rebuilt := rebuildAnswerAVP(child, appID, definitions, depth+1)
 				if rebuilt == nil {
 					return nil
 				}
@@ -70,6 +74,43 @@ func rebuildAnswerAVP(received *diam.AVP, appID uint32, dictionary *dict.Parser,
 		}
 	}
 	return diam.NewAVP(received.Code, flags, received.VendorID, data)
+}
+
+func reusableKnownValue(data datatype.Type, expected datatype.TypeID) bool {
+	if data == nil || data.Type() != expected {
+		return false
+	}
+	switch expected {
+	case datatype.Integer32Type, datatype.Unsigned32Type, datatype.EnumeratedType, datatype.Float32Type, datatype.TimeType, datatype.IPv4Type:
+		if data.Len() != 4 {
+			return false
+		}
+	case datatype.Integer64Type, datatype.Unsigned64Type, datatype.Float64Type:
+		if data.Len() != 8 {
+			return false
+		}
+	case datatype.IPv6Type:
+		if data.Len() != 16 {
+			return false
+		}
+	}
+	switch v := data.(type) {
+	case datatype.UTF8String:
+		return utf8.ValidString(string(v))
+	case *datatype.UTF8String:
+		return v != nil && utf8.ValidString(string(*v))
+	case datatype.Address:
+		return v.Valid() == nil
+	case *datatype.Address:
+		return v != nil && v.Valid() == nil
+	case datatype.IPv4:
+		return v.Valid() == nil
+	case datatype.IPv6:
+		return v.Valid() == nil
+	case datatype.Time:
+		return v.Valid() == nil
+	}
+	return true
 }
 
 // Check evidence without changing its flags or interpreting its payload.
