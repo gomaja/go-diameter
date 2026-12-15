@@ -54,15 +54,26 @@ func (h activityHandler) HandleMessageError(c diam.Conn, m *diam.Message, err *d
 }
 
 func (cli *Client) newCore(c diam.Conn, local base.Settings) (*acceptedHandshake, acceptedBatch, error) {
-	s := &acceptedHandshake{sm: cli.Handler, conn: c, client: cli,
-		id:     protocol.Connection{Instance: acceptedInstance.Add(1), Generation: connectionGeneration(c)},
-		writes: make(map[uint64]acceptedWrite), handshake: make(chan error, 1), handshakeDone: make(chan struct{})}
-	if cli.EnableWatchdog {
-		_, jitter := cli.watchdogParameters()
-		s.policy = &watchdogPolicy{twinit: cli.WatchdogInterval, jitter: jitter, stream: cli.WatchdogStream,
-			onEvent: func(c diam.Conn, e WatchdogEvent) { cli.emitWatchdog(c, e) }}
+	wd := cli.effectiveWatchdogConfig()
+	twinit, err := validateWatchdogConfig(wd, cli.watchdogTiming, c)
+	if err != nil {
+		return nil, acceptedBatch{}, err
 	}
-	interval := max(cli.WatchdogInterval, watchdog.MinimumTw)
+	s := &acceptedHandshake{sm: cli.Handler, conn: c, client: cli,
+		id:        protocol.Connection{Instance: acceptedInstance.Add(1), Generation: connectionGeneration(c)},
+		writes:    make(map[uint64]acceptedWrite),
+		hopAlloc:  diam.NewHopByHopAllocator(),
+		handshake: make(chan error, 1), handshakeDone: make(chan struct{}),
+		cerWriteDone: make(chan struct{}), aborted: make(chan struct{})}
+	if wd.Enabled {
+		_, jitter := cli.watchdogParameters()
+		onEvent := wd.OnEvent
+		if onEvent == nil {
+			onEvent = func(c diam.Conn, e WatchdogEvent) { cli.emitWatchdog(c, e) }
+		}
+		s.policy = &watchdogPolicy{twinit: twinit, jitter: jitter, stream: wd.Stream, writeTimeout: wd.WriteTimeout, onEvent: onEvent}
+	}
+	interval := max(twinit, watchdog.MinimumTw)
 	// A TLS transport completes its handshake before writing any CER bytes.
 	// The reader publishes Conn.TLS independently, so classify the transport.
 	_, secured := c.Connection().(*tls.Conn)
@@ -75,7 +86,8 @@ func (cli *Client) newCore(c diam.Conn, local base.Settings) (*acceptedHandshake
 		CERInterval: max(cli.RetransmitInterval, time.Nanosecond), MaxRetransmits: cli.MaxRetransmits,
 		ClosingTimeout: closingTimeout, LocalDisconnectInClosing: true, SkipDWRGrammarAfterHook: true,
 		KeepCERDeadlineAfterTransportLoss: true,
-		Watchdog:                          cli.EnableWatchdog, WatchdogInterval: interval,
+		RequireAnswerOwnership:            pendingRequests(c) != nil && !cli.Handler.cfg.AllowUntrackedAnswers,
+		Watchdog:                          wd.Enabled, WatchdogInterval: interval,
 		ValidateRequests: cli.Handler.cfg.ValidateRequests, RejectUnknownMandatoryAVPs: cli.Handler.cfg.RejectUnknownMandatoryAVPs})
 	if err != nil {
 		return nil, acceptedBatch{}, err

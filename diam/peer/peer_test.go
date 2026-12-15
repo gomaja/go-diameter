@@ -104,7 +104,7 @@ func assertActorRow(t *testing.T, state PeerState, kind psmEvent, row psmStep) {
 	s := r
 	switch kind {
 	case iDWR, rDWR:
-		msg, err = base.BuildDWR(testDict, testBase("remote.example.net"), 0)
+		msg, err = base.BuildDWR(testDict, testBase("remote.example.net"))
 	case iDPR, rDPR:
 		msg, err = base.BuildDPR(testDict, testBase("remote.example.net"), 0)
 	case iMessage, rMessage:
@@ -158,7 +158,7 @@ func assertActorRow(t *testing.T, state PeerState, kind psmEvent, row psmStep) {
 			a.onWire(event{s: s, msg: msg})
 		}
 	case iNonCEA:
-		msg, err = base.BuildDWR(testDict, testBase("remote.example.net"), 0)
+		msg, err = base.BuildDWR(testDict, testBase("remote.example.net"))
 		if err == nil {
 			a.onWire(event{s: i, msg: msg})
 		}

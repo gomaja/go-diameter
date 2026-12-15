@@ -31,7 +31,7 @@ func TestClientCloseNotifyBeforeDisconnect(t *testing.T) {
 						}))
 					})
 					state := p.admit(t)
-					if _, err := diam.NewMessage(999, 0, 4, 123, 456, p.client.Dict).WriteTo(p.peer); err != nil {
+					if _, err := diam.NewMessage(999, diam.RequestFlag, 4, 123, 456, p.client.Dict).WriteTo(p.peer); err != nil {
 						t.Fatal(err)
 					}
 					protocolGenerationAwait(t, entered)

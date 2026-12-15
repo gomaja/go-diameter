@@ -65,6 +65,22 @@ func ValidateMessage(m *diam.Message) *diam.MessageError {
 	return validateTypes(m.AVP, canonical.Snapshot())
 }
 
+// ValidateHostIPAddress checks that addr is a specified IPv4 or IPv6 address
+// suitable for Host-IP-Address (RFC 6733 §5.3.5).
+func ValidateHostIPAddress(addr datatype.Address) error {
+	if err := addr.Valid(); err != nil {
+		return err
+	}
+	ip, ok := addr.IP()
+	if !ok {
+		return fmt.Errorf("Host-IP-Address family %d is not IPv4 or IPv6", addr.Family)
+	}
+	if ip.IsUnspecified() {
+		return fmt.Errorf("Host-IP-Address %s must not be unspecified", ip)
+	}
+	return nil
+}
+
 func validateTypes(items []*diam.AVP, dictionary *dict.Snapshot) *diam.MessageError {
 	for _, a := range items {
 		definition, err := dictionary.FindAVP(0, a.Code, a.VendorID)
@@ -84,10 +100,15 @@ func validateTypes(items []*diam.AVP, dictionary *dict.Snapshot) *diam.MessageEr
 					code, invalid = diam.InvalidAVPLength, true
 				}
 			case datatype.AddressType:
-				if _, err := datatype.DecodeAddress(a.Data.Serialize()); err != nil {
+				decoded, err := datatype.DecodeAddress(a.Data.Serialize())
+				if err != nil {
 					invalid = true
 					if a.Data.Len() < 2 {
 						code = diam.InvalidAVPLength
+					}
+				} else if a.Code == avp.HostIPAddress && a.VendorID == 0 {
+					if addr, ok := decoded.(datatype.Address); !ok || ValidateHostIPAddress(addr) != nil {
+						invalid = true
 					}
 				}
 			case datatype.DiameterIdentityType:

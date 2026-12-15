@@ -11,7 +11,7 @@ func (c *Core) CompleteQueuedReply(in Input) bool {
 		return false
 	}
 	op := c.operations[in.Token]
-	if op == nil || !op.queued || !op.reported || op.control != nil || op.closeAfter || op.handshake {
+	if op == nil || !op.queued || !op.reported || op.control != nil || op.closeAfter || op.handshake || op.peerDPA {
 		return false
 	}
 	expected := in.ExpectedBytes

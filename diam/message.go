@@ -77,11 +77,62 @@ type Message struct {
 // dispatchQueue retains only callbacks whose admission has not finished.
 // All links and releases are protected by mu; sequence numbers are immutable.
 type dispatchQueue struct {
-	mu         sync.Mutex
-	head, tail *dispatchBarrier
-	sequence   uint64
-	handler    Handler // dispatch handler, captured once for lazy protocol observer discovery
+	mu                   sync.Mutex
+	head, tail           *dispatchBarrier
+	sequence             uint64
+	handler              Handler // dispatch handler, captured once for lazy protocol observer discovery
+	readEnded            bool
+	pumpEmptyEOF         bool
+	inSequentialDispatch bool
+	eofClosed            bool
+	eofDone              chan struct{}
 }
+
+func (q *dispatchQueue) maybeCloseEOFLocked() {
+	if q.eofDone == nil || q.eofClosed || q.head != nil {
+		return
+	}
+	if q.readEnded || (q.pumpEmptyEOF && q.inSequentialDispatch) {
+		q.eofClosed = true
+		close(q.eofDone)
+	}
+}
+
+func (q *dispatchQueue) markReadEnded() {
+	q.mu.Lock()
+	if !q.readEnded {
+		q.readEnded = true
+		q.maybeCloseEOFLocked()
+	}
+	q.mu.Unlock()
+}
+
+func (q *dispatchQueue) markPumpEmptyEOF() {
+	q.mu.Lock()
+	if !q.pumpEmptyEOF {
+		q.pumpEmptyEOF = true
+		q.maybeCloseEOFLocked()
+	}
+	q.mu.Unlock()
+}
+
+func (q *dispatchQueue) leaveSequentialDispatch() {
+	q.mu.Lock()
+	q.inSequentialDispatch = false
+	q.mu.Unlock()
+}
+
+func (q *dispatchQueue) orderedEOF() <-chan struct{} {
+	q.mu.Lock()
+	if q.eofDone == nil {
+		q.eofDone = make(chan struct{})
+		q.maybeCloseEOFLocked()
+	}
+	ch := q.eofDone
+	q.mu.Unlock()
+	return ch
+}
+
 type dispatchBarrier struct {
 	queue          *dispatchQueue
 	sequence       uint64
@@ -145,6 +196,7 @@ func (m *Message) releaseDispatch() {
 	}
 	barrier.previous, barrier.next = nil, nil
 	close(barrier.done)
+	queue.maybeCloseEOFLocked()
 }
 
 // UnknownMandatoryAVPs returns the unknown mandatory AVPs found during decode.
@@ -419,7 +471,7 @@ func NewMessage(cmd uint32, flags uint8, appid, hopbyhop, endtoend uint32, dicti
 		hopbyhop = rand.Uint32()
 	}
 	if endtoend == 0 {
-		endtoend = rand.Uint32()
+		endtoend = NextEndToEndID()
 	}
 	return &Message{
 		Header: &Header{

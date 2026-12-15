@@ -91,6 +91,7 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 		done:        make(chan struct{}),
 		drainCh:     make(chan struct{}),
 		writeClosed: make(chan struct{}),
+		localClosed: make(chan struct{}),
 		initDone:    make(chan struct{}),
 		clientGone:  p.readGone,
 	}
@@ -102,9 +103,13 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 		}
 	}
 	c.writer = &response{
-		conn:            c,
-		Signal:          transport.Signal(c.readDone),
-		WriteCloseDefer: transport.NewWriteCloseDefer(c.enterDeferWriteClose, c.exitDeferWriteClose),
+		conn:             c,
+		Signal:           transport.Signal(c.readDone),
+		OrderedEOFSignal: transport.OrderedEOFSignal(c.orderedEOF),
+		LocalCloseSignal: transport.LocalCloseSignal(c.localClosedCh),
+		WorkTracker:      transport.WorkTracker(c.trackAsyncWork),
+		DispatchLimits:   transport.DispatchLimits(c.dispatchLimits),
+		WriteCloseDefer:  transport.NewWriteCloseDefer(c.enterDeferWriteClose, c.exitDeferWriteClose),
 	}
 	if sctpConn := unwrapSCTPConn(p.rwc); sctpConn != nil && old == nil && p.server != nil {
 		limits := p.server.DecodeLimits
@@ -125,6 +130,8 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 	if n := p.server.MaxConcurrentHandlers; n > 0 {
 		c.sem = make(chan struct{}, n)
 		c.drainSem = make(chan struct{}, n)
+		c.ctrlSem = make(chan struct{}, max(n, controlWorkerMin))
+		c.admSem = make(chan struct{}, max(n, controlWorkerMin))
 	} else if n < 0 {
 		c.drainSem = make(chan struct{}, shutdownWorkerLimit)
 	}
@@ -134,6 +141,10 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 func (c *conn) fenceWrites() {
 	c.writeFenced.Store(true)
 	c.writeCloseOnce.Do(func() { close(c.writeClosed) })
+}
+
+func (c *conn) markLocalClosed() {
+	c.localCloseOnce.Do(func() { close(c.localClosed) })
 }
 
 func (c *conn) finishInit(ok bool) {
@@ -175,6 +186,7 @@ func (c *conn) exitDeferWriteClose() {
 	// before the deferred abort executes.
 	c.closed.Store(true)
 	c.fenceWrites()
+	c.markLocalClosed()
 	alreadyClosed := p.closed
 	p.closed = true
 	p.mu.Unlock()
@@ -231,6 +243,7 @@ func (p *physicalConn) closePhysical(closeGeneration bool) error {
 	c := p.current
 	if closeGeneration {
 		c.closed.Store(true)
+		c.markLocalClosed()
 	}
 	c.fenceWrites()
 	abort := c.writeAbortPending
@@ -264,9 +277,13 @@ func (c *conn) abort() error {
 	}
 	c.closed.Store(true)
 	c.fenceWrites()
+	c.markLocalClosed()
 	p.closed = true
 	p.mu.Unlock()
 	c.notifyClientGone()
+	if !c.serving.Load() {
+		c.dispatchOrder.markReadEnded()
+	}
 	if !p.aborted.CompareAndSwap(false, true) {
 		return net.ErrClosed
 	}
@@ -280,9 +297,13 @@ func (p *physicalConn) abort() error {
 	c := p.current
 	c.closed.Store(true)
 	c.fenceWrites()
+	c.markLocalClosed()
 	p.closed = true
 	p.mu.Unlock()
 	c.notifyClientGone()
+	if !c.serving.Load() {
+		c.dispatchOrder.markReadEnded()
+	}
 	if !p.aborted.CompareAndSwap(false, true) {
 		return net.ErrClosed
 	}
@@ -472,6 +493,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	c.retirement.Store(uint32(reason))
 	c.closed.Store(true)
 	c.fenceWrites()
+	c.markLocalClosed()
 	p.mu.Unlock()
 	c.notifyClientGone()
 	fail := func(err error) *conn {
@@ -504,6 +526,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	if !c.waitAdmission(until) {
 		return fail(fmt.Errorf("protocol admission timeout"))
 	}
+	c.dispatchOrder.markReadEnded()
 	retireCtx, cancelRetire := context.WithDeadline(context.Background(), until)
 	defer cancelRetire()
 	stopWatch := make(chan struct{})
@@ -565,6 +588,9 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 		return nil
 	}
 	next := p.newGeneration(c)
+	if c.serving.Load() {
+		next.serving.Store(true)
+	}
 	p.current = next
 	p.retired = c
 	p.mu.Unlock()
@@ -589,11 +615,23 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 // Read loss ends supervision without completing callbacks for
 // already decoded messages or publishing the generation's Closed state.
 func (p *physicalConn) notifyReadGone() {
+	p.notifyReadGoneOrdered(false)
+}
+
+func (p *physicalConn) notifyReadGoneOrdered(emptyPumpEOF bool) {
 	p.mu.Lock()
 	p.readGone = true
 	current := p.current
 	p.mu.Unlock()
 	current.notifyClientGone()
+	// When CloseNotify's read-ahead pump observes an empty terminal read, record
+	// it on the dispatch queue so OrderedEOF can close immediately once a
+	// sequential callback with no unread buffered bytes has passed BeginDispatch,
+	// while still waiting for any message currently decoding or ahead of
+	// BeginDispatch (such as a final DPA).
+	if emptyPumpEOF && current.server.MaxConcurrentHandlers == 0 {
+		current.dispatchOrder.markPumpEmptyEOF()
+	}
 }
 
 // monitor is installed once per transport. The reader bridge forwards restart
@@ -635,7 +673,7 @@ func (p *physicalConn) monitor(c *conn) {
 					return
 				}
 			}
-			bridge.copy(source, p.notifyReadGone)
+			bridge.copyOrdered(source, p.notifyReadGoneOrdered)
 		}
 		// Latch terminal read loss for both accepted and dialed byte streams
 		// even if the read finishes before read-ahead starts.
@@ -711,6 +749,10 @@ func (r *orderedReader) Read(b []byte) (int, error) {
 }
 
 func (r *orderedReader) copy(source io.Reader, gone func()) {
+	r.copyOrdered(source, func(bool) { gone() })
+}
+
+func (r *orderedReader) copyOrdered(source io.Reader, gone func(empty bool)) {
 	for {
 		buffer := restartReadBuffers.Get().(*[32 << 10]byte)
 		b := buffer[:]
@@ -721,7 +763,7 @@ func (r *orderedReader) copy(source io.Reader, gone func()) {
 			terminal = !errors.As(err, &restart)
 		}
 		if terminal {
-			gone()
+			gone(n == 0)
 		}
 		if n > 0 || err != nil {
 			select {

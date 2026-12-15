@@ -376,12 +376,12 @@ func TestClientCoreClosingTCP(t *testing.T) {
 	var delivered atomic.Int32
 	var hooks atomic.Int32
 	p := newClientCoreTCP(t, func(c *Client) {
-		c.Handler.HandleIdx(diam.CommandIndex{AppID: 0, Code: 0xeeff, Request: false}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { delivered.Add(1) }))
+		c.Handler.HandleIdx(diam.CommandIndex{AppID: 0, Code: 0xeeff, Request: true}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { delivered.Add(1) }))
 		c.Handler.cfg.OnDWR = func(diam.Conn, *diam.Message) { hooks.Add(1) }
 	})
 	admitClientCoreTCP(t, p)
 	// Positive control: the same route is live before Closing.
-	p.send(t, diam.NewMessage(0xeeff, 0, 0, 101, 102, p.client.Dict))
+	p.send(t, diam.NewMessage(0xeeff, diam.RequestFlag, 0, 101, 102, p.client.Dict))
 	deadline := time.Now().Add(10 * time.Second)
 	for delivered.Load() != 1 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -395,7 +395,7 @@ func TestClientCoreClosingTCP(t *testing.T) {
 	if err != nil || request.Header.CommandCode != diam.DisconnectPeer || request.Header.CommandFlags&diam.RequestFlag == 0 {
 		t.Fatalf("DPR=%v %v", request, err)
 	}
-	p.send(t, diam.NewMessage(0xeeff, 0, 0, 103, 104, p.client.Dict))
+	p.send(t, diam.NewMessage(0xeeff, diam.RequestFlag, 0, 103, 104, p.client.Dict))
 	p.send(t, regressionDWR(t))
 	wrong := acceptedDWA(t, request, diam.Success)
 	wrong.Header.EndToEndID++
@@ -469,8 +469,8 @@ func TestClientCoreTentativeProbeTCP(t *testing.T) {
 		t.Fatal("DWR writer did not enter")
 	}
 	admitted := make(chan struct{}, 1)
-	p.client.Handler.HandleIdx(diam.CommandIndex{Code: 0xeeff, Request: false}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { admitted <- struct{}{} }))
-	p.send(t, diam.NewMessage(0xeeff, 0, 0, 99, 100, p.client.Dict))
+	p.client.Handler.HandleIdx(diam.CommandIndex{Code: 0xeeff, Request: true}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { admitted <- struct{}{} }))
+	p.send(t, diam.NewMessage(0xeeff, diam.RequestFlag, 0, 99, 100, p.client.Dict))
 	select {
 	case <-admitted:
 	case <-time.After(10 * time.Second):

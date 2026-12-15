@@ -51,14 +51,14 @@ func TestClientFirstCERWriteErrorAfterSuccessfulCEA(t *testing.T) {
 		return c.NewConn(&clientPublishedCERFailureConn{Conn: rw, release: release, failure: failure}, addr)
 	})
 	p.send(t, protocolClientCEA(p.cer, diam.Success))
-	// An application callback proves production completed CEA admission and
-	// queued the successful handshake result while the initial writer is held.
-	// The callback performs no write that could wait behind that writer.
+	// A subsequent application request arriving while the initial CER writer
+	// has not yet returned must be held (not dispatched) until the CER write
+	// completes, so a failing initial CER write never exposes application work.
 	p.send(t, diam.NewRequest(999, 4, p.client.Dict))
 	select {
 	case <-admitted:
-	case <-time.After(10 * time.Second):
-		t.Fatal("application callback did not follow accepted CEA")
+		t.Fatal("application callback ran before initial CER writer returned")
+	case <-time.After(50 * time.Millisecond):
 	}
 	unblock()
 	result := p.dialResult(t)
@@ -68,6 +68,11 @@ func TestClientFirstCERWriteErrorAfterSuccessfulCEA(t *testing.T) {
 	var transportErr *net.OpError
 	if result.conn != nil || !errors.Is(result.err, failure) || !errors.As(result.err, &transportErr) {
 		t.Fatalf("initial CER write error lost after accepted CEA: conn=%v err=%v", result.conn, result.err)
+	}
+	select {
+	case <-admitted:
+		t.Fatal("application callback ran after failing initial CER write")
+	default:
 	}
 }
 

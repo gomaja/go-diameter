@@ -89,7 +89,7 @@ func newProtocolLocalWire(t *testing.T, configure func(*Settings, *protocolLocal
 		configure(cfg, p.faults)
 	}
 	p.sm = mustNewStateMachine(t, cfg, testDict)
-	p.sm.HandleIdx(diam.CommandIndex{AppID: 0, Code: 0xeefe, Request: false}, diam.HandlerFunc(func(_ diam.Conn, message *diam.Message) {
+	p.sm.HandleIdx(diam.CommandIndex{AppID: 0, Code: 0xeefe, Request: true}, diam.HandlerFunc(func(_ diam.Conn, message *diam.Message) {
 		p.marker <- *message.Header
 	}))
 	server := diamtest.NewUnstartedServer(p.sm, testDict)
@@ -126,7 +126,7 @@ func (p *protocolLocalWire) reading(t *testing.T) {
 	// A failed buffered TCP write stays failed, even when the transport's
 	// injected fault is removed. Prove retained reader/dispatch state with a
 	// registered answer that needs no reply, rather than attempting recovery.
-	message := diam.NewMessage(0xeefe, 0, 0, 0x86aa, 0x86bb, testDict)
+	message := diam.NewMessage(0xeefe, diam.RequestFlag, 0, 0x86aa, 0x86bb, testDict)
 	header := p.send(t, message)
 	select {
 	case observed := <-p.marker:

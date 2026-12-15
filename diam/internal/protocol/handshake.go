@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/internal/base"
@@ -41,25 +42,43 @@ func (c *Core) activate(es []Effect, in Input) []Effect {
 		return es
 	}
 	c.candidateToken = 0
+	cerMsg := c.cer
+	c.cer = nil
+	if in.SetWatchdog {
+		if in.Watchdog && in.WatchdogInterval < watchdog.MinimumTw {
+			in.Message = cerMsg
+			in.Err = errors.New("protocol: watchdog interval below minimum")
+			return c.fail(es, in, diam.ProtocolCERRejected, diam.UnableToComply)
+		}
+		c.cfg.Watchdog = in.Watchdog
+		c.cfg.WatchdogInterval = in.WatchdogInterval
+	}
 	if in.Recovery {
 		c.wd.State = watchdog.Down
 	}
-	c.phase = Open
-	c.handshakePending = true
-	c.admission = c.token()
-	es = c.stop(es, HandshakeTimer)
-	e := c.effect(Publish)
-	e.Token = c.admission
-	snapshot := c.Snapshot()
-	e.Snapshot = &snapshot
-	es = append(es, e)
-	answer, err := base.BuildCEA(c.cer, c.cfg.Local, diam.Success)
+	answer, err := base.BuildCEA(cerMsg, c.cfg.Local, diam.Success)
 	if err != nil {
-		in.Message = c.cer
+		in.Message = cerMsg
 		in.Err = err
 		return c.fail(es, in, diam.ProtocolReplyFailure, diam.Success)
 	}
-	return c.send(es, answer, nil, true, false, true, nil, c.cer)
+	c.handshakePending = true
+	if c.cfg.QueueWrites {
+		// Queued frontends (such as peer.Manager) commit Open/Publish ahead of
+		// asynchronous queue delivery; synchronous (!QueueWrites) frontends
+		// use SendingCEA below so Publish waits for physical CEA completion.
+		c.phase = Open
+		c.admission = c.token()
+		es = c.stop(es, HandshakeTimer)
+		e := c.effect(Publish)
+		e.Token = c.admission
+		snapshot := c.Snapshot()
+		e.Snapshot = &snapshot
+		es = append(es, e)
+		return c.send(es, answer, nil, true, false, true, nil, cerMsg)
+	}
+	c.phase = SendingCEA
+	return c.send(es, answer, nil, true, false, true, nil, cerMsg)
 }
 func (c *Core) handshakeReady() Effect {
 	c.callbackReady = true
@@ -117,12 +136,26 @@ func (c *Core) cea(es []Effect, in Input) []Effect {
 	}
 	es = append(es, c.consumed(in.Message))
 	es = c.settle(es, r)
+	// Synchronous frontends complete their initial CER write before opening
+	// the connection, publishing peer metadata, or invoking OnHandshake.
+	if !c.cfg.QueueWrites && !r.written && r.writers != 0 {
+		es = c.stop(es, RetryTimer)
+		hdr := *in.Message.Header
+		c.earlyCEA = &hdr
+		c.earlyCEAParsed = copyCEA(&parsed)
+		c.earlyCEAApps = slices.Clone(parsed.Applications())
+		return es
+	}
+	return c.completeCEA(es, in.Message.Header, &parsed, parsed.Applications())
+}
+
+func (c *Core) completeCEA(es []Effect, header *diam.Header, parsed *base.CEA, apps []uint32) []Effect {
 	es = c.stop(es, HandshakeTimer)
 	es = c.stop(es, RetryTimer)
-	c.caps.CEA = copyCEA(&parsed)
-	header := *in.Message.Header
-	c.completedCEA = &header
-	c.caps.ParsedApplications = parsed.Applications()
+	c.caps.CEA = copyCEA(parsed)
+	h := *header
+	c.completedCEA = &h
+	c.caps.ParsedApplications = slices.Clone(apps)
 	c.negotiate(string(parsed.OriginHost), string(parsed.OriginRealm), base.AdvertisedApplicationIDs(base.Settings{AuthApplicationID: parsed.AuthApplicationID, AcctApplicationID: parsed.AcctApplicationID, VendorSpecificApplicationID: parsed.VendorSpecificApplicationID}))
 	c.phase = Open
 	c.handshakePending = true

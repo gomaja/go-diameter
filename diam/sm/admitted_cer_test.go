@@ -35,7 +35,7 @@ func TestContextAdmissionResumesCER(t *testing.T) {
 	cfg.OnProtocolError = func(e diam.ProtocolErrorEvent) { events <- e }
 	sm := mustNewStateMachine(t, cfg, d)
 	dispatched := make(chan struct{}, 2)
-	sm.HandleIdx(diam.CommandIndex{Code: 0xeeff, Request: false}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { dispatched <- struct{}{} }))
+	sm.HandleIdx(diam.CommandIndex{Code: 0xeeff, Request: true}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { dispatched <- struct{}{} }))
 	opened := make(chan diam.Conn, 1)
 	srv := diamtest.NewUnstartedServer(diam.HandlerFunc(sm.ServeDIAM), d)
 	srv.Config.OnNewConnection = func(c diam.Conn) {
@@ -57,7 +57,7 @@ func TestContextAdmissionResumesCER(t *testing.T) {
 		t.Fatal("connection was not opened")
 	}
 	barrier := func() {
-		_, e := diam.NewMessage(0xeeff, 0, 0, 17, 18, d).WriteTo(peer)
+		_, e := diam.NewMessage(0xeeff, diam.RequestFlag, 0, 17, 18, d).WriteTo(peer)
 		if e != nil {
 			t.Fatal(e)
 		}

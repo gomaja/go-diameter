@@ -232,8 +232,8 @@ func TestAcceptedCoreTentativeProbeTCP(t *testing.T) {
 		t.Fatal("DWR writer did not block")
 	}
 	admitted := make(chan struct{}, 1)
-	p.sm.HandleIdx(diam.CommandIndex{Code: 0xeeff, Request: false}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { admitted <- struct{}{} }))
-	p.send(t, diam.NewMessage(0xeeff, 0, 0, 99, 100, p.conn.Dictionary()))
+	p.sm.HandleIdx(diam.CommandIndex{Code: 0xeeff, Request: true}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { admitted <- struct{}{} }))
+	p.send(t, diam.NewMessage(0xeeff, diam.RequestFlag, 0, 99, 100, p.conn.Dictionary()))
 	select {
 	case <-admitted:
 	case <-time.After(time.Second):

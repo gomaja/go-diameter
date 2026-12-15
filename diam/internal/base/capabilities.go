@@ -2,6 +2,7 @@ package base
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/gomaja/go-diameter/diam"
@@ -74,8 +75,13 @@ func ValidateCapabilities(cfg Settings) error {
 			if a == nil {
 				return fmt.Errorf("%s[%d]: nil AVP", field.name, i)
 			}
-			if _, ok := a.Data.(datatype.Unsigned32); !ok || a.Code != field.code || a.VendorID != 0 || a.Flags&avp.Vbit != 0 {
+			value, ok := a.Data.(datatype.Unsigned32)
+			if !ok || a.Code != field.code || a.VendorID != 0 || a.Flags&avp.Vbit != 0 {
 				return fmt.Errorf("%s[%d]: expected an IETF Unsigned32 AVP", field.name, i)
+			}
+			// RFC 6733 §5.3.6 prohibits zero for Supported-Vendor-Id.
+			if field.code == avp.SupportedVendorID && value == 0 {
+				return fmt.Errorf("%s[%d]: Supported-Vendor-Id must be non-zero (RFC 6733 §5.3.6)", field.name, i)
 			}
 		}
 	}
@@ -86,6 +92,9 @@ func ValidateCapabilities(cfg Settings) error {
 		group, ok := a.Data.(*diam.GroupedAVP)
 		if !ok || group == nil || a.Code != avp.VendorSpecificApplicationID || a.VendorID != 0 || a.Flags&avp.Vbit != 0 {
 			return fmt.Errorf("Vendor-Specific-Application-Id[%d]: expected an IETF Grouped AVP", i)
+		}
+		if err := validateAVPGraph(a, fmt.Sprintf("Vendor-Specific-Application-Id[%d]", i), make(map[*diam.AVP]bool), make(map[*diam.GroupedAVP]bool), 0); err != nil {
+			return err
 		}
 		vendors, apps := 0, 0
 		for _, child := range group.AVP {
@@ -115,6 +124,45 @@ func ValidateCapabilities(cfg Settings) error {
 	for _, app := range advertisedApplications(cfg) {
 		if app.ID == 0 {
 			return fmt.Errorf("application 0 is implicit and must not be advertised")
+		}
+	}
+	return nil
+}
+
+const maxConfiguredAVPDepth = 64
+
+func validateAVPGraph(a *diam.AVP, context string, avpPath map[*diam.AVP]bool, groupPath map[*diam.GroupedAVP]bool, depth int) error {
+	if a == nil {
+		return fmt.Errorf("%s: nil AVP", context)
+	}
+	if depth > maxConfiguredAVPDepth {
+		return fmt.Errorf("%s: grouped AVP nesting exceeds maximum depth %d", context, maxConfiguredAVPDepth)
+	}
+	if avpPath[a] {
+		return fmt.Errorf("%s: cyclic AVP reference", context)
+	}
+	if a.Data == nil {
+		return fmt.Errorf("%s: AVP %d has nil data", context, a.Code)
+	}
+	if v := reflect.ValueOf(a.Data); v.Kind() == reflect.Pointer && v.IsNil() {
+		return fmt.Errorf("%s: AVP %d has nil pointer data", context, a.Code)
+	}
+	group, ok := a.Data.(*diam.GroupedAVP)
+	if !ok {
+		return nil
+	}
+	if groupPath[group] {
+		return fmt.Errorf("%s: cyclic GroupedAVP reference", context)
+	}
+	avpPath[a] = true
+	groupPath[group] = true
+	defer func() {
+		delete(avpPath, a)
+		delete(groupPath, group)
+	}()
+	for _, child := range group.AVP {
+		if err := validateAVPGraph(child, context, avpPath, groupPath, depth+1); err != nil {
+			return err
 		}
 	}
 	return nil

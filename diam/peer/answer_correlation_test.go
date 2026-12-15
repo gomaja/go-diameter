@@ -341,7 +341,7 @@ func TestManagerBoundRequestsOnWire(t *testing.T) {
 			var err error
 			kind := diam.ProtocolInvalidDWR
 			if command == diam.DeviceWatchdog {
-				request, err = base.BuildDWR(m.dictionary(), cfg, 0)
+				request, err = base.BuildDWR(m.dictionary(), cfg)
 			} else {
 				request, err = base.BuildDPR(m.dictionary(), cfg, uint32(sm.DisconnectBusy))
 				kind = diam.ProtocolInvalidDPR

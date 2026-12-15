@@ -21,7 +21,7 @@ func (c *Core) receive(es []Effect, in Input) (out []Effect) {
 	if c.terminal || c.phase == Closing && !c.closingAllowed(in) {
 		return c.discard(es, in, "", 0)
 	}
-	if c.hookToken != 0 || c.phase == Open && !c.ready {
+	if c.hookToken != 0 || c.phase == SendingCEA || c.earlyCEA != nil || c.phase == Open && !c.ready {
 		e := c.effect(Hold)
 		saved := in
 		e.Input = &saved
@@ -169,11 +169,15 @@ func (c *Core) receive(es []Effect, in Input) (out []Effect) {
 				}
 				return c.dwr(es, in)
 			}
+			if c.cfg.RequireAnswerOwnership && in.Ownership == 0 {
+				return c.discard(es, in, diam.ProtocolUnexpectedMessage, 0)
+			}
 			if !in.HasHandler {
 				return c.discard(es, in, diam.ProtocolUnexpectedMessage, 0)
 			}
 			e := c.effect(Admit)
 			e.Message = m
+			e.Ownership = in.Ownership
 			return append(es, e)
 		case diam.DisconnectPeer:
 			if m.Header.CommandFlags&diam.RequestFlag != 0 {
@@ -181,16 +185,23 @@ func (c *Core) receive(es []Effect, in Input) (out []Effect) {
 			}
 			return c.dpa(es, in)
 		case diam.CapabilitiesExchange:
+			if c.cfg.RequireAnswerOwnership && in.Ownership == 0 {
+				return c.discard(es, in, diam.ProtocolUnexpectedMessage, 0)
+			}
 			if !in.HasHandler {
 				return c.discard(es, in, diam.ProtocolUnexpectedMessage, 0)
 			}
 			e := c.effect(Admit)
 			e.Message = m
+			e.Ownership = in.Ownership
 			return append(es, e)
 		}
 	}
 	if c.cfg.Watchdog && c.wd.State == "REOPEN" {
 		return c.discard(es, in, "", 0)
+	}
+	if c.cfg.RequireAnswerOwnership && m.Header.CommandFlags&diam.RequestFlag == 0 && in.Ownership == 0 {
+		return c.discard(es, in, diam.ProtocolUnexpectedMessage, 0)
 	}
 	if in.Unhandled && m.Header.CommandFlags&diam.RequestFlag != 0 {
 		if base.SupportsApplication(c.caps.LocalApplications, m.Header.ApplicationID) {

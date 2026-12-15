@@ -41,13 +41,13 @@ func TestBuildBaseRequests(t *testing.T) {
 	if _, err := parsed.Parse(cer, base.ParseOptions{Role: base.Server}); err != nil {
 		t.Fatal(err)
 	}
-	dwr, err := base.BuildDWR(testDict, cfg, 333)
+	dwr, err := base.BuildDWR(testDict, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	validateBuiltMessage(t, dwr)
 	state, err := dwr.FindAVP(avp.OriginStateID, 0)
-	if err != nil || state.Data != datatype.Unsigned32(333) {
+	if err != nil || state.Data != cfg.OriginStateID {
 		t.Fatalf("DWR state = %v, error = %v", state, err)
 	}
 	dpr, err := base.BuildDPR(testDict, cfg, 1)

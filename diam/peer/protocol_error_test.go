@@ -62,7 +62,7 @@ func TestProtocolErrorManagerWireDecisions(t *testing.T) {
 		{"unmatched answer", func(t *testing.T) *diam.Message { return diam.NewRequest(999, 0, testDict).Answer(diam.Success) }, diam.ProtocolUnexpectedMessage, 0, 0, false, false},
 		{"invalid DWR", func(t *testing.T) *diam.Message { return diam.NewRequest(diam.DeviceWatchdog, 0, testDict) }, diam.ProtocolInvalidRequest, diam.MissingAVP, diam.MissingAVP, false, false},
 		{"wrong DWR identity", func(t *testing.T) *diam.Message {
-			m, err := base.BuildDWR(testDict, testBase("other.example.net"), 0)
+			m, err := base.BuildDWR(testDict, testBase("other.example.net"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -785,6 +785,18 @@ func TestProtocolErrorManagerWirePendingAnswers(t *testing.T) {
 					if code(t, read(t, c)) != 2001 {
 						t.Fatal("invalid DWA changed connection")
 					}
+				}
+				if command == diam.DeviceWatchdog && fault == "rejected" {
+					// A valid correlated rejected DWA settles probe correlation so
+					// a later DWA reusing the same IDs is reported as unexpected.
+					extra := protocolErrorReceive(t, events)
+					protocolErrorCheck(t, extra, connection, valid, diam.ProtocolUnexpectedMessage, 0, false, diam.ProtocolReplyNone, 0, 0)
+					select {
+					case extra := <-events:
+						t.Fatalf("extra event=%+v", extra)
+					default:
+					}
+					return
 				}
 				select {
 				case extra := <-events:

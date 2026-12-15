@@ -103,6 +103,38 @@ type Client struct {
 	// for the default, delivery implications, and access to PRSupported.
 	SCTPPartialReliability bool
 
+	// SCTPConfig configures SCTP association parameters when dialing SCTP.
+	// Ignored for TCP/TLS-over-TCP.
+	SCTPConfig *diam.SCTPConfig
+
+	// SCTPWriteTimeoutPolicy controls how SCTP write timeouts tear down
+	// associations. See diam.Server.SCTPWriteTimeoutPolicy.
+	SCTPWriteTimeoutPolicy diam.SCTPWriteTimeoutPolicy
+
+	// DecodeLimits bounds wire message decoding on dialed connections.
+	DecodeLimits diam.DecodeLimits
+
+	// MaxConcurrentHandlers controls handler dispatch concurrency on dialed
+	// connections, forwarded to diam.Server.MaxConcurrentHandlers:
+	//   - 0 (default): sequential dispatch on the reader goroutine
+	//   - > 0: bounded application handler concurrency (bounding concurrent
+	//     application requests and concurrent matched answers separately to
+	//     MaxConcurrentHandlers) with dedicated protocol control dispatch so
+	//     saturated application callbacks never starve DWR/DWA, DPR/DPA, or
+	//     pending answers
+	//   - < 0: unbounded application concurrency
+	MaxConcurrentHandlers int
+
+	// MaxQueuedHandlers optionally bounds the per-connection application queue
+	// on dialed connections when MaxConcurrentHandlers > 0. Zero defaults to
+	// max(MaxConcurrentHandlers*4, 64). Forwarded to diam.Server.MaxQueuedHandlers.
+	MaxQueuedHandlers int
+
+	// Watchdog optionally configures per-client RFC 3539 watchdog policy.
+	// When non-nil, Watchdog takes precedence over EnableWatchdog,
+	// WatchdogInterval, and WatchdogStream.
+	Watchdog *WatchdogConfig
+
 	// ReadTimeout is the maximum duration for reading a message from the
 	// peer. Zero means no read deadline.
 	ReadTimeout time.Duration
@@ -253,6 +285,11 @@ func (cli *Client) server(network, addr string, laddr net.Addr, activity *watchd
 	}
 	return &diam.Server{
 		SCTPPartialReliability: cli.SCTPPartialReliability,
+		SCTPConfig:             cli.SCTPConfig,
+		SCTPWriteTimeoutPolicy: cli.SCTPWriteTimeoutPolicy,
+		DecodeLimits:           cli.DecodeLimits,
+		MaxConcurrentHandlers:  cli.MaxConcurrentHandlers,
+		MaxQueuedHandlers:      cli.MaxQueuedHandlers,
 		Network:                network,
 		Addr:                   addr,
 		Handler:                handler,
@@ -291,6 +328,17 @@ func (cli *Client) dialContext(ctx context.Context, f dialFunc) (diam.Conn, erro
 	return c, err
 }
 
+func (cli *Client) effectiveWatchdogConfig() WatchdogConfig {
+	if cli.Watchdog != nil {
+		return *cli.Watchdog
+	}
+	return WatchdogConfig{
+		Enabled:  cli.EnableWatchdog,
+		Interval: cli.WatchdogInterval,
+		Stream:   cli.WatchdogStream,
+	}
+}
+
 func (cli *Client) validate() error {
 	if cli.Handler == nil {
 		return ErrMissingStateMachine
@@ -309,13 +357,16 @@ func (cli *Client) validate() error {
 			cli.WatchdogInterval = watchdog.DefaultTw
 		}
 	})
-	if cli.EnableWatchdog {
-		floor, _ := cli.watchdogParameters()
-		if cli.WatchdogInterval < floor {
-			return fmt.Errorf("watchdog interval %s is below RFC 3539 §3.4.1 minimum %s", cli.WatchdogInterval, floor)
-		}
+	if cli.RetransmitInterval < 0 {
+		return fmt.Errorf("client: negative RetransmitInterval %s", cli.RetransmitInterval)
 	}
-	if err := base.ValidateCapabilities(cli.capabilitySettings(nil)); err != nil {
+	if cli.InbandSecurityID > 1 {
+		return fmt.Errorf("client: invalid InbandSecurityID %d (RFC 6733 §6.10 defines 0 or 1)", cli.InbandSecurityID)
+	}
+	if _, err := validateWatchdogConfig(cli.effectiveWatchdogConfig(), cli.watchdogTiming, nil); err != nil {
+		return err
+	}
+	if err := base.ValidateCapabilities(cli.rawCapabilitySettings(nil)); err != nil {
 		return fmt.Errorf("client: invalid capabilities configuration: %w", err)
 	}
 	return nil
@@ -352,17 +403,6 @@ func (cli *Client) handshakeContext(ctx context.Context, c diam.Conn, activity *
 		}
 		if ctx.Err() != nil {
 			cancelDial()
-			if state := activity.state(); state != nil {
-				state.mu.Lock()
-				timedOut := state.handshakeTimedOut
-				state.mu.Unlock()
-				if timedOut {
-					// Abort above arbitrates with the timeout under the core
-					// mutex. A timeout that already won retains its callback's
-					// synchronous return boundary even if ctx is now cancelled.
-					<-state.handshakeDone
-				}
-			}
 			conn, err = nil, ctx.Err()
 		}
 		activity.release()
@@ -385,8 +425,8 @@ func (cli *Client) handshakeContext(ctx context.Context, c diam.Conn, activity *
 		}
 	}
 	var hostAddresses []datatype.Address
-	if len(cli.Handler.cfg.HostIPAddresses) > 0 {
-		hostAddresses = cli.Handler.cfg.HostIPAddresses
+	if len(cli.Handler.baseCaps.HostIPAddresses) > 0 {
+		hostAddresses = base.CloneAddresses(cli.Handler.baseCaps.HostIPAddresses)
 	} else {
 		hostAddresses, err = getLocalAddresses(c)
 		if err != nil {
@@ -408,7 +448,12 @@ func (cli *Client) handshakeContext(ctx context.Context, c diam.Conn, activity *
 	activity.install(state)
 	activity.release()
 	// NewConn waits for the first CER writer before returning its result.
-	state.run(batch)
+	// Signal cerWriteDone unconditionally on exit so any early CEA waiting on
+	// the receive goroutine proceeds immediately on the receive lifecycle.
+	func() {
+		defer state.finishInitialCERWrite()
+		state.run(batch)
+	}()
 	state.mu.Lock()
 	writeErr := state.initialCERErr
 	state.mu.Unlock()
@@ -455,8 +500,8 @@ func (cli *Client) makeCER(hostIPAddresses []datatype.Address) (*diam.Message, e
 	return base.BuildCER(dictionary, cfg)
 }
 
-func (cli *Client) capabilitySettings(hostIPAddresses []datatype.Address) base.Settings {
-	cfg := baseSettings(cli.Handler.cfg)
+func (cli *Client) rawCapabilitySettings(hostIPAddresses []datatype.Address) base.Settings {
+	cfg := cli.Handler.snapshotBaseSettings()
 	cfg.HostIPAddresses = hostIPAddresses
 	if cli.SupportedVendorID != nil {
 		cfg.SupportedVendorID = cli.SupportedVendorID
@@ -465,7 +510,6 @@ func (cli *Client) capabilitySettings(hostIPAddresses []datatype.Address) base.S
 	if dictionary == nil {
 		dictionary = dict.Default
 	}
-	// Dictionary metadata supplies derived capabilities and AVP vendors.
 	for _, app := range PrepareSupportedApps(dictionary) {
 		cfg.Applications = append(cfg.Applications, base.LocalApplication{
 			ID: app.ID, AppType: app.AppType, Vendor: app.Vendor, SupportedVendors: app.SupportedVendors,
@@ -480,17 +524,47 @@ func (cli *Client) capabilitySettings(hostIPAddresses []datatype.Address) base.S
 	return cfg
 }
 
+func (cli *Client) capabilitySettings(hostIPAddresses []datatype.Address) base.Settings {
+	cfg := cli.Handler.snapshotBaseSettings()
+	cfg.HostIPAddresses = base.CloneAddresses(hostIPAddresses)
+	if cli.SupportedVendorID != nil {
+		cfg.SupportedVendorID = base.CloneAVPs(cli.SupportedVendorID)
+	}
+	dictionary := cli.Dict
+	if dictionary == nil {
+		dictionary = dict.Default
+	}
+	// Dictionary metadata supplies derived capabilities and AVP vendors.
+	for _, app := range PrepareSupportedApps(dictionary) {
+		cfg.Applications = append(cfg.Applications, base.LocalApplication{
+			ID: app.ID, AppType: app.AppType, Vendor: app.Vendor, SupportedVendors: app.SupportedVendors,
+		})
+	}
+	if cli.AcctApplicationID != nil || cli.AuthApplicationID != nil || cli.VendorSpecificApplicationID != nil {
+		cfg.AcctApplicationID = base.CloneAVPs(cli.AcctApplicationID)
+		cfg.AuthApplicationID = base.CloneAVPs(cli.AuthApplicationID)
+		cfg.VendorSpecificApplicationID = base.CloneAVPs(cli.VendorSpecificApplicationID)
+	}
+	cfg.InbandSecurityID = cli.InbandSecurityID
+	return cfg
+}
+
 func (cli *Client) watchdogParameters() (floor, jitter time.Duration) {
 	return cli.watchdogTiming.parameters()
 }
 
 func (cli *Client) nextWatchdogInterval() time.Duration {
 	_, jitter := cli.watchdogParameters()
-	return jitteredTw(cli.WatchdogInterval, jitter)
+	wd := cli.effectiveWatchdogConfig()
+	tw := wd.Interval
+	if tw == 0 {
+		tw = watchdog.DefaultTw
+	}
+	return jitteredTw(tw, jitter)
 }
 
-func (cli *Client) makeDWR(osid uint32) (*diam.Message, error) {
-	return base.BuildDWR(cli.Dict, baseSettings(cli.Handler.cfg), osid)
+func (cli *Client) makeDWR() (*diam.Message, error) {
+	return base.BuildDWR(cli.Dict, cli.Handler.snapshotBaseSettings())
 }
 
 func getHostsWithoutPort(hosts string) (string, error) {

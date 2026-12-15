@@ -19,7 +19,7 @@ func request(t testing.TB, cmd uint32) *diam.Message {
 	case diam.CapabilitiesExchange:
 		return cer(t)
 	case diam.DeviceWatchdog:
-		m, err = base.BuildDWR(cfg.Dictionary, cfg.Local, 0)
+		m, err = base.BuildDWR(cfg.Dictionary, cfg.Local)
 	case diam.DisconnectPeer:
 		m, err = base.BuildDPR(cfg.Dictionary, cfg.Local, 0)
 	}

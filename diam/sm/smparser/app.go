@@ -28,7 +28,9 @@ type Application struct {
 }
 
 // Parse ensures at least one common acct or auth applications in the CE
-// exist in this server's dictionary.
+// exist in this server's dictionary. Each invocation replaces the derived
+// application ID list so reusing an Application instance never accumulates
+// IDs across calls.
 func (app *Application) Parse(d *dict.Parser, localRole Role) (failedAVP *diam.AVP, err error) {
 	parsed := &base.Application{
 		AcctApplicationID:           app.AcctApplicationID,
@@ -36,7 +38,11 @@ func (app *Application) Parse(d *dict.Parser, localRole Role) (failedAVP *diam.A
 		VendorSpecificApplicationID: app.VendorSpecificApplicationID,
 	}
 	failedAVP, err = parsed.Parse(d, base.Role(localRole))
-	app.id = append(app.id, parsed.ID()...)
+	if err != nil {
+		app.id = nil
+	} else {
+		app.id = parsed.ID()
+	}
 	return failedAVP, adaptError(err)
 }
 

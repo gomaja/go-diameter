@@ -317,9 +317,9 @@ func TestFrontendUnhandledDiscoverySeparatesActivityAndHealth(t *testing.T) {
 	}
 }
 
-// The answer observation is separate from CompleteRequest: a correlated
-// rejection already consumes native ownership, but a subsequent valid success
-// can still credit the one Pending probe (RFC 3539 Appendix A, #109 contract).
+// A correlated DWA consumes probe ownership once: a rejected DWA settles
+// correlation without crediting Pending so a later forged or duplicate success
+// DWA for that same probe cannot clear Pending or emit WatchdogNotice.
 func TestCreditedDWAAlwaysPublishesAnswerObservationOnce(t *testing.T) {
 	for _, suspect := range []bool{false, true} {
 		for _, rejected := range []bool{false, true} {
@@ -356,6 +356,16 @@ func TestCreditedDWAAlwaysPublishesAnswerObservationOnce(t *testing.T) {
 						t.Fatalf("unexpected watchdog notice=%+v", e.Notification)
 					}
 				}
+			}
+			if rejected {
+				wantState := watchdog.Okay
+				if suspect {
+					wantState = watchdog.Suspect
+				}
+				if completions != 1 || answers != 0 || recoveries != 0 || !c.Snapshot().Watchdog().Pending || c.Snapshot().Watchdog().State != wantState {
+					t.Fatalf("rejected probe accepted later success: suspect=%t completions=%d answers=%d recoveries=%d state=%+v", suspect, completions, answers, recoveries, c.Snapshot().Watchdog())
+				}
+				continue
 			}
 			wantRecoveries := 0
 			if suspect {

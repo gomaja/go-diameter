@@ -81,7 +81,7 @@ func regressionDWR(t *testing.T) *diam.Message {
 	return m
 }
 
-func TestAcceptedHandshakePublishedBeforeCEA(t *testing.T) {
+func TestAcceptedHandshakePublishedAfterCEAWrite(t *testing.T) {
 	testDict := newSMTestDictionary(creditcontrol.Dictionary())
 
 	t.Run("blocked-write", func(t *testing.T) {
@@ -106,9 +106,8 @@ func TestAcceptedHandshakePublishedBeforeCEA(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("CEA not written")
 		}
-		metadata, ok := smpeer.FromContext(c.Context())
-		if !ok || metadata.CER == nil || metadata.OriginHost != clientSettings.OriginHost {
-			t.Fatal("accepted metadata was not published before the CEA writer returned")
+		if _, ok := smpeer.FromContext(c.Context()); ok {
+			t.Fatal("accepted metadata was published before the CEA writer completed")
 		}
 		sm.ServeDIAM(c, regressionDWR(t))
 		select {
@@ -118,6 +117,10 @@ func TestAcceptedHandshakePublishedBeforeCEA(t *testing.T) {
 		}
 		releaseCEA()
 		<-done
+		metadata, ok := smpeer.FromContext(c.Context())
+		if !ok || metadata.CER == nil || metadata.OriginHost != clientSettings.OriginHost {
+			t.Fatal("accepted metadata was not published after the CEA writer succeeded")
+		}
 		if c.closed.Load() {
 			t.Fatal("DWR after CEA closed the connection")
 		}

@@ -452,7 +452,17 @@ func TestAcceptedWatchdogDisabledByDefault(t *testing.T) {
 	if _, ok := acceptedTestSupervisor(sm, c); ok {
 		t.Fatal("disabled watchdog started supervisor")
 	}
-	answer := acceptedDWA(t, regressionDWR(t), diam.Success)
+	// Originate a manual DWR on the tracked connection so its matching DWA owns
+	// a pending request, reaches the user DWA route, and clears PendingRequests.
+	dwr := regressionDWR(t)
+	if _, err := dwr.WriteTo(c); err != nil {
+		t.Fatal(err)
+	}
+	wireDWR, err := diam.ReadMessage(peer, testDict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := acceptedDWA(t, wireDWR, diam.Success)
 	if _, err := answer.WriteTo(peer); err != nil {
 		t.Fatal(err)
 	}
@@ -460,6 +470,9 @@ func TestAcceptedWatchdogDisabledByDefault(t *testing.T) {
 	case <-routed:
 	case <-time.After(time.Second):
 		t.Fatal("unsupervised DWA did not reach user route")
+	}
+	if pr := pendingRequests(c); pr != nil && pr.HasPending() {
+		t.Fatal("manual DWA leaked pending request ownership")
 	}
 }
 
@@ -787,8 +800,16 @@ func TestAcceptedWatchdogStartsAfterOnHandshake(t *testing.T) {
 		if !testResultCode(cea, diam.Success) {
 			t.Fatalf("CEA = %v", cea)
 		}
-		acceptedWatchdogOnWire(t, peer)
-		awaitAcceptedEvent(t, events, WatchdogRequestSent, nil)
+		// Panicking inside OnHandshake must abort and close the connection
+		// rather than starting watchdog supervision or admitting traffic.
+		if _, err := diam.ReadMessage(peer, testDict); err == nil {
+			t.Fatal("expected peer closure after OnHandshake panic")
+		}
+		select {
+		case ev := <-events:
+			t.Fatalf("unexpected watchdog event after OnHandshake panic: %+v", ev)
+		default:
+		}
 	})
 }
 

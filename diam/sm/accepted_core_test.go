@@ -53,20 +53,20 @@ func primeAcceptedTestCore(t *testing.T, sm *StateMachine, c diam.Conn) *accepte
 	}
 	var sent protocol.Effect
 	for _, e := range batch.effects {
-		switch e.Kind {
-		case protocol.Publish:
-			state.run(acceptedBatch{effects: []protocol.Effect{e}})
-		case protocol.Send:
+		if e.Kind == protocol.Send {
 			sent = e
 		}
 	}
 	if sent.Token == 0 {
 		t.Fatalf("capability setup did not select CEA: phase=%v effects=%v", state.snapshot().Phase(), batch.effects)
 	}
-	batch = state.prepare(protocol.Input{Kind: protocol.WriteResult, Token: sent.Token, Stage: protocol.WrittenStage, Bytes: int64(sent.Message.Len()), ExpectedBytes: int64(sent.Message.Len())})
+	batch = state.prepare(protocol.Input{Kind: protocol.WriteResult, Token: sent.Token, Stage: protocol.WrittenStage, Bytes: int64(sent.Message.Len()), ExpectedBytes: int64(sent.Message.Len()), ReplyCode: diam.Success})
 	var admission uint64
 	for _, e := range batch.effects {
-		if e.Kind == protocol.HandshakeReady {
+		switch e.Kind {
+		case protocol.Publish:
+			state.run(acceptedBatch{effects: []protocol.Effect{e}})
+		case protocol.HandshakeReady:
 			admission = e.Token
 		}
 	}

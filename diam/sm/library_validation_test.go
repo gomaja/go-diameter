@@ -43,7 +43,7 @@ func TestLibraryBuiltMessagesValidate(t *testing.T) {
 		make func() (*diam.Message, error)
 	}{
 		{"CER", func() (*diam.Message, error) { return cli.makeCER(settings.HostIPAddresses) }},
-		{"DWR", func() (*diam.Message, error) { return cli.makeDWR(1) }},
+		{"DWR", func() (*diam.Message, error) { return cli.makeDWR() }},
 	} {
 		t.Run(build.name, func(t *testing.T) {
 			m, err := build.make()

@@ -25,28 +25,60 @@ type contextCoreKey struct{ sm *StateMachine }
 // sockets, timers, native write tickets and callbacks never enter the core.
 // RFC 6733 §§5.3–5.6; RFC 3539 §3.4.1 and Appendix A.
 type acceptedHandshake struct {
-	mu                sync.Mutex
-	runningHandlers   atomic.Int64
-	core              *protocol.Core
-	sm                *StateMachine
-	conn              diam.Conn
-	id                protocol.Connection
-	sequence          uint64
-	timers            [protocol.ReceiverDisconnectTimer + 1]*time.Timer
-	waiter            chan error
-	waiterToken       uint64
-	held              []protocol.Input
-	writes            map[uint64]acceptedWrite
-	watchdog          *acceptedWatchdog
-	observerTail      <-chan struct{}
-	client            *Client
-	handshake         chan error
-	handshakeDone     chan struct{}
-	handshakeOnce     sync.Once
-	handshakeTimedOut bool
-	policy            *watchdogPolicy
-	initialCERDone    bool
-	initialCERErr     error
+	mu                  sync.Mutex
+	runningHandlers     atomic.Int64
+	core                *protocol.Core
+	sm                  *StateMachine
+	conn                diam.Conn
+	id                  protocol.Connection
+	sequence            uint64
+	timers              [protocol.ReceiverDisconnectTimer + 1]*time.Timer
+	waiter              chan error
+	waiterToken         uint64
+	held                []protocol.Input
+	writes              map[uint64]acceptedWrite
+	watchdog            *acceptedWatchdog
+	observerTail        <-chan struct{}
+	client              *Client
+	handshake           chan error
+	handshakeDone       chan struct{}
+	handshakeOnce       sync.Once
+	handshakeTimedOut   bool
+	policy              *watchdogPolicy
+	hopAlloc            *diam.HopByHopAllocator
+	reqExec             *boundedExecutor
+	ansExec             *boundedExecutor
+	overloadExec        *boundedExecutor
+	controlReplyExec    *boundedExecutor
+	limitsChecked       bool
+	maxConcurrent       int
+	maxQueued           int
+	hasDispatchLimits   bool
+	published           bool
+	publishedToken      uint64
+	publishedMeta       *smpeer.Metadata
+	disconnectDone      bool
+	disconnectDoneToken uint64
+	disconnectErr       error
+	cerWriteDone        chan struct{}
+	cerWriteOnce        sync.Once
+	aborted             chan struct{}
+	abortedOnce         sync.Once
+	renewing            bool
+	initialCERDone      bool
+	initialCERErr       error
+}
+
+func (s *acceptedHandshake) finishInitialCERWrite() {
+	if s.cerWriteDone != nil {
+		s.cerWriteOnce.Do(func() { close(s.cerWriteDone) })
+	}
+}
+
+func (s *acceptedHandshake) markAborted() {
+	if s.aborted != nil {
+		s.abortedOnce.Do(func() { close(s.aborted) })
+	}
 }
 
 // acceptedWrite binds the core's operation token to its native writer resource.
@@ -82,6 +114,8 @@ type acceptedBatch struct {
 	observers       []*acceptedObservation
 	following       []acceptedBatch
 	handlers        int64 // counted request Admits not yet handed to their handlers
+	overloaded      []*diam.Message
+	droppedAnswers  []*diam.Message
 }
 
 func (sm *StateMachine) acceptedCore(c diam.Conn, m *diam.Message, create bool) *acceptedHandshake {
@@ -105,7 +139,13 @@ func (sm *StateMachine) acceptedCoreWithAdmission(c diam.Conn, m *diam.Message, 
 	if adopt {
 		peer = externalPeerClaims(c)
 	}
-	state := &acceptedHandshake{sm: sm, conn: c, id: protocol.Connection{Instance: acceptedInstance.Add(1), Generation: connectionGeneration(c)}, writes: make(map[uint64]acceptedWrite)}
+	state := &acceptedHandshake{
+		sm:       sm,
+		conn:     c,
+		id:       protocol.Connection{Instance: acceptedInstance.Add(1), Generation: connectionGeneration(c)},
+		writes:   make(map[uint64]acceptedWrite),
+		hopAlloc: diam.NewHopByHopAllocator(),
+	}
 	cfg := sm.capabilities(c, m)
 	d := sm.cfg.HandshakeTimeout
 	if d < 0 {
@@ -130,6 +170,7 @@ func (sm *StateMachine) acceptedCoreWithAdmission(c diam.Conn, m *diam.Message, 
 		Hooks: true, HandshakeTimeout: d, ClosingTimeout: closingTimeout,
 		LocalDisconnectInClosing: true,
 		SkipDWRGrammarAfterHook:  true,
+		RequireAnswerOwnership:   pendingRequests(c) != nil && !sm.cfg.AllowUntrackedAnswers,
 		Watchdog:                 sm.watchdog != nil, WatchdogInterval: interval,
 		ValidateRequests: sm.cfg.ValidateRequests, RejectUnknownMandatoryAVPs: sm.cfg.RejectUnknownMandatoryAVPs}
 	var core *protocol.Core
@@ -229,7 +270,7 @@ func (s *acceptedHandshake) snapshot() protocol.Snapshot {
 }
 
 func (s *acceptedHandshake) prepare(in protocol.Input) acceptedBatch {
-	if (in.Kind == protocol.Receive || in.Kind == protocol.Continue) && len(s.sm.cfg.HostIPAddresses) == 0 && s.phase() == protocol.PreCER {
+	if (in.Kind == protocol.Receive || in.Kind == protocol.Continue) && len(s.sm.baseCaps.HostIPAddresses) == 0 && s.phase() == protocol.PreCER {
 		in.RefreshLocalAddresses = true
 		in.LocalAddresses, in.Err = getLocalAddresses(s.conn)
 	}
@@ -265,7 +306,14 @@ func (s *acceptedHandshake) prepare(in protocol.Input) acceptedBatch {
 	if in.Kind == protocol.ReleaseAdmission && s.core.Ready() {
 		held := s.held
 		s.held = nil
+		requests := pendingRequests(s.conn)
 		for _, saved := range held {
+			if saved.Kind == protocol.Receive && saved.Message != nil {
+				if requests != nil && saved.Ownership == 0 && requests.MatchAnswer(saved.Message, false) {
+					saved.Ownership = saved.Sequence
+				}
+				saved.InFlight = s.inFlight(requests)
+			}
 			batch.following = append(batch.following, s.batchLocked(saved, s.core.Handle(saved)))
 		}
 	}
@@ -274,8 +322,25 @@ func (s *acceptedHandshake) prepare(in protocol.Input) acceptedBatch {
 
 func (s *acceptedHandshake) batchLocked(in protocol.Input, effects []protocol.Effect) acceptedBatch {
 	batch := acceptedBatch{input: in}
-	batch.effects = s.prepareLocked(effects, &batch.releaseDispatch)
+	batch.effects = s.prepareLockedWithMessage(effects, in.Message, &batch.releaseDispatch, &batch.overloaded, &batch.droppedAnswers)
+	if s.core != nil && s.core.Phase() >= protocol.Closed {
+		s.markAborted()
+	}
 	for i, e := range batch.effects {
+		// Commit terminal disconnect outcomes under s.mu atomically with the
+		// core transition so EOF/local-close waiters cannot overtake a
+		// committed completion whose writer has not yet entered run().
+		if e.Kind == protocol.Notify && e.Notification.Kind == protocol.DisconnectNotice {
+			switch e.Notification.Outcome {
+			case protocol.NotOpen, protocol.AlreadyPending:
+			default:
+				if !s.disconnectDone {
+					s.disconnectDone = true
+					s.disconnectDoneToken = e.Token
+					s.disconnectErr = disconnectNoticeError(e.Notification)
+				}
+			}
+		}
 		// Count at commit, before run releases dispatch to the next message.
 		if e.Kind == protocol.Admit && e.Message.Header.CommandFlags&diam.RequestFlag != 0 {
 			s.runningHandlers.Add(1)
@@ -306,6 +371,10 @@ func (s *acceptedHandshake) batchLocked(in protocol.Input, effects []protocol.Ef
 // The input effects belong to this batch. Compact consumed bookkeeping in
 // place; recursive expansion must detach before overwriting unread effects.
 func (s *acceptedHandshake) prepareLocked(effects []protocol.Effect, releaseDispatch *bool) []protocol.Effect {
+	return s.prepareLockedWithMessage(effects, nil, releaseDispatch, nil, nil)
+}
+
+func (s *acceptedHandshake) prepareLockedWithMessage(effects []protocol.Effect, inMessage *diam.Message, releaseDispatch *bool, overloaded *[]*diam.Message, droppedAnswers *[]*diam.Message) []protocol.Effect {
 	out := effects[:0]
 	for _, e := range effects {
 		// Admission release is an obligation of the committed input, including
@@ -313,7 +382,18 @@ func (s *acceptedHandshake) prepareLocked(effects []protocol.Effect, releaseDisp
 		*releaseDispatch = *releaseDispatch || e.ReleaseDispatch
 		switch e.Kind {
 		case protocol.ValidatedCER:
-			out = append(out[:len(out):len(out)], s.prepareLocked(s.core.Handle(protocol.Input{Kind: protocol.Activate, Connection: s.id, Token: e.Token}), releaseDispatch)...)
+			if s.sm != nil && s.sm.cfg.SelectWatchdog != nil {
+				out = append(out, e)
+				continue
+			}
+			if s.sm != nil && s.sm.watchdog != nil {
+				if err := validateWatchdogStream(s.sm.watchdog.stream, s.conn); err != nil {
+					logMessage(s.conn, inMessage, slog.LevelWarn, "sm: accepted watchdog stream invalid for negotiated SCTP streams; rejecting CER", err)
+					out = append(out[:len(out):len(out)], s.prepareLockedWithMessage(s.core.Handle(protocol.Input{Kind: protocol.RejectCandidate, Connection: s.id, Token: e.Token, ResultCode: diam.UnableToComply}), inMessage, releaseDispatch, overloaded, droppedAnswers)...)
+					continue
+				}
+			}
+			out = append(out[:len(out):len(out)], s.prepareLockedWithMessage(s.core.Handle(protocol.Input{Kind: protocol.Activate, Connection: s.id, Token: e.Token}), inMessage, releaseDispatch, overloaded, droppedAnswers)...)
 		case protocol.FreezeAdmission:
 			requests := pendingRequests(s.conn)
 			if requests != nil {
@@ -323,7 +403,7 @@ func (s *acceptedHandshake) prepareLocked(effects []protocol.Effect, releaseDisp
 				s.watchdog.latchStop()
 			}
 			out = append(out, e)
-			out = append(out[:len(out):len(out)], s.prepareLocked(s.core.Handle(protocol.Input{Kind: protocol.Frozen, Connection: s.id, Token: e.Token, InFlight: s.inFlight(requests)}), releaseDispatch)...)
+			out = append(out[:len(out):len(out)], s.prepareLockedWithMessage(s.core.Handle(protocol.Input{Kind: protocol.Frozen, Connection: s.id, Token: e.Token, InFlight: s.inFlight(requests)}), inMessage, releaseDispatch, overloaded, droppedAnswers)...)
 		case protocol.ArmTimer:
 			if e.Timer == protocol.WatchdogTimer && s.watchdog == nil {
 				continue
@@ -342,14 +422,68 @@ func (s *acceptedHandshake) prepareLocked(effects []protocol.Effect, releaseDisp
 		case protocol.CancelSend:
 			s.writes[e.Token].ticket.Cancel()
 		case protocol.CompleteRequest:
-			// Complete logical ownership before a selected writer acquires
-			// the native gate. Its pin remains until the writer exits (§6.2.1).
+			// Complete logical ownership atomically under s.mu before
+			// BeginDispatch releases the next message, and cancel any selected
+			// writer waiting for the native gate (RFC 6733 §6.2.1).
+			if inMessage != nil {
+				completePendingAnswer(s.conn, inMessage)
+			}
 			m := inMessageForCompletion(e)
 			if m != nil {
 				for _, writer := range s.writes {
 					if writer.command == m.CommandCode {
 						writer.ticket.Cancel()
 					}
+				}
+			}
+		case protocol.Admit:
+			if e.Message == nil || e.Message.Header == nil {
+				continue
+			}
+			isRequest := e.Message.Header.CommandFlags&diam.RequestFlag != 0
+			if exec := s.executorForLocked(isRequest); exec != nil {
+				if isRequest {
+					done, ok := trackConnectionWork(s.conn)
+					if !ok {
+						continue
+					}
+					h, _ := s.sm.mux.Handler(e.Message)
+					s.runningHandlers.Add(1)
+					if !exec.submit(appWorkItem{h: h, m: e.Message, done: done, request: true}) {
+						s.runningHandlers.Add(-1)
+						done()
+						if overloaded != nil {
+							*overloaded = append(*overloaded, e.Message)
+						}
+					}
+					continue
+				}
+				// Reserve answer-lane capacity BEFORE consuming PendingRequests
+				// ownership so answer-queue saturation never silently discards
+				// ownership of an answer whose handler could not run.
+				if !exec.reserve() {
+					if droppedAnswers != nil {
+						*droppedAnswers = append(*droppedAnswers, e.Message)
+					}
+					continue
+				}
+				done, ok := trackConnectionWork(s.conn)
+				if !ok {
+					exec.cancelReservation()
+					continue
+				}
+				if e.Ownership != 0 && !completePendingAnswer(s.conn, e.Message) {
+					done()
+					exec.cancelReservation()
+					continue
+				}
+				h, _ := s.sm.mux.Handler(e.Message)
+				exec.commit(appWorkItem{h: h, m: e.Message, done: done, request: false})
+				continue
+			}
+			if !isRequest && e.Ownership != 0 {
+				if !completePendingAnswer(s.conn, e.Message) {
+					continue
 				}
 			}
 			out = append(out, e)

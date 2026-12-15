@@ -776,7 +776,7 @@ func TestDiscoveryExpiredQueuedWatchdog(t *testing.T) {
 	if s == nil {
 		t.Fatal("session failed")
 	}
-	dwr, err := base.BuildDWR(dict.Default, testBase("local.example.net"), 0)
+	dwr, err := base.BuildDWR(dict.Default, testBase("local.example.net"))
 	if err != nil {
 		t.Fatal(err)
 	}

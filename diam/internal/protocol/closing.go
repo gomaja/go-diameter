@@ -113,7 +113,12 @@ func (c *Core) answerDPR(es []Effect, in Input, first bool) []Effect {
 		c.peerDisconnectSelected = true
 		notice = &Notification{Kind: PeerDisconnectNotice, Cause: c.peerCause, ReplyCode: result, Message: metadata(in.Message)}
 	}
-	return c.send(es, answer, nil, true, false, false, notice, in.Message)
+	es = c.send(es, answer, nil, true, false, false, notice, in.Message)
+	if op := c.operations[es[len(es)-1].Token]; op != nil {
+		op.peerDPA = true
+		c.pendingPeerDPAs++
+	}
+	return es
 }
 func (c *Core) dpa(es []Effect, in Input) []Effect {
 	r := c.controls[diam.DisconnectPeer]
@@ -149,6 +154,15 @@ func (c *Core) dpa(es []Effect, in Input) []Effect {
 
 func (c *Core) completeDPA(es []Effect, in Input, result uint32) []Effect {
 	c.earlyDPA = nil
+	if c.pendingPeerDPAs > 0 {
+		c.localDPADone = true
+		c.localDPAResult = result
+		c.localDPAMsg = copyMessage(in.Message)
+		return es
+	}
+	c.localDPADone = false
+	c.localDPAResult = 0
+	c.localDPAMsg = nil
 
 	c.disconnectWaiting = false
 	es = c.terminate(es, Closed)

@@ -169,7 +169,7 @@ func TestClientCoreWatchdogAttemptFailureCrossesClosing(t *testing.T) {
 					handshakeConn: newHandshakeConn(), closed: make(chan struct{})},
 					entered: make(chan struct{}), release: make(chan struct{}), count: result.count, err: result.err}
 				if result.name == "full-count-error" {
-					m, err := cli.makeDWR(0)
+					m, err := cli.makeDWR()
 					if err != nil {
 						t.Fatal(err)
 					}

@@ -44,6 +44,16 @@ func complete(e Effect) Input {
 	in.Stage = WrittenStage
 	in.Bytes = int64(e.Message.Len())
 	in.ExpectedBytes = in.Bytes
+	if e.Message != nil && e.Message.Header != nil && e.Message.Header.CommandFlags&diam.RequestFlag == 0 {
+		for _, a := range e.Message.AVP {
+			if a != nil && a.Code == 268 && a.VendorID == 0 {
+				if code, ok := a.Data.(datatype.Unsigned32); ok {
+					in.ReplyCode = uint32(code)
+				}
+				break
+			}
+		}
+	}
 	return in
 }
 func accept(t testing.TB, c *Core) []Effect {
@@ -74,7 +84,8 @@ func grant(t testing.TB, c *Core, es []Effect) Effect {
 }
 
 // RFC 6733 §§5.3,5.6.1,5.6.4; #108: election holds a validated CER,
-// successful metadata precedes CEA, and OnHandshake remains an admission barrier.
+// synchronous frontends publish peer metadata after successful CEA write
+// completion, and OnHandshake remains an admission barrier.
 func TestCandidateActivationAndBarrier(t *testing.T) {
 	c := machine(t)
 	c.Handle(event(Start))
@@ -89,8 +100,8 @@ func TestCandidateActivationAndBarrier(t *testing.T) {
 	wantKinds(t, c.Handle(in))
 	in.Token = candidate.Token
 	es = c.Handle(in)
-	wantKinds(t, es, StopTimer, Publish, Send)
-	if c.Snapshot().Phase() != Open || c.Snapshot().Ready() {
+	wantKinds(t, es, Send)
+	if c.Snapshot().Phase() != SendingCEA || c.Snapshot().Ready() {
 		t.Fatal("activation barrier")
 	}
 	// A second activation cannot publish a second CEA.
@@ -98,7 +109,12 @@ func TestCandidateActivationAndBarrier(t *testing.T) {
 	app := diam.NewRequest(999, 4, c.cfg.Dictionary)
 	wantKinds(t, c.Handle(receive(app)), Hold)
 	sent := find(t, es, Send)
-	ready := find(t, c.Handle(complete(sent)), HandshakeReady)
+	doneEs := c.Handle(complete(sent))
+	wantKinds(t, doneEs, StopTimer, Publish, HandshakeReady)
+	ready := find(t, doneEs, HandshakeReady)
+	if c.Snapshot().Phase() != Open || c.Snapshot().Ready() {
+		t.Fatal("post-write admission barrier")
+	}
 	release := event(ReleaseAdmission)
 	release.Token = ready.Token
 	wantKinds(t, c.Handle(release), Notify)
@@ -172,14 +188,19 @@ func TestEarlyCEAAndReservationPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	es := c.Handle(receive(answer))
-	wantKinds(t, es, CompleteRequest, StopTimer, Publish, HandshakeReady)
+	wantKinds(t, es, CompleteRequest)
+	if c.Snapshot().Phase() != WaitCEA {
+		t.Fatal("early CEA opened before initial CER write returned")
+	}
 	if len(c.Snapshot().Controls()) != 1 {
 		t.Fatal("early CEA released selected writer ID")
 	}
+	// Messages arriving after the staged CEA are held rather than failing the handshake.
+	wantKinds(t, c.Handle(receive(diam.NewRequest(999, 4, c.cfg.Dictionary))), Hold)
 	es = c.Handle(complete(sent))
-	wantKinds(t, es, ReleaseIDs)
+	wantKinds(t, es, ReleaseIDs, StopTimer, Publish, HandshakeReady)
 	if c.Snapshot().Phase() != Open {
-		t.Fatal("late write resurrected handshake")
+		t.Fatal("initial CER write completion did not open staged CEA")
 	}
 }
 

@@ -12,6 +12,10 @@ func (c *Core) Phase() Phase { return c.phase }
 // serialization domain.
 func (c *Core) Ready() bool { return c.ready }
 
+// AdmissionToken returns the active post-handshake admission token, or 0
+// when no admission barrier is pending (including after Close or Retire).
+func (c *Core) AdmissionToken() uint64 { return c.admission }
+
 // Progress carries scalar protocol state for executors that publish peer
 // eligibility. Capability/error evidence is copied only by Snapshot.
 type Progress struct {

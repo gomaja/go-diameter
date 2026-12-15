@@ -55,11 +55,12 @@ func (c *Core) watchdogPublished(es []Effect, in Input) []Effect {
 	return append(es, c.notify(Notification{Kind: WatchdogNotice, Watchdog: c.wd.State}))
 }
 
-// RFC 3539 §3.4.1 [2], Appendix A: any eligible decoded activity resets Tw;
-// #108 withholds health credit from invalid traffic and Pending credit from
+// RFC 3539 §3.4.1 [2], Appendix A: any eligible decoded activity resets Tw in
+// OKAY and SUSPECT, whereas REOPEN discards non-DWA traffic without resetting
+// Tw. Health credit is withheld from invalid traffic and Pending credit from
 // everything except a validated, correlated, successful DWA.
 func (c *Core) activity(es []Effect, in Input) []Effect {
-	if c.phase != Open || !c.cfg.Watchdog || base.FatalHeaderError(in.Error) {
+	if c.phase != Open || !c.cfg.Watchdog || c.wd.State == watchdog.Reopen || base.FatalHeaderError(in.Error) {
 		return es
 	}
 	return c.watchdogArm(es, in.At, in.Interval)
@@ -138,6 +139,9 @@ func (c *Core) dwa(es []Effect, in Input) []Effect {
 	}
 	if parsed.ResultCode != diam.Success {
 		es = c.consumeControl(es, r, m)
+		if r.written {
+			es = c.settle(es, r)
+		}
 		es = c.discard(es, in, diam.ProtocolRejectedDWA, parsed.ResultCode)
 		es[len(es)-1].Notification.CauseError = fmt.Errorf("DWA Result-Code %d", parsed.ResultCode)
 		return es
@@ -157,6 +161,7 @@ func (c *Core) dwa(es []Effect, in Input) []Effect {
 		}
 		return c.discardCause(es, in, diam.ProtocolInvalidDWA, err)
 	}
+	previousState := c.wd.State
 	current := c.wd
 	// A fast answer can precede the writer's return. Apply its credit to the
 	// tentative send transition; the late completion cannot restore Pending.
@@ -168,6 +173,9 @@ func (c *Core) dwa(es []Effect, in Input) []Effect {
 	c.wd = next
 	es = c.consumeControl(es, r, m)
 	es = c.settle(es, r)
+	if previousState == watchdog.Reopen || c.timers[WatchdogTimer].Token == 0 {
+		es = c.watchdogArm(es, in.At, in.Interval)
+	}
 	es = append(es, c.notify(Notification{Kind: WatchdogNotice, Watchdog: next.State, Diagnostic: "answer"}))
 	if actions.Failback {
 		es = append(es, c.notify(Notification{Kind: WatchdogNotice, Watchdog: next.State}))

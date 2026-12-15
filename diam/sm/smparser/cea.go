@@ -71,43 +71,44 @@ func (e ErrFailedResultCode) Error() string {
 
 // Parse decodes and validates a CEA against the local capabilities offered on
 // this connection (RFC 6733 §5.3.2), using the same options as CER.Parse.
+// Each invocation parses into a fresh state and replaces the receiver so
+// reusing a CEA instance never carries fields from an earlier message.
 func (cea *CEA) Parse(m *diam.Message, options ParseOptions) error {
-	parsed := &base.CEA{
-		HostIPAddresses:             cea.HostIPAddresses,
-		ResultCode:                  cea.ResultCode,
-		OriginHost:                  cea.OriginHost,
-		OriginRealm:                 cea.OriginRealm,
-		OriginStateID:               cea.OriginStateID,
-		VendorID:                    cea.VendorID,
-		ProductName:                 cea.ProductName,
-		SupportedVendorID:           cea.SupportedVendorID,
-		AcctApplicationID:           cea.AcctApplicationID,
-		AuthApplicationID:           cea.AuthApplicationID,
-		VendorSpecificApplicationID: cea.VendorSpecificApplicationID,
-		FailedAVP:                   cea.FailedAVP,
-		ErrorMessage:                cea.ErrorMessage,
-	}
+	parsed := new(base.CEA)
 	err := parsed.Parse(m, base.ParseOptions{Role: base.Role(options.Role), TLS: options.TLS, Dictionary: options.Dictionary, LocalApplications: options.LocalApplications})
-	cea.ResultCode = parsed.ResultCode
-	cea.HostIPAddresses = parsed.HostIPAddresses
-	cea.OriginHost = parsed.OriginHost
-	cea.OriginRealm = parsed.OriginRealm
-	cea.OriginStateID = parsed.OriginStateID
-	cea.VendorID = parsed.VendorID
-	cea.ProductName = parsed.ProductName
-	cea.SupportedVendorID = parsed.SupportedVendorID
-	cea.AcctApplicationID = parsed.AcctApplicationID
-	cea.AuthApplicationID = parsed.AuthApplicationID
-	cea.VendorSpecificApplicationID = parsed.VendorSpecificApplicationID
-	cea.FailedAVP = parsed.FailedAVP
-	cea.ErrorMessage = parsed.ErrorMessage
-	if err == nil {
-		cea.appID = parsed.Applications()
+	next := CEA{
+		ResultCode:                  parsed.ResultCode,
+		HostIPAddresses:             parsed.HostIPAddresses,
+		OriginHost:                  parsed.OriginHost,
+		OriginRealm:                 parsed.OriginRealm,
+		OriginStateID:               parsed.OriginStateID,
+		VendorID:                    parsed.VendorID,
+		ProductName:                 parsed.ProductName,
+		SupportedVendorID:           parsed.SupportedVendorID,
+		AcctApplicationID:           parsed.AcctApplicationID,
+		AuthApplicationID:           parsed.AuthApplicationID,
+		VendorSpecificApplicationID: parsed.VendorSpecificApplicationID,
+		FailedAVP:                   parsed.FailedAVP,
+		ErrorMessage:                parsed.ErrorMessage,
 	}
+	if err == nil {
+		next.appID = parsed.Applications()
+	}
+	*cea = next
 	if _, ok := err.(*base.ErrFailedResultCode); ok {
 		return &ErrFailedResultCode{CEA: cea}
 	}
 	return adaptError(err)
+}
+
+// ValidateAndParse runs full RFC 6733 base header, direction, grammar,
+// cardinality, and AVP type validation before semantic CEA parsing.
+func (cea *CEA) ValidateAndParse(m *diam.Message, options ParseOptions) error {
+	if err := validateBaseCommand(m, diam.CapabilitiesExchange, false); err != nil {
+		*cea = CEA{}
+		return err
+	}
+	return cea.Parse(m, options)
 }
 
 // Applications return a list of supported Application IDs.

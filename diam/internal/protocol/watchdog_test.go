@@ -117,8 +117,8 @@ func TestWatchdogInvalidAndRejectedDWA(t *testing.T) {
 			}
 			r := c.Snapshot().Controls()
 			if variant == "rejected" || variant == "zero-result" {
-				if len(r) != 1 || !r[0].Answered {
-					t.Fatal("valid rejection did not settle in-flight ownership")
+				if len(r) != 0 {
+					t.Fatalf("valid rejection did not settle and release probe ownership: %+v", r)
 				}
 			} else {
 				if len(r) != 1 || r[0].Answered {
@@ -184,7 +184,7 @@ func TestWatchdogRecoveryNeedsThreeAnswers(t *testing.T) {
 	c.Handle(complete(probeSend))
 	for i := 0; i < 3; i++ {
 		app := receive(diam.NewRequest(999, 4, c.cfg.Dictionary))
-		wantKinds(t, c.Handle(app), StopTimer, ArmTimer, Discard)
+		wantKinds(t, c.Handle(app), Discard)
 		c.Handle(receive(dwa(t, probeSend, diam.Success)))
 		if i < 2 {
 			if c.Snapshot().Watchdog().State != watchdog.Reopen {

@@ -15,17 +15,35 @@ var ErrConnectionClosing = errors.New("diam: connection is Closing")
 // ErrRequestCompleted rejects a reserved write completed before gate admission.
 var ErrRequestCompleted = errors.New("diam: request completed before publication")
 
+// ErrDuplicateHopByHop rejects a request whose Hop-by-Hop identifier is already
+// owned by a different in-flight or reserved request on the same connection
+// (RFC 6733 §3). Exact-tuple retransmissions (same Hop-by-Hop, End-to-End,
+// Command-Code, and Application-Id) remain permitted.
+var ErrDuplicateHopByHop = errors.New("diam: Hop-by-Hop identifier already in use on connection")
+
+type hopLease struct {
+	control bool
+	bound   bool
+	key     requestKey
+}
+
 // PendingRequests tracks request ownership for one connection generation.
 // Native connections expose it through PendingRequests() *PendingRequests;
 // wrappers can forward that method or expose it through Unwrap. Tracking is
-// enabled only when the method is called. Gate acquisition and Closing are
-// serialized under the same lock, without holding that lock during transport I/O.
+// enabled only when the method is called. Gate acquisition, Hop-by-Hop
+// reservation, and Closing are serialized under the same lock, without holding
+// that lock during transport I/O.
 type PendingRequests struct {
-	mu       sync.Mutex
-	closing  bool
-	closed   chan struct{}
-	pending  map[requestKey]*RequestWrite
-	reserved map[requestKey]*RequestWrite
+	mu          sync.Mutex
+	closing     bool
+	closed      chan struct{}
+	pending     map[requestKey]*RequestWrite
+	reserved    map[requestKey]*RequestWrite
+	hopPending  map[uint32]requestKey
+	hopReserved map[uint32]requestKey
+	hopLeased   map[uint32]hopLease
+	nextHop     uint32
+	hopSeeded   bool
 }
 
 // RequestWrite coordinates a selected request with completion and publication.
@@ -37,6 +55,9 @@ type RequestWrite struct {
 	done      chan struct{}
 	cancelled bool
 	sent      bool
+	control   bool
+	dpr       bool
+	duplicate bool
 	// Overlapping retransmissions keep rollback links to restore prior live owners.
 	previous *RequestWrite
 	failed   bool
@@ -54,13 +75,24 @@ func keyForRequest(h *Header) requestKey {
 	return requestKey{h.HopByHopID, h.EndToEndID, h.CommandCode, h.ApplicationID}
 }
 
+func isDPRHeader(h *Header) bool {
+	return h != nil && h.ApplicationID == 0 && h.CommandCode == DisconnectPeer
+}
+
 func publicationHeader(b []byte) *Header {
 	var h Header
 	if h.DecodeFromBytes(b) != nil || int(h.MessageLength) != len(b) ||
-		h.CommandFlags&RequestFlag == 0 || h.ApplicationID == 0 && h.CommandCode == DisconnectPeer {
+		h.CommandFlags&RequestFlag == 0 {
 		return nil
 	}
 	return &h
+}
+
+func isBaseControlHeader(h *Header) bool {
+	if h == nil || h.ApplicationID != 0 {
+		return false
+	}
+	return h.CommandCode == CapabilitiesExchange || h.CommandCode == DeviceWatchdog || h.CommandCode == DisconnectPeer
 }
 
 // PrepareWrite reserves a selected request without acquiring answer ownership.
@@ -68,14 +100,54 @@ func publicationHeader(b []byte) *Header {
 // the request completes, and Release after the selected writer returns or skips
 // the write. A cancelled reservation stays visible until Release so a writer
 // paused before its native Write call cannot publish a completed request.
+// If another distinct request or an active control Hop-by-Hop lease already
+// owns h.HopByHopID, PrepareWrite does not overwrite that owner and marks the
+// returned RequestWrite so gate admission rejects it with ErrDuplicateHopByHop.
 func (p *PendingRequests) PrepareWrite(h *Header) *RequestWrite {
+	return p.prepareWrite(h, false)
+}
+
+// PrepareControlWrite reserves a selected base-protocol control request
+// (CER/DWR/DPR) whose Hop-by-Hop identifier was allocated via
+// ReserveControlHopByHop. It binds the active control lease to this request
+// tuple so uncoordinated application writes or unrelated control writes cannot
+// reuse the leased identifier (RFC 6733 §3).
+func (p *PendingRequests) PrepareControlWrite(h *Header) *RequestWrite {
+	return p.prepareWrite(h, true)
+}
+
+func (p *PendingRequests) prepareWrite(h *Header, control bool) *RequestWrite {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.reserved == nil {
 		p.reserved = make(map[requestKey]*RequestWrite)
 	}
-	r := &RequestWrite{tracker: p, key: keyForRequest(h), done: make(chan struct{})}
-	p.reserved[r.key] = r
+	if p.hopReserved == nil {
+		p.hopReserved = make(map[uint32]requestKey)
+	}
+	key := keyForRequest(h)
+	r := &RequestWrite{tracker: p, key: key, done: make(chan struct{}), control: control, dpr: isDPRHeader(h)}
+	if owner, ok := p.hopPending[key.hop]; ok && owner != key {
+		r.duplicate = true
+		return r
+	}
+	if owner, ok := p.hopReserved[key.hop]; ok && owner != key {
+		r.duplicate = true
+		return r
+	}
+	if lease, ok := p.hopLeased[key.hop]; ok && lease.control {
+		if !control || !isBaseControlHeader(h) || (lease.bound && lease.key != key) {
+			r.duplicate = true
+			return r
+		}
+		if !lease.bound {
+			lease.bound = true
+			lease.key = key
+			p.hopLeased[key.hop] = lease
+		}
+	}
+	p.reserved[key] = r
+	p.hopReserved[key.hop] = key
 	return r
 }
 
@@ -94,6 +166,9 @@ func (r *RequestWrite) Cancel() {
 	}
 	if p.pending[r.key] == r {
 		delete(p.pending, r.key)
+		if owner, ok := p.hopPending[r.key.hop]; ok && owner == r.key {
+			delete(p.hopPending, r.key.hop)
+		}
 	}
 }
 
@@ -108,6 +183,9 @@ func (r *RequestWrite) Release() {
 	defer p.mu.Unlock()
 	if p.reserved[r.key] == r {
 		delete(p.reserved, r.key)
+		if owner, ok := p.hopReserved[r.key.hop]; ok && owner == r.key {
+			delete(p.hopReserved, r.key.hop)
+		}
 	}
 }
 
@@ -122,7 +200,7 @@ func (p *PendingRequests) publication(b []byte) *RequestWrite {
 	if r := p.reserved[key]; r != nil {
 		return r
 	}
-	return &RequestWrite{tracker: p, key: key, done: make(chan struct{})}
+	return &RequestWrite{tracker: p, key: key, done: make(chan struct{}), dpr: isDPRHeader(h)}
 }
 
 func (p *PendingRequests) closedLocked() <-chan struct{} {
@@ -143,18 +221,49 @@ func (r *RequestWrite) admitTicket(acquire func()) (*pendingTicket, error) {
 	if r.cancelled {
 		return nil, ErrRequestCompleted
 	}
-	if p.closing {
+	if r.duplicate {
+		return nil, ErrDuplicateHopByHop
+	}
+	if p.closing && !r.dpr {
 		return nil, ErrConnectionClosing
 	}
+	// RFC 6733 §3: enforce connection-scoped Hop-by-Hop uniqueness atomically
+	// across application requests, controls (including DPR), and active control
+	// leases while allowing exact-tuple retransmissions (same hop/end/command/app).
+	if owner, ok := p.hopPending[r.key.hop]; ok && owner != r.key {
+		return nil, ErrDuplicateHopByHop
+	}
+	if owner, ok := p.hopReserved[r.key.hop]; ok && owner != r.key {
+		return nil, ErrDuplicateHopByHop
+	}
+	if lease, ok := p.hopLeased[r.key.hop]; ok && lease.control {
+		if !lease.bound || lease.key != r.key {
+			return nil, ErrDuplicateHopByHop
+		}
+		if !r.control && !r.dpr && p.pending[r.key] == nil {
+			return nil, ErrDuplicateHopByHop
+		}
+	}
 	acquire()
+	if r.dpr {
+		// DPR carries separate disconnect ownership and must remain allowed
+		// during Closing without populating p.pending / HasPending(), while
+		// still enforcing connection-scoped Hop-by-Hop uniqueness above
+		// (RFC 6733 §§3, 5.4, 5.6).
+		return nil, nil
+	}
 	if p.pending == nil {
 		p.pending = make(map[requestKey]*RequestWrite)
+	}
+	if p.hopPending == nil {
+		p.hopPending = make(map[uint32]requestKey)
 	}
 	if existing := p.pending[r.key]; existing != r {
 		r.previous = existing
 	}
 	r.failed = false
 	p.pending[r.key] = r
+	p.hopPending[r.key.hop] = r.key
 	return &pendingTicket{tracker: p, req: r}, nil
 }
 
@@ -191,6 +300,9 @@ func (t *pendingTicket) finish(delivery DeliveryState) {
 			}
 			if previous == nil {
 				delete(p.pending, r.key)
+				if owner, ok := p.hopPending[r.key.hop]; ok && owner == r.key {
+					delete(p.hopPending, r.key.hop)
+				}
 			} else {
 				p.pending[r.key] = previous
 			}
@@ -199,6 +311,9 @@ func (t *pendingTicket) finish(delivery DeliveryState) {
 }
 
 func (r *RequestWrite) closingDone() <-chan struct{} {
+	if r.dpr {
+		return nil
+	}
 	p := r.tracker
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -226,11 +341,28 @@ func (p *PendingRequests) BeginWrite(b []byte) func(bool) {
 	if p.pending == nil {
 		p.pending = make(map[requestKey]*RequestWrite)
 	}
+	if p.hopPending == nil {
+		p.hopPending = make(map[uint32]requestKey)
+	}
 	key := keyForRequest(&header)
 	publication := p.reserved[key]
 	if publication != nil && publication.cancelled {
 		p.mu.Unlock()
 		return func(bool) {}
+	}
+	if owner, ok := p.hopPending[key.hop]; ok && owner != key {
+		p.mu.Unlock()
+		return func(bool) {}
+	}
+	if owner, ok := p.hopReserved[key.hop]; ok && owner != key {
+		p.mu.Unlock()
+		return func(bool) {}
+	}
+	if lease, ok := p.hopLeased[key.hop]; ok && lease.control {
+		if !lease.bound || lease.key != key || (publication != nil && !publication.control && p.pending[key] == nil) || (publication == nil && p.pending[key] == nil) {
+			p.mu.Unlock()
+			return func(bool) {}
+		}
 	}
 	if publication == nil {
 		publication = &RequestWrite{tracker: p, key: key, done: make(chan struct{})}
@@ -239,6 +371,7 @@ func (p *PendingRequests) BeginWrite(b []byte) func(bool) {
 		publication.previous = p.pending[key]
 	}
 	p.pending[key] = publication
+	p.hopPending[key.hop] = key
 	p.mu.Unlock()
 	return func(written bool) {
 		p.mu.Lock()
@@ -259,11 +392,94 @@ func (p *PendingRequests) BeginWrite(b []byte) func(bool) {
 			}
 			if previous == nil {
 				delete(p.pending, key)
+				if owner, ok := p.hopPending[key.hop]; ok && owner == key {
+					delete(p.hopPending, key.hop)
+				}
 			} else {
 				p.pending[key] = previous
 			}
 		}
 	}
+}
+
+// ReserveHopByHop atomically allocates a connection-scoped Hop-by-Hop
+// identifier that does not collide with any active pending, reserved, or
+// leased request on this connection (RFC 6733 §3). Call ReleaseHopByHop once
+// the transaction completes or is abandoned before transmission.
+//
+// Probing is bounded to 1<<20 consecutive candidates; if all probed candidates
+// are occupied by pending, reserved, or leased identifiers on this connection,
+// ReserveHopByHop returns ErrHopByHopExhausted rather than spinning indefinitely.
+func (p *PendingRequests) ReserveHopByHop() (uint32, error) {
+	return p.reserveHop(false)
+}
+
+// ReleaseHopByHop releases an identifier previously acquired with
+// ReserveHopByHop.
+func (p *PendingRequests) ReleaseHopByHop(hop uint32) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if lease, ok := p.hopLeased[hop]; ok && !lease.control {
+		delete(p.hopLeased, hop)
+	}
+	p.mu.Unlock()
+}
+
+// ReserveControlHopByHop atomically allocates a Hop-by-Hop identifier for a
+// base protocol control exchange (CER/DWR/DPR). Uncoordinated application
+// writes (prepared or unprepared) attempting to reuse this identifier before
+// ReleaseControlHopByHop are rejected with ErrDuplicateHopByHop. Prepare the
+// matching control frame with PrepareControlWrite. Probing is bounded to 1<<20
+// consecutive candidates before returning ErrHopByHopExhausted.
+func (p *PendingRequests) ReserveControlHopByHop() (uint32, error) {
+	return p.reserveHop(true)
+}
+
+// ReleaseControlHopByHop releases an identifier previously acquired with
+// ReserveControlHopByHop.
+func (p *PendingRequests) ReleaseControlHopByHop(hop uint32) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if lease, ok := p.hopLeased[hop]; ok && lease.control {
+		delete(p.hopLeased, hop)
+	}
+	p.mu.Unlock()
+}
+
+func (p *PendingRequests) reserveHop(control bool) (uint32, error) {
+	if p == nil {
+		return 0, ErrHopByHopExhausted
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.hopSeeded {
+		p.nextHop = cryptoSeed32()
+		p.hopSeeded = true
+	}
+	if p.hopLeased == nil {
+		p.hopLeased = make(map[uint32]hopLease)
+	}
+	const maxProbes = 1 << 20
+	for range maxProbes {
+		id := p.nextHop
+		p.nextHop++
+		if _, used := p.hopPending[id]; used {
+			continue
+		}
+		if _, used := p.hopReserved[id]; used {
+			continue
+		}
+		if _, used := p.hopLeased[id]; used {
+			continue
+		}
+		p.hopLeased[id] = hopLease{control: control}
+		return id, nil
+	}
+	return 0, ErrHopByHopExhausted
 }
 
 // CloseAdmission freezes request ownership at logical Closing (RFC 6733 §5.6).
@@ -284,6 +500,24 @@ func (p *PendingRequests) HasPending() bool {
 	return len(p.pending) != 0
 }
 
+// HasHopByHop reports whether any pending, reserved, or leased request on this
+// connection currently owns Hop-by-Hop identifier hop (RFC 6733 §3).
+func (p *PendingRequests) HasHopByHop(hop uint32) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.hopPending[hop]; ok {
+		return true
+	}
+	if _, ok := p.hopReserved[hop]; ok {
+		return true
+	}
+	_, ok := p.hopLeased[hop]
+	return ok
+}
+
 // MatchAnswer consumes a matching request once when consume is true. Matching
 // includes command, application and both identifiers (RFC 6733 §§3, 6.2.1).
 func (p *PendingRequests) MatchAnswer(m *Message, consume bool) bool {
@@ -298,6 +532,9 @@ func (p *PendingRequests) MatchAnswer(m *Message, consume bool) bool {
 	}
 	if consume {
 		delete(p.pending, key)
+		if owner, ok := p.hopPending[key.hop]; ok && owner == key {
+			delete(p.hopPending, key.hop)
+		}
 	}
 	return true
 }

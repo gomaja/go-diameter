@@ -1,48 +1,70 @@
 package base
 
 import (
+	"reflect"
+
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/datatype"
 )
 
 // CloneAVP copies an AVP and its data, including nested Grouped AVPs.
+// Typed nil pointers are preserved without panicking, and pointer cycles in
+// malformed Grouped AVPs are broken by omitting back-edge references so the
+// cloned graph is always acyclic.
 func CloneAVP(a *diam.AVP) *diam.AVP {
 	if a == nil {
 		return nil
 	}
-	copy := *a
+	return cloneAVP(a, make(map[*diam.AVP]bool), make(map[*diam.GroupedAVP]bool))
+}
+
+func cloneAVP(a *diam.AVP, visitingAVP map[*diam.AVP]bool, visitingGroup map[*diam.GroupedAVP]bool) *diam.AVP {
+	if a == nil || visitingAVP[a] {
+		return nil
+	}
+	copied := *a
 	if a.Data == nil {
-		return &copy
+		return &copied
+	}
+	// Preserve typed nil datatype pointers (e.g. (*datatype.Unsigned32)(nil))
+	// without invoking value-receiver methods like Serialize() that would panic.
+	if v := reflect.ValueOf(a.Data); v.Kind() == reflect.Pointer && v.IsNil() {
+		return &copied
 	}
 	switch data := a.Data.(type) {
 	case datatype.Address:
-		copy.Data = data.Clone()
-		return &copy
+		copied.Data = data.Clone()
+		return &copied
 	case *datatype.Address:
 		if data != nil {
 			cloned := data.Clone()
-			copy.Data = &cloned
+			copied.Data = &cloned
 		}
-		return &copy
-	}
-	if grouped, ok := a.Data.(*diam.GroupedAVP); ok {
-		if grouped == nil {
-			copy.Data = (*diam.GroupedAVP)(nil)
+		return &copied
+	case *diam.GroupedAVP:
+		if data == nil {
+			copied.Data = (*diam.GroupedAVP)(nil)
+		} else if visitingGroup[data] {
+			return nil
 		} else {
-			copy.Data = &diam.GroupedAVP{AVP: CloneAVPs(grouped.AVP)}
+			visitingAVP[a] = true
+			visitingGroup[data] = true
+			copied.Data = &diam.GroupedAVP{AVP: cloneAVPs(data.AVP, visitingAVP, visitingGroup)}
+			delete(visitingGroup, data)
+			delete(visitingAVP, a)
 		}
-		return &copy
+		return &copied
 	}
 	// Built-in datatype decoders allocate their own data. Registered custom
 	// decoders receive a copied byte slice; unregistered types keep those bytes.
 	raw := append([]byte(nil), a.Data.Serialize()...)
 	data, err := datatype.Decode(a.Data.Type(), raw)
 	if err != nil {
-		copy.Data = datatype.Unknown(raw)
-		return &copy
+		copied.Data = datatype.Unknown(raw)
+		return &copied
 	}
-	copy.Data = data
-	return &copy
+	copied.Data = data
+	return &copied
 }
 
 // CloneAVPs copies a slice and every AVP reachable through it.
@@ -50,11 +72,24 @@ func CloneAVPs(avps []*diam.AVP) []*diam.AVP {
 	if avps == nil {
 		return nil
 	}
-	copy := make([]*diam.AVP, len(avps))
-	for i, a := range avps {
-		copy[i] = CloneAVP(a)
+	return cloneAVPs(avps, make(map[*diam.AVP]bool), make(map[*diam.GroupedAVP]bool))
+}
+
+func cloneAVPs(avps []*diam.AVP, visitingAVP map[*diam.AVP]bool, visitingGroup map[*diam.GroupedAVP]bool) []*diam.AVP {
+	if avps == nil {
+		return nil
 	}
-	return copy
+	copied := make([]*diam.AVP, 0, len(avps))
+	for _, a := range avps {
+		if a == nil {
+			copied = append(copied, nil)
+			continue
+		}
+		if cloned := cloneAVP(a, visitingAVP, visitingGroup); cloned != nil {
+			copied = append(copied, cloned)
+		}
+	}
+	return copied
 }
 
 // CloneAddresses copies a slice and each address value.

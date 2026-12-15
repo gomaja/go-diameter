@@ -18,11 +18,11 @@ type control struct {
 	attempts                    uint
 }
 type operation struct {
-	control                                           *control
-	message                                           diam.ProtocolMessageMetadata
-	length                                            int64
-	required, closeAfter, handshake, reported, queued bool
-	notice                                            *Notification
+	control                                                    *control
+	message                                                    diam.ProtocolMessageMetadata
+	length                                                     int64
+	required, closeAfter, handshake, peerDPA, reported, queued bool
+	notice                                                     *Notification
 }
 
 func metadata(m *diam.Message) diam.ProtocolMessageMetadata {
@@ -69,9 +69,13 @@ func (c *Core) reserved(es []Effect, in Input) []Effect {
 	case diam.CapabilitiesExchange:
 		m, err = base.BuildCER(c.cfg.Dictionary, c.cfg.Local)
 	case diam.DeviceWatchdog:
-		m, err = base.BuildDWR(c.cfg.Dictionary, c.cfg.Local, uint32(c.cfg.Local.OriginStateID))
+		m, err = base.BuildDWR(c.cfg.Dictionary, c.cfg.Local)
 	case diam.DisconnectPeer:
 		m, err = base.BuildDPR(c.cfg.Dictionary, c.cfg.Local, c.closeCause)
+	}
+	if old := c.controls[cmd]; old != nil {
+		old.logical = false
+		es = c.release(es, old)
 	}
 	r := &control{command: cmd, reservation: in.Reservation, logical: true}
 	c.controls[cmd] = r
@@ -176,6 +180,9 @@ func (c *Core) writeResult(es []Effect, in Input) []Effect {
 	if terminal {
 		delete(c.operations, in.Token)
 		defer c.recycleOperation(op)
+		if op.peerDPA && c.pendingPeerDPAs > 0 {
+			c.pendingPeerDPAs--
+		}
 		if op.control != nil {
 			op.control.writers--
 			es = c.release(es, op.control)
@@ -199,6 +206,11 @@ func (c *Core) writeResult(es []Effect, in Input) []Effect {
 		}
 		return es
 	}
+	if in.Stage == WrittenStage && op.control != nil && op.control.command == diam.CapabilitiesExchange && c.earlyCEA != nil {
+		hdr, parsed, apps := c.earlyCEA, c.earlyCEAParsed, c.earlyCEAApps
+		c.earlyCEA, c.earlyCEAParsed, c.earlyCEAApps = nil, nil, nil
+		return c.completeCEA(es, hdr, parsed, apps)
+	}
 	if in.Stage == WrittenStage && op.control != nil && op.control.command == diam.DisconnectPeer && c.earlyDPA != nil {
 		saved := *c.earlyDPA
 		return c.completeDPA(es, saved, saved.ResultCode)
@@ -208,6 +220,12 @@ func (c *Core) writeResult(es []Effect, in Input) []Effect {
 	}
 	boundary := in.Stage == WrittenStage || c.cfg.QueueWrites
 	if !boundary || op.reported {
+		if terminal && op.control != nil && op.control.logical && op.control.answered && op.control.command == diam.DeviceWatchdog {
+			es = c.settle(es, op.control)
+		}
+		if terminal && op.peerDPA && c.pendingPeerDPAs == 0 && c.localDPADone && c.phase == Closing {
+			return c.completeDPA(es, Input{Message: c.localDPAMsg}, c.localDPAResult)
+		}
 		return es
 	}
 	op.reported = true
@@ -222,16 +240,53 @@ func (c *Core) writeResult(es []Effect, in Input) []Effect {
 		es = append(es, c.notify(n))
 	}
 
-	if op.handshake && c.phase == Open {
-		es = append(es, c.handshakeReady())
+	if op.handshake {
+		// RFC 6733 §5.3.2: a CEA requires an explicit DIAMETER_SUCCESS (2001)
+		// Result-Code before publishing peer metadata or opening the connection.
+		// Missing, zero, invalid, or non-success Result-Codes terminate instead.
+		if in.ReplyCode != diam.Success {
+			replyStatus := diam.ProtocolReplyWritten
+			if in.Stage == QueueStage {
+				replyStatus = diam.ProtocolReplyQueued
+			}
+			es = c.terminate(es, Closed)
+			es = append(es, c.notify(Notification{
+				Protocol:   diam.ProtocolCERRejected,
+				ResultCode: in.ReplyCode,
+				Reply:      replyStatus,
+				ReplyCode:  in.ReplyCode,
+				Closing:    true,
+				Message:    op.message,
+			}))
+			return es
+		}
+		switch c.phase {
+		case SendingCEA:
+			c.phase = Open
+			c.admission = c.token()
+			es = c.stop(es, HandshakeTimer)
+			e := c.effect(Publish)
+			e.Token = c.admission
+			snapshot := c.Snapshot()
+			e.Snapshot = &snapshot
+			es = append(es, e, c.handshakeReady())
+		case Open:
+			es = append(es, c.handshakeReady())
+		}
 	}
 	if op.control != nil && op.control.logical {
 		if op.control.command == diam.DeviceWatchdog {
 			es = c.watchdogPublished(es, in)
+			if terminal && op.control.answered {
+				es = c.settle(es, op.control)
+			}
 		}
 		if op.control.command == diam.CapabilitiesExchange && c.cfg.CERInterval > 0 {
 			es = c.arm(es, RetryTimer, in.At, c.cfg.CERInterval)
 		}
+	}
+	if terminal && op.peerDPA && c.pendingPeerDPAs == 0 && c.localDPADone && c.phase == Closing {
+		es = c.completeDPA(es, Input{Message: c.localDPAMsg}, c.localDPAResult)
 	}
 	return es
 }
@@ -268,6 +323,6 @@ func (c *Core) skippedControl(es []Effect, in Input, op *operation) []Effect {
 	return es
 }
 func (c *Core) matches(r *control, m *diam.Message) bool {
-	return r != nil && r.logical && m != nil && m.Header != nil && m.Header.ApplicationID == 0 && m.Header.CommandFlags&diam.RequestFlag == 0 &&
+	return r != nil && r.logical && !r.answered && m != nil && m.Header != nil && m.Header.ApplicationID == 0 && m.Header.CommandFlags&diam.RequestFlag == 0 &&
 		m.Header.CommandCode == r.command && m.Header.HopByHopID == r.header.HopByHopID && m.Header.EndToEndID == r.header.EndToEndID
 }

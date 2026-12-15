@@ -151,7 +151,7 @@ func TestClientPeerEOFWhileHandlerRuns(t *testing.T) {
 				state := p.admit(t)
 				done := clientReadDone(t, p.conn)
 				dispatchDone := mustConnAs[interface{ DispatchDone() <-chan struct{} }](t, p.conn).DispatchDone()
-				message := diam.NewMessage(999, 0, 1001, 123, 456, p.client.Dict)
+				message := diam.NewMessage(999, diam.RequestFlag, 1001, 123, 456, p.client.Dict)
 				if _, err := message.WriteTo(p.peer); err != nil {
 					t.Fatal(err)
 				}
@@ -213,7 +213,7 @@ func TestClientCloseNotifyWhileSequentialHandlerRuns(t *testing.T) {
 				c.Handler.Handle("ALL", diam.HandlerFunc(func(diam.Conn, *diam.Message) { close(entered); <-release }))
 			})
 			state := p.admit(t)
-			if _, err := diam.NewMessage(999, 0, 4, 123, 456, p.client.Dict).WriteTo(p.peer); err != nil {
+			if _, err := diam.NewMessage(999, diam.RequestFlag, 4, 123, 456, p.client.Dict).WriteTo(p.peer); err != nil {
 				t.Fatal(err)
 			}
 			protocolGenerationAwait(t, entered)
@@ -251,7 +251,7 @@ func TestClientReadEOFWithSaturatedDispatch(t *testing.T) {
 			state := p.admit(t)
 			done := clientReadDone(t, p.conn)
 			for _, hop := range []uint32{123, 124} {
-				if _, err := diam.NewMessage(999, 0, 4, hop, 456, p.client.Dict).WriteTo(p.peer); err != nil {
+				if _, err := diam.NewMessage(999, diam.RequestFlag, 4, hop, 456, p.client.Dict).WriteTo(p.peer); err != nil {
 					t.Fatal(err)
 				}
 				if hop == 123 {
@@ -266,9 +266,13 @@ func TestClientReadEOFWithSaturatedDispatch(t *testing.T) {
 				}
 			}
 			closeDialTest(t, p.peer.Connection())
+			dispatchDone := mustConnAs[interface{ DispatchDone() <-chan struct{} }](t, p.conn).DispatchDone()
+			if p.conn.Closed() {
+				t.Fatal("EOF published Closed before occupied dispatch drained")
+			}
 			select {
-			case <-done:
-				t.Fatal("EOF overtook occupied dispatch capacity")
+			case <-dispatchDone:
+				t.Fatal("EOF closed DispatchDone before queued callback ran")
 			default:
 			}
 			unblockFirst()
@@ -286,7 +290,7 @@ func TestClientReadEOFWithSaturatedDispatch(t *testing.T) {
 				t.Fatal("EOF published Closed before final callback drained")
 			}
 			unblockSecond()
-			protocolGenerationAwait(t, mustConnAs[interface{ DispatchDone() <-chan struct{} }](t, p.conn).DispatchDone())
+			protocolGenerationAwait(t, dispatchDone)
 		})
 	}
 }
@@ -330,7 +334,7 @@ func TestClientDisconnectWhileReaderIsOccupied(t *testing.T) {
 					c.Handler.Handle("ALL", diam.HandlerFunc(func(diam.Conn, *diam.Message) { close(entered); <-release }))
 				})
 				state := p.admit(t)
-				if _, err := diam.NewMessage(999, 0, 4, 123, 456, p.client.Dict).WriteTo(p.peer); err != nil {
+				if _, err := diam.NewMessage(999, diam.RequestFlag, 4, 123, 456, p.client.Dict).WriteTo(p.peer); err != nil {
 					t.Fatal(err)
 				}
 				protocolGenerationAwait(t, entered)

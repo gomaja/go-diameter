@@ -73,6 +73,22 @@ func TestClientTimeoutCallbackCompletesBeforeDialReturns(t *testing.T) {
 			}
 			if tc.cancel {
 				cancel()
+				select {
+				case err = <-done:
+				case <-time.After(2 * time.Second):
+					unblock()
+					t.Fatal("cancelled DialContext blocked on stalled timeout observer")
+				}
+				unblock()
+				select {
+				case <-finished:
+				case <-time.After(10 * time.Second):
+					t.Fatal("callback did not finish")
+				}
+				if err != context.Canceled {
+					t.Errorf("Dial error=%v, want %v", err, context.Canceled)
+				}
+				return
 			}
 			returned := false
 			select {
@@ -94,12 +110,8 @@ func TestClientTimeoutCallbackCompletesBeforeDialReturns(t *testing.T) {
 					t.Fatal("Dial failed to finish")
 				}
 			}
-			wantErr := ErrHandshakeTimeout
-			if tc.cancel {
-				wantErr = context.Canceled
-			}
-			if err != wantErr {
-				t.Errorf("Dial error=%v, want %v", err, wantErr)
+			if err != ErrHandshakeTimeout {
+				t.Errorf("Dial error=%v, want %v", err, ErrHandshakeTimeout)
 			}
 		})
 	}

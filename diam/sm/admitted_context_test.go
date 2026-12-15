@@ -31,6 +31,7 @@ func TestContextAdmissionCompatibility(t *testing.T) {
 			t.Run(origin+"/"+variant, func(t *testing.T) {
 				d := newSMTestDictionary(creditcontrol.Dictionary())
 				cfg := testMessageErrorSettings(d)
+				cfg.AllowUntrackedAnswers = true
 				cfg.EnableWatchdog = true
 				cfg.WatchdogInterval = time.Hour
 				var onCER, onCEA, onDWR, onDWA, onDPR, handshake, dispatched atomic.Int32

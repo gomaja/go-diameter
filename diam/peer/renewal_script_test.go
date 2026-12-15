@@ -544,7 +544,7 @@ func TestManagerRenewalScriptBlockedObservers(t *testing.T) {
 					renewalScriptReceive(t, peerEntered, "blocked peer observer")
 				}
 				if blocked == "protocol" || blocked == "both" {
-					dwr, err := base.BuildDWR(testDict, testBase("other.example.net"), 0)
+					dwr, err := base.BuildDWR(testDict, testBase("other.example.net"))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -760,7 +760,7 @@ func TestManagerRenewalScriptCERThenMalformed(t *testing.T) {
 				h.restart()
 				pair := renewalScriptReceive(t, h.pairs, "pre-CER replacement")
 				cer := renewalScriptCER(t, "known.example.net", "example.net", 4, 222)
-				malformed, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+				malformed, err := base.BuildDWR(testDict, testBase("known.example.net"))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -845,7 +845,7 @@ func TestManagerRenewalScriptRepeatedRestartWithOutstandingCallback(t *testing.T
 			srv.Handler = barrier
 		}})
 		h.open(t)
-		dwr, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+		dwr, err := base.BuildDWR(testDict, testBase("known.example.net"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1237,12 +1237,12 @@ func TestManagerRenewalScriptExceptionalObserverReleasesAdmission(t *testing.T) 
 						previous(c)
 					}
 				}})
-				first, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+				first, err := base.BuildDWR(testDict, testBase("known.example.net"))
 				if err != nil {
 					t.Fatal(err)
 				}
 				first.Header.HopByHopID = 101
-				second, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+				second, err := base.BuildDWR(testDict, testBase("known.example.net"))
 				if err != nil {
 					t.Fatal(err)
 				}

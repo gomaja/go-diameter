@@ -210,10 +210,19 @@ func New(cfg Config) (*Manager, error) {
 		{"WatchdogInterval", cfg.Settings.WatchdogInterval != 0, true},
 		{"WatchdogStream", cfg.Settings.WatchdogStream != 0, true},
 		{"OnWatchdogConnEvent", cfg.Settings.OnWatchdogConnEvent != nil, true},
+		{"SelectWatchdog", cfg.Settings.SelectWatchdog != nil, true},
+		{"EndToEnd", cfg.Settings.EndToEnd != nil, false},
+		{"AllowUntrackedAnswers", cfg.Settings.AllowUntrackedAnswers, false},
 	} {
 		if hook.set {
 			if hook.watchdog {
 				return nil, fmt.Errorf("peer: Settings.%s is not supported; Manager supervises every peer (use Timers.TwInit and OnPeerEvent)", hook.name)
+			}
+			if hook.name == "EndToEnd" {
+				return nil, fmt.Errorf("peer: Settings.EndToEnd is not supported; use Config.EndToEnd")
+			}
+			if hook.name == "AllowUntrackedAnswers" {
+				return nil, fmt.Errorf("peer: Settings.AllowUntrackedAnswers is not supported; Manager correlates answers by pending requests")
 			}
 			return nil, fmt.Errorf("peer: Settings.%s is not supported; use OnPeerEvent", hook.name)
 		}

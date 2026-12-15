@@ -26,7 +26,7 @@ var shapes = map[string]stateShape{
 	"hook":          {phase: PreCER, handTimer: true},
 	"allocating":    {phase: WaitCEA, handTimer: true},
 	"waiting":       {phase: WaitCEA, handTimer: true, controls: 1},
-	"cea-write":     {phase: Open, admission: true},
+	"cea-write":     {phase: SendingCEA, handTimer: true},
 	"admission":     {phase: Open, admission: true},
 	"open":          {phase: Open, admission: true, ready: true},
 	"closing-fence": {phase: Closing, admission: true, closeTimer: true},
@@ -166,7 +166,7 @@ func TestEveryPhaseInputPair(t *testing.T) {
 			Disconnect: expected(Notify), Unhandled: expected(Discard), Abort: next("closed", Close), TransportLost: next("closed", Close), Retire: next("retired"),
 		},
 		"candidate": {
-			Receive: next("closed", StopTimer, Close, Notify), Activate: next("cea-write", StopTimer, Publish, Send), RejectCandidate: next("closed", StopTimer, Close),
+			Receive: next("closed", StopTimer, Close, Notify), Activate: next("cea-write", Send), RejectCandidate: next("closed", StopTimer, Close),
 			TimerExpired: next("closed", StopTimer, Close, Notify), Disconnect: expected(Notify), Unhandled: expected(Discard), Abort: next("closed", StopTimer, Close), TransportLost: next("closed", StopTimer, Close), Retire: next("retired", StopTimer),
 		},
 		"hook": {
@@ -180,7 +180,7 @@ func TestEveryPhaseInputPair(t *testing.T) {
 			Receive: next("admission", CompleteRequest, ReleaseIDs, StopTimer, Publish, HandshakeReady), TimerExpired: next("closed", StopTimer, ReleaseIDs, Close, Notify, Notify), Disconnect: expected(Notify), Unhandled: expected(Discard), Abort: next("closed", StopTimer, ReleaseIDs, Close, Notify), TransportLost: next("closed", StopTimer, ReleaseIDs, Close, Notify), Retire: next("retired", StopTimer, ReleaseIDs, Notify),
 		},
 		"cea-write": {
-			Receive: expected(Hold), WriteResult: next("admission", HandshakeReady), Disconnect: next("closing-fence", ArmTimer, FreezeAdmission), Unhandled: expected(Discard), Abort: next("closed", CancelSend, Close, Notify), TransportLost: next("closed", CancelSend, Close, Notify), Retire: next("retired", CancelSend, Notify),
+			Receive: expected(Hold), WriteResult: next("admission", StopTimer, Publish, HandshakeReady), TimerExpired: next("closed", StopTimer, CancelSend, Close, Notify, Notify), Disconnect: expected(Notify), Unhandled: expected(Discard), Abort: next("closed", StopTimer, CancelSend, Close, Notify), TransportLost: next("closed", StopTimer, CancelSend, Close, Notify), Retire: next("retired", StopTimer, CancelSend, Notify),
 		},
 		"admission": {
 			Receive: expected(Hold), ReleaseAdmission: next("open", Notify), Disconnect: next("closing-fence", ArmTimer, FreezeAdmission), Unhandled: expected(Discard), Abort: next("closed", Close, Notify), TransportLost: next("closed", Close, Notify), Retire: next("retired", Notify),

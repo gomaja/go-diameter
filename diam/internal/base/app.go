@@ -40,6 +40,7 @@ func (app *Application) Parse(d *dict.Parser, localRole Role) (failedAVP *diam.A
 // for callers without local capability settings. An empty non-nil list has
 // no common application except with a peer advertising relay (RFC 6733 §5.3).
 func (app *Application) ParseWithApplicationIDs(d *dict.Parser, localRole Role, localIDs []uint32) (failedAVP *diam.AVP, err error) {
+	app.id = nil
 	app.advertised = nil
 	if localIDs != nil {
 		app.advertised = make(map[uint32]struct{}, len(localIDs))
@@ -56,6 +57,7 @@ func (app *Application) ParseWithApplicationIDs(d *dict.Parser, localRole Role, 
 		failedAVP, err, oneFound = chooseErr(failedAVP, err, oneFound, a, e)
 	}
 	if !oneFound {
+		app.id = nil
 		return failedAVP, err
 	}
 	if app.ID() == nil {
@@ -79,24 +81,35 @@ func chooseErr(curAVP *diam.AVP, curErr error, oneFound bool, newAvp *diam.AVP, 
 }
 
 // handleGroup handles the VendorSpecificApplicationID grouped AVP and
-// validates accounting or auth applications.
+// validates IETF-namespace accounting or auth applications (RFC 6733 §6.11).
 func (app *Application) handleGroup(d *dict.Parser, gavp *diam.AVP) (failedAVP *diam.AVP, err error) {
-	group, ok := gavp.Data.(*diam.GroupedAVP)
-	if !ok {
+	if gavp == nil {
+		return nil, &ErrUnexpectedAVP{gavp}
+	}
+	if gavp.VendorID != 0 || gavp.Flags&avp.Vbit != 0 {
 		return gavp, &ErrUnexpectedAVP{gavp}
 	}
-	var success bool
+	group, ok := gavp.Data.(*diam.GroupedAVP)
+	if !ok || group == nil {
+		return gavp, &ErrUnexpectedAVP{gavp}
+	}
+	var success, sawApp bool
 	for _, a := range group.AVP {
-		switch a.Code {
-		case avp.AcctApplicationID:
-			failedAVP, err = app.validate(d, a.Code, a)
-		case avp.AuthApplicationID:
-			failedAVP, err = app.validate(d, a.Code, a)
+		if a == nil || a.VendorID != 0 || a.Flags&avp.Vbit != 0 {
+			continue
 		}
-		success = success || (err == nil)
+		switch a.Code {
+		case avp.AcctApplicationID, avp.AuthApplicationID:
+			sawApp = true
+			f, e := app.validate(d, a.Code, a)
+			failedAVP, err, success = chooseErr(failedAVP, err, success, f, e)
+		}
 	}
 	if success {
 		return nil, nil
+	}
+	if !sawApp {
+		return gavp, &ErrUnexpectedAVP{gavp}
 	}
 	return failedAVP, err
 }
@@ -144,7 +157,7 @@ func (app *Application) validate(d *dict.Parser, appType uint32, appAVP *diam.AV
 	case avp.AuthApplicationID:
 		typ = "auth"
 	}
-	if appAVP.Code != appType {
+	if appAVP.Code != appType || appAVP.VendorID != 0 || appAVP.Flags&avp.Vbit != 0 {
 		return appAVP, &ErrUnexpectedAVP{appAVP}
 	}
 	appID, ok := appAVP.Data.(datatype.Unsigned32)

@@ -147,6 +147,8 @@ func TestPublishedSnapshotSurvivesOutputReuse(t *testing.T) {
 	in := event(Activate)
 	in.Token = candidate.Token
 	effects = c.HandleInto(in, effects[:0])
+	sent := find(t, effects, Send)
+	effects = c.HandleInto(complete(sent), effects[:0])
 	published := find(t, effects, Publish).Snapshot
 	if before == nil || published == nil || before == published || before.Phase() != PreCER || published.Phase() != Open {
 		t.Fatal("snapshot payloads changed when effect storage was reused")

@@ -217,7 +217,12 @@ func TestAcceptedHandlersAbandonedBeforeAdmit(t *testing.T) {
 			if calls != 0 {
 				t.Fatalf("abandoned Admit called handler %d times", calls)
 			}
-			acceptedHandlerBatchDPA(t, c, state)
+			if n := state.runningHandlers.Load(); n != 0 {
+				t.Fatalf("running handlers=%d after hook termination; want=0", n)
+			}
+			if !c.Closed() || state.snapshot().Phase() != protocol.Closed {
+				t.Fatalf("hook termination left connection open: closed=%t phase=%v", c.Closed(), state.snapshot().Phase())
+			}
 		})
 	}
 }

@@ -627,40 +627,107 @@ failures and close failures are Debug; bare EOF and errors wrapping
 Peer event-queue overflow produces a Warn record.
 
 Accepted connections opt into RFC 3539 §3.4.1 and Appendix A watchdog supervision
-with `sm.Settings.EnableWatchdog`; dialed connections use `sm.Client.EnableWatchdog`.
-Both default to off; conforming deployments should enable the watchdog, as
-[RFC 6733 §5.5.3](https://www.rfc-editor.org/rfc/rfc6733.html#section-5.5.3) requires
-support for the algorithm. `WatchdogInterval` is Twinit: default 30 seconds,
-minimum 6 seconds, with ±2 seconds of jitter on each reset. Received traffic
-resets Tw. For a silent peer, successive expiries send one DWR, report SUSPECT,
-then close at DOWN (about 84–96 seconds with the defaults). `OnWatchdogConnEvent`
-identifies each accepted connection; SUSPECT reports failover for the application
-to handle (RFC 6733 §5.5.4). Supervision starts after successful CEA and
-`OnHandshake`, and stops on DPR/Disconnect when entering Closing (RFC 6733 §5.6).
-Supervised DWAs are consumed by the state machine, so a user `"DWA"` route does
-not see them. After supervision ends, late DWAs follow normal dispatch and,
-without a matching route, are logged as unhandled answers.
+with `sm.Settings.EnableWatchdog` or per-peer policy via
+`sm.Settings.SelectWatchdog` (`sm.WatchdogSelector`, `sm.WatchdogPeer`,
+`sm.WatchdogConfig`); dialed connections use `sm.Client.EnableWatchdog` or
+`sm.Client.Watchdog`. Both default to off; conforming deployments should enable
+the watchdog, as [RFC 6733 §5.5.3](https://www.rfc-editor.org/rfc/rfc6733.html#section-5.5.3)
+requires support for the algorithm. `SelectWatchdog` runs after CER validation
+and before CEA is built or sent (including on accepted CER renewal and SCTP
+restart), allowing a single listener to enable, disable, or tune Twinit, SCTP
+stream, write timeout, or event callbacks per peer; returning an error, invalid
+config, out-of-range SCTP stream, or panicking rejects the CER with
+`DIAMETER_UNABLE_TO_COMPLY` (5012) and closes the connection without opening it.
+`WatchdogInterval` is Twinit: default 30 seconds, minimum 6 seconds, with ±2
+seconds of jitter on each reset. Received traffic resets Tw in `OKAY` and
+`SUSPECT`; in `REOPEN`, non-DWA traffic is discarded without resetting the
+recovery timer (RFC 3539 Appendix A). For a silent peer, successive expiries
+send one DWR, report SUSPECT, then close at DOWN (about 84–96 seconds with the
+defaults). `OnWatchdogConnEvent` identifies each accepted connection; SUSPECT
+reports failover for the application to handle (RFC 6733 §5.5.4). Supervision
+starts after successful CEA write and `OnHandshake`, and stops on DPR/Disconnect
+when entering Closing (RFC 6733 §5.6). Supervised DWAs are consumed by the state
+machine, so a user `"DWA"` route does not see them; a valid correlated rejected
+DWA settles probe correlation without crediting `Pending`. After supervision
+ends, late DWAs follow normal dispatch and, without a matching route, are logged
+as unhandled answers.
+
+`sm.Client.MaxConcurrentHandlers` and `MaxQueuedHandlers` configure handler
+concurrency on dialed connections (`0` sequential, `> 0` bounded, `< 0`
+unbounded) alongside `SCTPConfig`, `SCTPWriteTimeoutPolicy`, and `DecodeLimits`.
+With bounded concurrency (`MaxConcurrentHandlers > 0`), `diam.Server` isolates
+base protocol control messages (CER/CEA, DWR/DWA, DPR/DPA) on a dedicated
+control lane while `sm.StateMachine` separates protocol admission from
+application execution, bounding concurrent application requests and concurrent
+matched answers independently to `MaxConcurrentHandlers` with a bounded per-lane
+queue (`MaxQueuedHandlers`, default `max(MaxConcurrentHandlers*4, 64)`). Excess
+application requests beyond the queue receive `DIAMETER_TOO_BUSY` (`3004`, with
+E-bit when top-level `Destination-Host` is present per RFC 6733 §§6.5, 7.1.3) or
+`DIAMETER_UNABLE_TO_COMPLY` (`5012`) via a dedicated bounded overload writer
+(dropping excess overload replies under write backpressure), and valid DWA
+replies are decoupled onto a bounded reply writer (closing the connection under
+the required-reply failure policy if that writer saturates) so application
+saturation and valid watchdog traffic do not stall inbound reads of watchdogs,
+disconnect exchanges, or matched application answers; configure
+`Server.WriteTimeout` to bound write-stalled transports (including
+admission-held protocol error replies). Matched-answer queue overflow discards
+the excess answer without consuming `PendingRequests` ownership.
+`StateMachine.BeginDisconnect` initiates RFC 6733 §5.4 DPR/DPA closing without
+blocking, making it safe to invoke from sequential handlers. Ordered EOF
+tracking ensures an already-read final DPA completes `Disconnect` before
+transport EOF is observed (and preserves matched crossed-DPR replies across
+peer half-close), while explicit local `Conn.Close()` wakes waiters promptly.
+
+On connections with `diam.PendingRequests` tracking, `sm.StateMachine` enforces
+RFC 6733 §§3 and 6.2.1 answer ownership by default, discarding unowned or
+duplicate application (and manually routed base) answers with
+`ProtocolUnexpectedMessage` before crediting watchdog health or invoking
+handlers; set `sm.Settings.AllowUntrackedAnswers` to opt into legacy dispatch
+of untracked answers. Locally originated control requests reserve unique
+Hop-by-Hop IDs atomically under `diam.PendingRequests`
+(`ReserveControlHopByHop` / `ReserveHopByHop`; colliding uncoordinated writes
+are rejected with `diam.ErrDuplicateHopByHop` without closing the connection)
+and End-to-End IDs via `diam.NextEndToEndID` (RFC 6733 §3 timestamp/random
+initialization; deployments requiring deterministic 4-minute uniqueness across
+arbitrary restarts should persist `EndToEndAllocator.State` with
+`NewEndToEndAllocatorFromState` or supply `sm.Settings.EndToEnd`).
+`sm.Settings.Validate` enforces RFC 6733 §5.3.5 specified IPv4/IPv6
+`Host-IP-Address` values, valid `OriginHost`/`OriginRealm` syntax when set,
+non-zero `Supported-Vendor-Id` (RFC 6733 §5.3.6), and valid SCTP stream ranges
+(`0 <= stream < outboundStreams`, max `65534` per RFC 9260 §6.5), validating
+both default and `SelectWatchdog`-selected streams against negotiated SCTP
+outbound streams before sending CEA.
+`smparser` types parse into a fresh state on every call (clearing stale fields
+and cached application IDs on reuse) and expose `ValidateAndParse` for Diameter
+version, header length bounds/alignment, command identity, flags, and base
+RFC 6733 grammar validation.
+
 After peer FIN, `DispatchDone` waits for in-flight concurrent handlers; until
 they finish, the watchdog may run and report events for that departing peer.
 The state machine does not reconnect; `peer.Manager` manages peer reconnection
-and has its own watchdog configuration (`Timers.TwInit`, `OnPeerEvent`). Choose
-Twinit to tolerate handler latency: saturated concurrent dispatch delays reads.
-`Server.WriteTimeout` bounds socket writes, including DWR; it does not bound
-callbacks or custom `Conn` wrappers. A blocked DWR write delays the watchdog's
-own progress and DWA crediting. Disconnect/DPR still latch Closing immediately,
-and their deadlines bound the join of that write. Ordinary inbound dispatch
-can continue. `OnWatchdogConnEvent` must return promptly and must not call
-`Disconnect` synchronously or wait for any inbound message on the same connection;
-both can deadlock. Connection wrappers must retain the same `diam.Conn` identity
-across messages. For SCTP, the default
-watchdog stream 0 preserves CEA ordering. Choosing a different stream before a
-post-CEA message confirms the initiator reached I-Open can let DWR overtake CEA
-(RFC 6733 §2.1.1); select streams with that establishment constraint in mind.
+and has its own watchdog configuration (`Timers.TwInit`, `OnPeerEvent`).
+`Server.WriteTimeout` (and optional `WatchdogConfig.WriteTimeout`) bounds socket
+writes, including DWR; it does not bound callbacks or custom `Conn` wrappers. A
+blocked DWR write delays that probe's publication without holding the observer
+mutex; Disconnect/DPR latch Closing immediately, and their deadlines bound the
+join of that write. Ordinary inbound dispatch can continue.
+`OnWatchdogConnEvent` must return promptly and must not call `Disconnect`
+synchronously or wait for any inbound message on the same connection; both can
+deadlock. Connection wrappers must retain the same `diam.Conn` identity across
+messages. For SCTP, the default watchdog stream 0 preserves CEA ordering.
+Choosing a different stream before a post-CEA message confirms the initiator
+reached I-Open can let DWR overtake CEA (RFC 6733 §2.1.1); select streams with
+that establishment constraint in mind.
 
 Use `CloseNotify` for disconnects, watchdog hooks for liveness, `OnPeerEvent` for
 managed peers, and an `ALL` handler for unmatched messages. `Settings.OnHandshake`
-runs once after successful CER/CEA exchange while admission is held. It must not
-wait for later messages on that connection or call `Disconnect` for it.
+runs once after a successful CEA write (with `Result-Code` 2001) while admission
+is held; panicking or calling `runtime.Goexit` inside `OnHandshake`, `OnCER`,
+`OnCEA`, `OnDWR`, or `OnDWA` aborts and closes the connection cleanly, and
+rewriting a CEA `Result-Code` to a non-success value in `OnCEA` closes the
+connection without publishing peer metadata or invoking `OnHandshake`.
+`OnHandshake` must not wait for later messages on that connection or call
+`Disconnect` for it.
 
 Middleware should expose `Unwrap() diam.Handler`. `diam.HandlerAs` then discovers
 optional accept and malformed-message handlers through the wrapper. Those calls

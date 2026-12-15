@@ -199,18 +199,12 @@ func TestClientFinalDPAReadOrdering(t *testing.T) {
 							terminal = <-disconnected
 						}
 						t.Logf("after DPA release: Disconnect=%v", terminal)
-						if !public && !together {
-							var want error
-							if heldWriter {
-								want = ErrDisconnectClosed
-							}
-							if eof || received || terminal != want {
-								t.Fatalf("separate read direct ordering: eof=%t received=%t result=%v", eof, received, terminal)
-							}
-						} else {
-							if !eof || !received || terminal != ErrDisconnectClosed {
-								t.Fatalf("early EOF ordering: eof=%t received=%t result=%v", eof, received, terminal)
-							}
+						var want error
+						if heldWriter {
+							want = ErrDisconnectClosed
+						}
+						if received || terminal != want {
+							t.Fatalf("ordered EOF DPA handling: combined=%t public=%t heldWriter=%t eof=%t received=%t result=%v want=%v", together, public, heldWriter, eof, received, terminal, want)
 						}
 					})
 				})
@@ -307,30 +301,20 @@ func TestClientFinalDPAAfterPeerClose(t *testing.T) {
 				closeDialTest(t, peer.Connection())
 				if public {
 					protocolGenerationAwait(t, gone)
-					select {
-					case err := <-disconnected:
-						if !errors.Is(err, ErrDisconnectClosed) {
-							t.Fatalf("Disconnect after public EOF = %v", err)
-						}
-					case <-time.After(10 * time.Second):
-						t.Fatal("Disconnect did not observe public EOF")
+				}
+				select {
+				case err := <-disconnected:
+					t.Fatalf("Disconnect overtook final DPA dispatch (public=%t): %v", public, err)
+				default:
+				}
+				unblock()
+				select {
+				case err := <-disconnected:
+					if err != nil {
+						t.Fatalf("final DPA did not complete Disconnect (public=%t): %v", public, err)
 					}
-					unblock()
-				} else {
-					select {
-					case err := <-disconnected:
-						t.Fatalf("Disconnect overtook final DPA dispatch: %v", err)
-					default:
-					}
-					unblock()
-					select {
-					case err := <-disconnected:
-						if err != nil {
-							t.Fatalf("final DPA did not complete Disconnect: %v", err)
-						}
-					case <-time.After(10 * time.Second):
-						t.Fatal("Disconnect did not consume final DPA")
-					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("Disconnect did not consume final DPA")
 				}
 			})
 		}
@@ -375,7 +359,7 @@ func TestClientDisconnectFirstObservesCompletedRead(t *testing.T) {
 			t.Fatal(result.err)
 		}
 		defer result.conn.Close()
-		message, err := diam.NewMessage(999, 0, 4, 123, 456, cli.Dict).Serialize()
+		message, err := diam.NewMessage(999, diam.RequestFlag, 4, 123, 456, cli.Dict).Serialize()
 		if err != nil {
 			t.Fatal(err)
 		}

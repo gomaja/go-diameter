@@ -100,8 +100,9 @@ func TestDWABodyAndRecoveryWire(t *testing.T) {
 				case "valid":
 					valid = true
 				case "non-DWA":
-					answer = diam.NewMessage(0xfedc, 0, 0, 101, 102, p.conn.Dictionary())
-					kind = diam.ProtocolUnexpectedMessage
+					answer = diam.NewMessage(0xfedc, diam.RequestFlag, 0, 101, 102, p.conn.Dictionary())
+					kind = diam.ProtocolUnsupportedCommand
+					code = diam.CommandUnsupported
 				}
 				header := p.send(t, answer)
 				if valid {
@@ -112,7 +113,14 @@ func TestDWABodyAndRecoveryWire(t *testing.T) {
 					awaitAcceptedEvent(t, events, WatchdogRequestSent, p.conn)
 					return
 				}
-				assertProtocolEvent(t, protocolEvent(t, p.events), p.conn, &header, kind, code, false, diam.ProtocolReplyNone, 0)
+				replyStatus, replyCode := diam.ProtocolReplyNone, uint32(0)
+				if scenario == "non-DWA" {
+					replyStatus, replyCode = diam.ProtocolReplyWritten, diam.CommandUnsupported
+					if _, err := diam.ReadMessage(p.peer, p.conn.Dictionary()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				assertProtocolEvent(t, protocolEvent(t, p.events), p.conn, &header, kind, code, false, replyStatus, replyCode)
 				if scenario == "non-DWA" {
 					awaitAcceptedEvent(t, events, WatchdogRecovered, p.conn)
 					// Non-DWA recovers health, while the original probe stays Pending.
@@ -127,7 +135,20 @@ func TestDWABodyAndRecoveryWire(t *testing.T) {
 					case <-time.After(20 * time.Millisecond):
 					}
 				}
-				// The very same outstanding probe must still be completable once.
+				if scenario == "rejected" {
+					// A valid correlated rejected DWA settles the probe's
+					// correlation so a later success DWA reusing the same IDs
+					// must be discarded as unexpected rather than clearing Pending.
+					later := p.send(t, boundWireAnswer(t, p, request, diam.Success))
+					assertProtocolEvent(t, protocolEvent(t, p.events), p.conn, &later, diam.ProtocolUnexpectedMessage, 0, false, diam.ProtocolReplyNone, 0)
+					select {
+					case event := <-events:
+						t.Fatalf("duplicate success DWA after rejected probe credited watchdog: %s", event.event)
+					case <-time.After(20 * time.Millisecond):
+					}
+					return
+				}
+				// Malformed/uncorrelated answers leave the outstanding probe completable once.
 				p.send(t, boundWireAnswer(t, p, request, diam.Success))
 				for range 2 {
 					awaitCorrelationRecovery(t, events, p.conn)

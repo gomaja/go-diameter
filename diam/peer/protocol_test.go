@@ -236,7 +236,7 @@ func TestConcurrentDispatchPreservesFirstCER(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dwr, err := base.BuildDWR(testDict, cfg, 0)
+		dwr, err := base.BuildDWR(testDict, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +286,7 @@ func TestOrderedIngressFIFOWithSingleSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dwr, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+	dwr, err := base.BuildDWR(testDict, testBase("known.example.net"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +390,7 @@ func TestPreCERGateAndUnknownPeer(t *testing.T) {
 			defer func() { _ = c.Close() }()
 			switch name {
 			case "non-CER":
-				dwr, e := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+				dwr, e := base.BuildDWR(testDict, testBase("known.example.net"))
 				if e != nil {
 					t.Fatal(e)
 				}
@@ -495,7 +495,7 @@ func TestMalformedFirstMessageCannotAdmitLaterCER(t *testing.T) {
 			}
 			first := cer
 			if !tc.firstCER {
-				first, err = base.BuildDWR(testDict, cfg, 0)
+				first, err = base.BuildDWR(testDict, cfg)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -581,7 +581,7 @@ func TestFakeTransportOpenControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := testBase("known.example.net")
-	dwr, err := base.BuildDWR(testDict, cfg, 0)
+	dwr, err := base.BuildDWR(testDict, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -825,7 +825,7 @@ func TestManagedControlAndUnsupported(t *testing.T) {
 		t.Fatalf("CEA %d", code(t, cea))
 	}
 	awaitState(t, m, ROpen)
-	dwr, e := base.BuildDWR(testDict, cfg, 0)
+	dwr, e := base.BuildDWR(testDict, cfg)
 	if e != nil {
 		t.Fatal(e)
 	}

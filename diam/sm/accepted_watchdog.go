@@ -13,10 +13,11 @@ import (
 )
 
 type watchdogPolicy struct {
-	twinit  time.Duration
-	jitter  time.Duration
-	stream  uint
-	onEvent func(diam.Conn, WatchdogEvent)
+	twinit       time.Duration
+	jitter       time.Duration
+	stream       uint
+	writeTimeout time.Duration
+	onEvent      func(diam.Conn, WatchdogEvent)
 }
 
 func acceptedWatchdogPolicy(cfg *Settings) (*watchdogPolicy, error) {
@@ -51,12 +52,15 @@ type acceptedWatchdog struct {
 
 func (sm *StateMachine) registerAcceptedWatchdog(state *acceptedHandshake) {
 	c := state.conn
-	if state.policy == nil || c.Closed() || state.phase() != protocol.Open {
+	state.mu.Lock()
+	policy := state.policy
+	state.mu.Unlock()
+	if policy == nil || c.Closed() || state.phase() != protocol.Open {
 		return
 	}
 	var done <-chan struct{}
 	if state.client != nil {
-		done = clientConnectionDone(c)
+		done = orderedConnectionDone(c, true)
 	} else {
 		done = connectionDone(c)
 	}
@@ -69,7 +73,7 @@ func (sm *StateMachine) registerAcceptedWatchdog(state *acceptedHandshake) {
 		logMessage(c, nil, slog.LevelWarn, text, nil)
 		return
 	}
-	w := &acceptedWatchdog{state: state, conn: c, policy: state.policy, stopc: make(chan struct{}), exited: make(chan struct{})}
+	w := &acceptedWatchdog{state: state, conn: c, policy: policy, stopc: make(chan struct{}), exited: make(chan struct{})}
 	state.mu.Lock()
 	if state.watchdog != nil || state.core.Phase() != protocol.Open || c.Closed() {
 		state.mu.Unlock()
@@ -102,10 +106,7 @@ func (w *acceptedWatchdog) latchStop() {
 func (w *acceptedWatchdog) stop() {
 	w.state.apply(protocol.Input{Kind: protocol.StopSupervision})
 	w.latchStop()
-	w.mu.Lock()
-	w.latchStop()
-	w.mu.Unlock()
-	w.closing.Wait()
+	<-w.exited
 }
 func (w *acceptedWatchdog) observe(_ diam.Conn, event WatchdogEvent) {
 	w.mu.Lock()

@@ -60,3 +60,13 @@ type RetireContextHandler interface {
 type AcceptedCERHandler interface {
 	CanRenewAcceptedCER(Conn) bool
 }
+
+// AcceptedRenewalHandler is an atomic alternative to AcceptedCERHandler that
+// reserves an accepted connection for CER renewal inside the protocol owner's
+// state transition lock, preventing a concurrent local Disconnect from entering
+// Closing between eligibility check and retirement. Server calls release(true)
+// once renewal retires the old generation, or release(false) if renewal is
+// abandoned before retirement. Discover it through HandlerAs.
+type AcceptedRenewalHandler interface {
+	BeginAcceptedCERRenewal(Conn) (release func(committed bool), ok bool)
+}
