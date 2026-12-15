@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/diamtest"
+	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/dict/creditcontrol"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/sm/smparser"
@@ -454,5 +456,67 @@ func TestSMParserReuseAndVSAIStrictness(t *testing.T) {
 	app2 := &base.Application{VendorSpecificApplicationID: []*diam.AVP{vsaiVendorChild}}
 	if _, err := app2.ParseWithApplicationIDs(d, base.Server, []uint32{4}); err == nil {
 		t.Fatal("VSAI with vendor-namespaced Auth-Application-Id erroneously succeeded")
+	}
+}
+
+// TestSMOverload5012RefusesDeclaredEmptyAnswerCommand verifies that StateMachine's
+// overload rejection refuses to emit an unvalidated E-clear answer for a command
+// explicitly declared in the dictionary with an empty answer grammar.
+func TestSMOverload5012RefusesDeclaredEmptyAnswerCommand(t *testing.T) {
+	d := newSMTestDictionary(dict.Base())
+	if err := d.Load(strings.NewReader(`<diameter>
+		<application id="778" type="auth" name="EmptyAnswerApp">
+			<command name="Empty-Ans" short="EA" code="7780">
+				<request proxiable="true">
+					<rule avp="Session-Id" required="true" max="1"/>
+					<rule avp="Origin-Host" required="true" max="1"/>
+					<rule avp="Origin-Realm" required="true" max="1"/>
+				</request>
+				<answer proxiable="true"/>
+			</command>
+		</application>
+	</diameter>`)); err != nil {
+		t.Fatal(err)
+	}
+	smObj, err := New(&Settings{
+		OriginHost:  "local.example.net",
+		OriginRealm: "example.net",
+		VendorID:    13,
+		ProductName: "sm-test",
+		Dict:        d,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, p2 := net.Pipe()
+	defer func() { _ = p1.Close(); _ = p2.Close() }()
+	srv := &diam.Server{Dict: d, Handler: smObj}
+	dconn, err := srv.NewConn(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dconn.Close()
+
+	// Drain peer pipe to detect any unexpected bytes.
+	gotCh := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 128)
+		n, _ := p2.Read(buf)
+		if n > 0 {
+			gotCh <- buf[:n]
+		}
+	}()
+
+	hs := &acceptedHandshake{sm: smObj, conn: dconn}
+	req := diam.NewMessage(7780, diam.RequestFlag|diam.ProxiableFlag, 778, 55, 66, d)
+	req.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String("empty-ans-sm-1")))
+	req.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("remote.example.net")))
+	req.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example.net")))
+	hs.rejectOverloadedRequest(req)
+
+	select {
+	case b := <-gotCh:
+		t.Fatalf("sm emitted %d bytes for declared command with empty answer grammar", len(b))
+	case <-time.After(30 * time.Millisecond):
 	}
 }

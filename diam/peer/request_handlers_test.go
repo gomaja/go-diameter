@@ -105,7 +105,7 @@ func TestManagerRequestHandlerLimitDefault(t *testing.T) {
 			if want <= 0 {
 				want = 64
 			}
-			if got := cap(s.handlerSlots); got != want {
+			if got := s.appExecutor().maxWorkers; got != want {
 				t.Fatalf("handler capacity=%d want %d", got, want)
 			}
 		})
@@ -250,7 +250,6 @@ func TestManagerHandlerNilDeliveryDispatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, s, _ := newReportingRawActor(t)
 		reportingOpen(t, s)
-		s.handlerSlots = make(chan struct{}, 1)
 		s.handlerConn = &requestHandlerConn{Conn: s.c, s: s}
 		started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		a.m.HandleIdx(diam.CommandIndex{AppID: 4, Code: diam.ReAuth, Request: true}, diam.HandlerFunc(func(_ diam.Conn, _ *diam.Message) { close(started); <-release; close(done) }))
@@ -270,7 +269,11 @@ func TestManagerHandlerNilDeliveryDispatch(t *testing.T) {
 		close(release)
 		<-done
 		synctest.Wait()
-		if s.protocolInFlight() || s.handlersInFlight.Load() != 0 || len(s.handlerSlots) != 0 {
+		exec := s.appExecutor()
+		exec.mu.Lock()
+		running, queued := exec.running, exec.count
+		exec.mu.Unlock()
+		if s.protocolInFlight() || s.handlersInFlight.Load() != 0 || running != 0 || queued != 0 {
 			t.Fatal("handler accounting or slot leaked")
 		}
 		waited := make(chan struct{})
@@ -567,38 +570,24 @@ func TestManagerHandlerRetirementReleasesBlockedSlot(t *testing.T) {
 		h.open(t)
 		old := h.m.getSession(h.initial)
 		running, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
 		h.m.HandleIdx(diam.CommandIndex{AppID: 4, Code: diam.ReAuth, Request: true}, diam.HandlerFunc(func(diam.Conn, *diam.Message) { close(running); <-release }))
 		h.feed(t, handlerApplicationRequest(t))
 		<-running
 		synctest.Wait()
-		// This is the delivery consumer's reservation after Admit. Retirement is
-		// independent of the reader and must release that consumer's slot wait.
-		old.handlersInFlight.Add(1)
-		h.m.wg.Add(1)
-		waiting := make(chan struct{})
-		go func() { old.dispatchRequest(handlerApplicationRequest(t)); close(waiting) }()
+		// A second request queues without blocking the reader; retirement must
+		// drop the queued request cleanly without disrupting the running handler.
+		h.feed(t, handlerApplicationRequest(t))
 		synctest.Wait()
-		select {
-		case <-waiting:
-			t.Fatal("saturated slot did not block")
-		default:
+		if got := old.handlersInFlight.Load(); got != 2 {
+			t.Fatalf("queued in-flight=%d want 2 (1 running + 1 queued)", got)
 		}
 		if err := h.m.HandleRetire(h.initial, diam.AcceptedCERRenewal); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		select {
-		case <-waiting:
-		default:
-			t.Fatal("retirement did not wake blocked delivery")
-		}
 		if got := old.handlersInFlight.Load(); got != 1 {
 			t.Fatalf("after drop in-flight=%d want 1 running", got)
-		}
-		close(release)
-		synctest.Wait()
-		if got := old.handlersInFlight.Load(); got != 0 {
-			t.Fatalf("retired in-flight=%d", got)
 		}
 		var warnings int
 		for _, r := range h.records.Records() {
@@ -757,7 +746,6 @@ func TestManagerHandlerElectionSelectedLeg(t *testing.T) {
 				renewalCompositionCommit(a, event{testHook: func() {
 					i.c, r.c = wireI, wireR
 					for _, s := range []*session{i, r} {
-						s.handlerSlots = make(chan struct{}, 1)
 						s.handlerConn = &requestHandlerConn{Conn: s.c, s: s}
 					}
 				}})

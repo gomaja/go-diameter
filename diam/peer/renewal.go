@@ -3,6 +3,7 @@ package peer
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
@@ -19,6 +20,7 @@ type protocolDelivery struct {
 	// protocolDelivery in its allocation size class.
 	delivered     bool
 	request       bool // consumer owns dispatch and the admitted handler accounting
+	drainReject   bool // consumer owns non-blocking overload rejection during Drain
 	notifications []diam.ProtocolErrorEvent
 	replyMu       sync.Mutex
 	failedReply   *diam.ProtocolErrorEvent
@@ -28,6 +30,23 @@ type protocolDelivery struct {
 func newProtocolDelivery() *protocolDelivery { return &protocolDelivery{done: make(chan struct{})} }
 func (d *protocolDelivery) finish()          { d.once.Do(func() { close(d.done) }) }
 
+// hasPendingDelivery checks whether off-actor delivery work is needed and
+// atomically latches delivered=true when empty so a concurrent failedReply
+// delivers directly rather than stranding in d.failedReply.
+func (d *protocolDelivery) hasPendingDelivery() bool {
+	if len(d.notifications) != 0 || d.request || d.drainReject {
+		return true
+	}
+	d.replyMu.Lock()
+	if d.failedReply != nil {
+		d.replyMu.Unlock()
+		return true
+	}
+	d.delivered = true
+	d.replyMu.Unlock()
+	return false
+}
+
 // A fatal decode decision may queue one answer before the reader closes the
 // transport. Its completion is independent of actor feedback and reporting.
 // Only that error path allocates channels or schedules a write-completion bound.
@@ -35,6 +54,36 @@ type fatalReplyCompletion struct {
 	done    chan struct{}
 	expired chan struct{}
 	timer   Timer
+	once    sync.Once
+	claimed bool // true once a queued protocol write owns completing done
+}
+
+func newFatalReplyCompletion(clock Clock, timeout time.Duration, onExpire func()) *fatalReplyCompletion {
+	r := &fatalReplyCompletion{done: make(chan struct{}), expired: make(chan struct{})}
+	r.timer = clock.AfterFunc(timeout, func() {
+		expiredNow := false
+		r.once.Do(func() {
+			expiredNow = true
+		})
+		if expiredNow {
+			if onExpire != nil {
+				onExpire()
+			}
+			close(r.expired)
+		}
+	})
+	return r
+}
+
+func (r *fatalReplyCompletion) complete() {
+	if r != nil {
+		r.once.Do(func() {
+			if r.timer != nil {
+				r.timer.Stop()
+			}
+			close(r.done)
+		})
+	}
 }
 
 func (d *protocolDelivery) waitFatalReply(s *session) {
@@ -89,7 +138,7 @@ type retirementCommand struct {
 }
 
 func (a *actor) retirementMailbox() chan retirementCommand {
-	a.controlOnce.Do(func() { a.control = make(chan retirementCommand, 1) })
+	a.ensureControls()
 	return a.control
 }
 
@@ -205,6 +254,9 @@ func (a *actor) retireResponder(cmd retirementCommand) {
 	wasActive := a.active == s
 	current := a.r == s
 	if current {
+		if a.pendingStopSession == s {
+			a.pendingStopSession = nil
+		}
 		a.r = nil
 		a.step(rDisc, s, nil)
 		if !wasActive {
@@ -234,16 +286,43 @@ func (m *Manager) claimRetiredRequests(s *session) []*pendingRequest {
 	defer m.pendingMu.Unlock()
 	var requests []*pendingRequest
 	for _, p := range m.pending[s] {
-		if attempt := p.entries[s]; attempt.write != nil {
-			attempt.write.Cancel()
+		var transmitted bool
+		if attempt, ok := p.entries[s]; ok {
+			unsent := !attempt.writing || attempt.unsent
+			if attempt.write != nil {
+				// Atomically detect pre-admission cancellation or settled
+				// definitive NotSent before falling back to Cancel.
+				if attempt.write.CancelIfUnsent() {
+					unsent = true
+				} else if !unsent {
+					attempt.write.Cancel()
+				}
+			}
+			transmitted = !unsent
+			if attempt.actor != nil {
+				attempt.actor.pendingCount--
+			}
 		}
 		delete(p.entries, s)
-		if !p.done && !p.failovering && p.current == s {
-			p.failovering = true
-			requests = append(requests, p)
+		if transmitted {
+			p.everSent = true
+		}
+		if !p.done && p.current == s {
+			if !transmitted {
+				p.current = nil
+			}
+			if !p.failovering {
+				p.failovering = true
+				requests = append(requests, p)
+			}
 		}
 	}
 	delete(m.pending, s)
+	if s.requests != nil {
+		for hop := range m.controls[s] {
+			s.requests.ReleaseControlHopByHop(hop)
+		}
+	}
 	delete(m.controls, s)
 	return requests
 }
@@ -252,13 +331,7 @@ func (m *Manager) retryRetiredRequests(requests []*pendingRequest) {
 	if len(requests) == 0 {
 		return
 	}
-	m.mu.Lock()
-	closing := m.closing
-	if !closing {
-		m.wg.Add(1)
-	}
-	m.mu.Unlock()
-	if closing {
+	if !m.tryAddWork() {
 		for _, p := range requests {
 			m.complete(p, nil, ErrFailover)
 		}

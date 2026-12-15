@@ -110,7 +110,9 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 		WorkTracker:      transport.WorkTracker(c.trackAsyncWork),
 		DispatchLimits:   transport.DispatchLimits(c.dispatchLimits),
 		WriteCloseDefer:  transport.NewWriteCloseDefer(c.enterDeferWriteClose, c.exitDeferWriteClose),
+		Aborter:          transport.Aborter(c.abort),
 	}
+	c.writer.TransportDeadlineWriter = transport.TransportDeadlineWriter(c.writer.writeContextWithTimeoutDeadline)
 	if sctpConn := unwrapSCTPConn(p.rwc); sctpConn != nil && old == nil && p.server != nil {
 		limits := p.server.DecodeLimits
 		if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {

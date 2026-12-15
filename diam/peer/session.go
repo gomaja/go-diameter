@@ -1,9 +1,12 @@
 package peer
 
 import (
+	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,12 +32,67 @@ func deferWriteClose(c diam.Conn) transport.WriteCloseGuard {
 	return transport.WriteCloseGuard{}
 }
 
-var errQueueFull = errors.New("peer: queue full")
+func abortConnection(c diam.Conn) {
+	if c == nil {
+		return
+	}
+	for cur := c; cur != nil; {
+		if _, ok := transport.Abort(cur); ok {
+			return
+		}
+		u, hasUnwrap := cur.(interface{ Unwrap() diam.Conn })
+		if !hasUnwrap {
+			break
+		}
+		cur = u.Unwrap()
+	}
+	if raw := c.Connection(); raw != nil {
+		if aborter, ok := raw.(interface{ Abort() error }); ok {
+			_ = aborter.Abort()
+		}
+	}
+	c.Close()
+}
+
+// transportDeadlineConn reuses a single per-session wrapper on session.writer()
+// so Message.WriteToContext uses the pooled serializer while passing the
+// manager-owned write deadline explicitly into native connections without
+// allocating a derived deadline context or altering SCTPWriteTimeoutPolicy.
+type transportDeadlineConn struct {
+	diam.Conn
+	deadline time.Time
+}
+
+func (dc *transportDeadlineConn) Unwrap() diam.Conn { return dc.Conn }
+
+func (dc *transportDeadlineConn) WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) {
+	if !dc.deadline.IsZero() {
+		if n, err, ok := transport.WriteWithTransportDeadline(dc.Conn, ctx, b, stream, true, dc.deadline); ok {
+			return n, err
+		}
+		writeCtx, cancel := context.WithDeadline(ctx, dc.deadline)
+		n, err := dc.Conn.WriteStreamContext(writeCtx, b, stream)
+		cancel()
+		return n, err
+	}
+	return dc.Conn.WriteStreamContext(ctx, b, stream)
+}
+
+// ErrQueueFull reports that a session's outbound application write queue is
+// saturated. Manager fails over unsent application requests to another eligible
+// peer without closing the healthy connection, and returns ErrQueueFull when no
+// eligible alternate can admit the request.
+var ErrQueueFull = errors.New("peer: queue full")
+
+var errQueueFull = ErrQueueFull
 
 type writeRequest struct {
 	protocolToken  uint64
 	protocolSource protocol.Input
 	msg            *diam.Message
+	ctx            context.Context
+	enqueuedAt     time.Time
+	deadline       time.Time
 	closeAfter     bool
 	pending        *pendingRequest
 	required       bool
@@ -49,56 +107,101 @@ type incoming struct {
 	delivery   *protocolDelivery
 }
 type protocolWrite struct {
-	ticket    *diam.RequestWrite
-	command   uint32
-	replyDone chan struct{}
+	ticket     *diam.RequestWrite
+	command    uint32
+	fatalReply *fatalReplyCompletion
+	workDone   func()
+}
+
+type heldInput struct {
+	input      protocol.Input
+	workDone   func()
+	fatalReply *fatalReplyCompletion
+}
+
+func releaseHeldInputs(held []heldInput) {
+	for i := range held {
+		if held[i].fatalReply != nil {
+			held[i].fatalReply.complete()
+		}
+		if held[i].workDone != nil {
+			held[i].workDone()
+		}
+	}
 }
 
 type session struct {
-	handlerSlots       chan struct{}
-	handlersInFlight   atomic.Int64
-	handlerConn        *requestHandlerConn
-	coreMu             sync.Mutex
-	core               *protocol.Core
-	coreID             protocol.Connection
-	startup            []protocol.Effect
-	coreEffects        []protocol.Effect
-	coreEffectSpare    []protocol.Effect
-	coreTimers         [protocol.ReceiverDisconnectTimer + 1]Timer
-	coreWrites         map[uint64]protocolWrite
-	coreTimeouts       chan protocol.Input
-	retired            atomic.Bool
-	closing            atomic.Bool // logical Closing, before DPR/DPA effects
-	terminal           atomic.Bool // committed rejection or local close, before transport completion
-	retireErr          error
-	acceptCleaned      bool // guarded by Manager.mu
-	admitted           atomic.Bool
-	retireOnce         sync.Once
-	meta               *smpeer.Metadata
-	m                  *Manager
-	requests           *diam.PendingRequests
-	c                  diam.Conn
-	actor              *actor
-	gen                uint64
-	inbound            bool
-	firstMu            sync.Mutex
-	writes             chan writeRequest
-	beforeAdmission    func()
-	afterAdmission     func()
-	beforePublication  func(*diam.Message)
-	beforeInFlightScan func() // observes drain inspection in tests; nil in use
-	ingressMu          sync.Mutex
-	ingressSequence    uint64 // guarded by ingressMu; successful admissions only
-	ingressClosed      bool
-	ingress            chan incoming
-	closed             chan struct{}
-	closeOnce          sync.Once
-	cerRequest         *diam.Message
+	execMu                sync.Mutex
+	execClosed            bool
+	appExec               *peerAppExecutor
+	overloadExec          *peerOverloadExecutor
+	handlersInFlight      atomic.Int64
+	handlerConn           *requestHandlerConn
+	coreMu                sync.Mutex
+	core                  *protocol.Core
+	coreID                protocol.Connection
+	startup               []protocol.Effect
+	held                  []heldInput // bounded by Manager.ingressQueueCap; guarded by coreMu
+	heldClosed            bool        // guarded by coreMu; prevents post-close Hold installation
+	beforeHoldInstall     func()      // test-only hook between trackConnectionWork and held install
+	beforeOverloadAddWork func()      // test-only hook before overload Manager.tryAddWork
+	replayingWorkDone     func()      // actor-only transport work token during replayHeld
+	coreEffects           []protocol.Effect
+	coreEffectSpare       []protocol.Effect
+	coreTimers            [protocol.ReceiverDisconnectTimer + 1]Timer
+	coreWrites            map[uint64]protocolWrite
+	coreTimeouts          chan protocol.Input
+	retired               atomic.Bool
+	closing               atomic.Bool // logical Closing, before DPR/DPA effects
+	terminal              atomic.Bool // committed rejection or local close, before transport completion
+	retireErr             error
+	acceptCleaned         bool // guarded by Manager.mu
+	admitted              atomic.Bool
+	ceaState              atomic.Uint32 // 0=idle, 1=publishing, 2=cancelled (mutually exclusive CEA publish vs shutdown)
+	ceaWritten            atomic.Bool   // responder CEA physically written and committed on actor
+	watchdogInterval      time.Duration
+	watchdogStream        uint
+	retireOnce            sync.Once
+	meta                  *smpeer.Metadata
+	m                     *Manager
+	requests              *diam.PendingRequests
+	c                     diam.Conn
+	actor                 *actor
+	gen                   uint64
+	inbound               bool
+	firstMu               sync.Mutex
+	writes                chan writeRequest
+	appWriteLimit         int // reserves headroom in writes for base protocol controls when > 0
+	beforeAdmission       func()
+	afterAdmission        func()
+	beforePublication     func(*diam.Message)
+	beforeInFlightScan    func() // observes drain inspection in tests; nil in use
+	ingressMu             sync.Mutex
+	ingressSequence       uint64 // guarded by ingressMu; successful admissions only
+	ingressClosed         bool
+	ingress               chan incoming
+	closed                chan struct{}
+	sealOnce              sync.Once
+	transportCloseOnce    sync.Once
+	transportAbortOnce    sync.Once
+	deadlineConn          transportDeadlineConn // owned exclusively by session.writer()
+	cerRequest            *diam.Message
 }
 
 func (m *Manager) newSession(c diam.Conn, a *actor, gen uint64, inbound bool) *session {
-	s := &session{m: m, c: c, actor: a, gen: gen, inbound: inbound, writes: make(chan writeRequest, m.cfg.Limits.Events), ingress: make(chan incoming, m.cfg.Limits.Events), closed: make(chan struct{})}
-	s.handlerSlots = make(chan struct{}, m.cfg.Limits.HandlersPerConnection)
+	writeCap := m.writeQueueCap()
+	ctrlReserve := max(16, min(writeCap, 64))
+	s := &session{
+		m:             m,
+		c:             c,
+		actor:         a,
+		gen:           gen,
+		inbound:       inbound,
+		writes:        make(chan writeRequest, writeCap+ctrlReserve),
+		appWriteLimit: writeCap,
+		ingress:       make(chan incoming, m.ingressQueueCap()),
+		closed:        make(chan struct{}),
+	}
 	s.handlerConn = &requestHandlerConn{Conn: c, s: s}
 	if err := s.initProtocol(); err != nil {
 		m.reportLocal(s, nil, "peer: protocol initialization failed; closing connection", err)
@@ -257,6 +360,9 @@ func (s *session) sendWrite(w writeRequest) error {
 		return net.ErrClosed
 	default:
 	}
+	if w.pending != nil && s.appWriteLimit > 0 && len(s.writes) >= s.appWriteLimit {
+		return ErrQueueFull
+	}
 	if w.closeAfter {
 		// A queued terminal answer must veto renewal even while its writer
 		// is stalled (RFC 6733 §§2.5, 5.3, 7.1.3).
@@ -266,7 +372,7 @@ func (s *session) sendWrite(w writeRequest) error {
 	case s.writes <- w:
 		return nil
 	default:
-		return errQueueFull
+		return ErrQueueFull
 	}
 }
 func (s *session) releaseControl(hop uint32) {
@@ -277,22 +383,55 @@ func (s *session) releaseControl(hop uint32) {
 	}
 	s.m.pendingMu.Unlock()
 }
+
+const (
+	ceaStateIdle       uint32 = 0
+	ceaStatePublishing uint32 = 1
+	ceaStateCancelled  uint32 = 2
+)
+
 func (s *session) close() {
-	s.closeWithFailover(true)
+	s.sealClose(true, false)
+	s.closeTransport(false)
 }
 func (s *session) closeObserved() {
-	s.closeWithFailover(false)
+	s.sealClose(false, false)
+	s.closeTransport(false)
 }
-func (s *session) closeWithFailover(immediate bool) {
+
+// forceCloseAsync seals all in-memory session state and pending-request
+// failover synchronously without blocking on physical transport teardown or
+// configured loggers, then aborts/closes the underlying connection asynchronously.
+func (s *session) forceCloseAsync() {
+	s.sealClose(true, true)
+	go s.closeTransport(true)
+}
+
+func (s *session) sealClose(immediate, asyncLog bool) {
 	if immediate {
 		s.abortProtocol()
 	}
-	s.closeOnce.Do(func() {
+	var (
+		droppedHeld   []heldInput
+		droppedWrites []protocolWrite
+		droppedApp    []peerAppItem
+	)
+	s.sealOnce.Do(func() {
 		s.coreMu.Lock()
 		for i, timer := range s.coreTimers {
 			if timer != nil {
 				timer.Stop()
 				s.coreTimers[i] = nil
+			}
+		}
+		s.heldClosed = true
+		droppedHeld = s.held
+		s.held = nil
+		for tok, pw := range s.coreWrites {
+			if pw.fatalReply != nil {
+				droppedWrites = append(droppedWrites, pw)
+				pw.fatalReply = nil
+				s.coreWrites[tok] = pw
 			}
 		}
 		s.coreMu.Unlock()
@@ -303,12 +442,51 @@ func (s *session) closeWithFailover(immediate bool) {
 		s.ingressClosed = true
 		close(s.closed)
 		s.ingressMu.Unlock()
+		// Close executors and release all WaitGroup/work-tracker accounting
+		// purely in-memory under sealOnce, deferring potentially blocking
+		// diagnostic logging until after sealOnce completes.
+		droppedApp = s.closeExecutors()
 		s.m.pendingMu.Lock()
+		if s.requests != nil {
+			for hop := range s.m.controls[s] {
+				s.requests.ReleaseControlHopByHop(hop)
+			}
+		}
 		delete(s.m.controls, s)
 		s.m.pendingMu.Unlock()
-		if immediate {
-			s.m.failoverSession(s)
+	})
+	releaseHeldInputs(droppedHeld)
+	for i := range droppedWrites {
+		droppedWrites[i].fatalReply.complete()
+	}
+	if len(droppedApp) > 0 {
+		logDropped := func() {
+			for _, item := range droppedApp {
+				s.m.logFailure(s, item.msg, "", slog.LevelWarn, "peer: request handler dropped; connection closed", net.ErrClosed)
+			}
 		}
+		if asyncLog {
+			go logDropped()
+		} else {
+			logDropped()
+		}
+	}
+	if immediate {
+		s.m.failoverSession(s)
+	}
+}
+
+func (s *session) closeTransport(abort bool) {
+	if s.c == nil {
+		return
+	}
+	if abort {
+		s.transportAbortOnce.Do(func() {
+			abortConnection(s.c)
+		})
+		return
+	}
+	s.transportCloseOnce.Do(func() {
 		s.c.Close()
 	})
 }
@@ -348,13 +526,25 @@ func (s *session) writeOne(w writeRequest) bool {
 		return true
 	}
 	if w.pending != nil {
+		if w.ctx != nil && w.ctx.Err() != nil {
+			s.m.releaseAttempt(s, w.pending)
+			s.m.complete(w.pending, nil, w.ctx.Err())
+			return false
+		}
+		if !w.deadline.IsZero() && !time.Now().Before(w.deadline) {
+			s.m.failoverUnsentAttempt(s, w.pending, &diam.WriteError{Stage: diam.WriteQueue, Delivery: diam.NotSent, Err: os.ErrDeadlineExceeded})
+			return false
+		}
 		s.m.pendingMu.Lock()
 		if w.pending.done || w.pending.current != s || s.isRetired() || s.closing.Load() {
 			s.m.pendingMu.Unlock()
 			return false
 		}
-		attempt := w.pending.entries[s]
-		attempt.writing = true
+		attempt, ok := w.pending.entries[s]
+		if !ok {
+			s.m.pendingMu.Unlock()
+			return false
+		}
 		if s.requests != nil {
 			attempt.write = s.requests.PrepareWrite(w.msg.Header)
 		}
@@ -389,30 +579,135 @@ func (s *session) writeOne(w writeRequest) bool {
 		}
 		return true
 	}
+	if w.pending != nil {
+		if w.ctx != nil && w.ctx.Err() != nil {
+			s.m.releaseAttempt(s, w.pending)
+			s.m.complete(w.pending, nil, w.ctx.Err())
+			return false
+		}
+		if !w.deadline.IsZero() && !time.Now().Before(w.deadline) {
+			s.m.failoverUnsentAttempt(s, w.pending, &diam.WriteError{Stage: diam.WriteQueue, Delivery: diam.NotSent, Err: os.ErrDeadlineExceeded})
+			return false
+		}
+		// Mark attempt.writing only immediately before physical publication so
+		// requests removed while still queued never set T on first transmission.
+		s.m.pendingMu.Lock()
+		if w.pending.done || w.pending.current != s || s.isRetired() || s.closing.Load() {
+			s.m.pendingMu.Unlock()
+			return false
+		}
+		attempt, ok := w.pending.entries[s]
+		if !ok {
+			s.m.pendingMu.Unlock()
+			return false
+		}
+		attempt.writing = true
+		w.pending.entries[s] = attempt
+		s.m.pendingMu.Unlock()
+	}
 	writeCloseGuard := deferWriteClose(s.c)
 	defer writeCloseGuard.Release()
-	n, err := w.msg.WriteTo(s.c)
-	if err == nil && w.required && n != int64(w.msg.Len()) {
+	var (
+		n   int64
+		err error
+	)
+	if w.pending != nil {
+		writeCtx := w.ctx
+		if writeCtx == nil {
+			writeCtx = context.Background()
+		}
+		if !w.deadline.IsZero() {
+			s.deadlineConn.Conn = s.c
+			s.deadlineConn.deadline = w.deadline
+			n, err = w.msg.WriteToContext(writeCtx, &s.deadlineConn)
+			s.deadlineConn.deadline = time.Time{}
+		} else if w.ctx != nil && w.ctx.Done() != nil {
+			n, err = w.msg.WriteToContext(w.ctx, s.c)
+		} else {
+			n, err = w.msg.WriteTo(s.c)
+		}
+	} else {
+		n, err = w.msg.WriteTo(s.c)
+	}
+	if err == nil && n != int64(w.msg.Len()) {
 		err = io.ErrShortWrite
+	}
+	if err == nil {
+		if w.pending != nil {
+			s.m.markSent(w.pending)
+		}
+		if w.closeAfter {
+			s.close()
+			return true
+		}
+		return false
 	}
 	if !w.required && (errors.Is(err, diam.ErrConnectionClosing) || errors.Is(err, diam.ErrRequestCompleted)) {
 		// Closing and logical completion already dispose of this unsent leg.
 		// Rejection at the native gate must not close other pending work.
 		return false
 	}
-	if err != nil {
-		s.m.reportLocal(s, w.msg, "peer: write failed; closing connection", err)
-		s.close()
-		if w.reply != nil {
-			w.replyDelivery.replyFailed(s.m, w.reply)
+	if !w.required && isMessageLocalWriteError(err, s.c) {
+		if w.pending != nil {
+			s.m.markUnsent(s, w.pending)
+			if w.ctx != nil && w.ctx.Err() != nil {
+				s.m.releaseAttempt(s, w.pending)
+				s.m.complete(w.pending, nil, w.ctx.Err())
+				return false
+			}
+			s.m.logFailure(s, w.msg, "", slog.LevelWarn, "peer: message-local write rejected; keeping connection open", err)
+			s.m.failoverUnsentAttempt(s, w.pending, err)
 		}
-		return true
+		return false
 	}
-	if w.closeAfter {
-		s.close()
-		return true
+	if w.pending != nil {
+		var we *diam.WriteError
+		if errors.As(err, &we) && we.Delivery == diam.NotSent {
+			// Delivery == NotSent proves zero bytes reached the transport even
+			// though the error is connection-fatal; record unsent before logging
+			// so concurrent SUSPECT/retirement failover keeps T clear if no
+			// prior leg transmitted (RFC 6733 §3).
+			s.m.markUnsent(s, w.pending)
+			s.m.reportLocal(s, w.msg, "peer: write failed; closing connection", err)
+			if w.ctx != nil && w.ctx.Err() != nil {
+				s.m.releaseAttempt(s, w.pending)
+				s.m.complete(w.pending, nil, w.ctx.Err())
+			} else {
+				s.m.failoverUnsentAttempt(s, w.pending, err)
+			}
+			s.close()
+			return true
+		}
+		s.m.markSent(w.pending)
 	}
-	return false
+	s.m.reportLocal(s, w.msg, "peer: write failed; closing connection", err)
+	s.close()
+	if w.reply != nil {
+		w.replyDelivery.replyFailed(s.m, w.reply)
+	}
+	return true
+}
+
+// isMessageLocalWriteError reports whether err is a typed WriteError proving
+// zero bytes were handed to the transport while the underlying connection
+// remains open and usable (for example EMSGSIZE, ErrInvalidStream, gate timeout,
+// caller cancellation, or confirmed zero-byte SCTP timeout under
+// SCTPWriteTimeoutKeep).
+func isMessageLocalWriteError(err error, c diam.Conn) bool {
+	if err == nil {
+		return false
+	}
+	var we *diam.WriteError
+	if !errors.As(err, &we) || we.Delivery != diam.NotSent {
+		return false
+	}
+	if c != nil && c.Closed() {
+		return false
+	}
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, diam.ErrConnectionRetired) {
+		return false
+	}
+	return true
 }
 
 func (s *session) watch() {

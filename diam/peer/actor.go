@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/watchdog"
 	"github.com/gomaja/go-diameter/diam/sm"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
@@ -30,6 +32,7 @@ type event struct {
 	msg             *diam.Message
 	meta            *smpeer.Metadata
 	gen, token      uint64
+	endpointIdx     int
 	err             error
 	cause           sm.DisconnectCause
 	discovery       *discoveryCommand
@@ -50,39 +53,199 @@ const (
 	reconnectTimeout psmEvent = "reconnect-timeout"
 )
 
-type actor struct {
-	discovery     atomic.Pointer[discoveryState]
-	retiring      atomic.Bool
-	ready         *discoveryReady
-	leaseTimer    Timer
-	leaseStop     chan struct{}
-	dialCancel    context.CancelFunc
-	controlOnce   sync.Once
-	control       chan retirementCommand
-	delivery      *protocolDelivery
-	m             *Manager
-	cfg           PeerConfig
-	events        chan event
-	done          chan struct{}
-	state         PeerState
-	i, r          *session
-	pendingGen    uint64
-	nextGen       uint64
-	token         uint64
-	timer         Timer
-	meta          *smpeer.Metadata
-	active        *session
-	closeCause    sm.DisconnectCause
-	snapshotValue atomic.Value
-	activeSession atomic.Pointer[session]
+type actorRoutingState struct {
+	eligible    bool
+	gen         uint64
+	remoteRelay bool
+	remoteApps  map[uint32]struct{}
+}
 
-	tcTimer           Timer
-	tcToken           uint64
-	everOpen          bool
-	dialing           bool
-	ownStop           bool
-	suppressReconnect bool
-	failures          int
+type actor struct {
+	discovery         atomic.Pointer[discoveryState]
+	retiring          atomic.Bool
+	ready             *discoveryReady
+	leaseTimer        Timer
+	leaseStop         chan struct{}
+	dialCancel        context.CancelFunc
+	controlOnce       sync.Once
+	control           chan retirementCommand
+	stopCh            chan struct{}
+	stopOnce          sync.Once
+	stopCause         atomic.Uint32
+	forceCh           chan struct{}
+	forceOnce         sync.Once
+	stopSessionMu     sync.Mutex
+	stopSessions      []*session
+	stopSessionNotify chan struct{}
+	delivery          *protocolDelivery
+	m                 *Manager
+	cfg               PeerConfig
+	events            chan event
+	done              chan struct{}
+	state             PeerState
+	i, r              *session
+	pendingGen        uint64
+	nextGen           uint64
+	token             uint64
+	timer             Timer
+	meta              *smpeer.Metadata
+	active            *session
+	closeCause        sm.DisconnectCause
+	snapshotValue     atomic.Value
+	activeSession     atomic.Pointer[session]
+	routing           atomic.Pointer[actorRoutingState]
+	pendingCount      int // guarded by Manager.pendingMu
+
+	endpointIndex      int
+	activeDialIndex    int
+	hasActiveDialIndex bool
+
+	tcTimer                 Timer
+	tcToken                 uint64
+	everOpen                bool
+	dialing                 bool
+	ownStop                 bool
+	suppressReconnect       bool
+	deferRoutingPublish     bool
+	pendingStop             bool
+	pendingStopCause        sm.DisconnectCause
+	pendingStopSession      *session
+	pendingStopSessionCause sm.DisconnectCause
+	failures                int
+}
+
+func (a *actor) ensureControls() {
+	a.controlOnce.Do(func() {
+		a.control = make(chan retirementCommand, 1)
+		a.stopCh = make(chan struct{})
+		a.forceCh = make(chan struct{})
+		a.stopSessionNotify = make(chan struct{}, 1)
+	})
+}
+
+func (a *actor) requestStop(cause sm.DisconnectCause) {
+	a.ensureControls()
+	a.stopOnce.Do(func() {
+		a.stopCause.Store(uint32(cause))
+		close(a.stopCh)
+	})
+}
+
+func (a *actor) requestForceClose() {
+	a.ensureControls()
+	a.forceOnce.Do(func() {
+		close(a.forceCh)
+	})
+}
+
+func (a *actor) requestStopSession(s *session) {
+	if s == nil {
+		return
+	}
+	a.ensureControls()
+	a.stopSessionMu.Lock()
+	a.stopSessions = append(a.stopSessions, s)
+	a.stopSessionMu.Unlock()
+	select {
+	case a.stopSessionNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (a *actor) drainStopSessions() []*session {
+	a.stopSessionMu.Lock()
+	if len(a.stopSessions) == 0 {
+		a.stopSessionMu.Unlock()
+		return nil
+	}
+	sessions := a.stopSessions
+	a.stopSessions = nil
+	a.stopSessionMu.Unlock()
+	return sessions
+}
+
+func (a *actor) connectTimeout() time.Duration {
+	if a.cfg.ConnectTimeout > 0 {
+		return a.cfg.ConnectTimeout
+	}
+	return a.m.cfg.Timers.Connect
+}
+
+func (a *actor) cerTimeout() time.Duration {
+	if a.cfg.CERTimeout > 0 {
+		return a.cfg.CERTimeout
+	}
+	return a.m.cfg.Timers.CER
+}
+
+func (a *actor) closingTimeout() time.Duration {
+	if a.cfg.ClosingTimeout > 0 {
+		return a.cfg.ClosingTimeout
+	}
+	return a.m.cfg.Timers.Closing
+}
+
+func (a *actor) watchdogTwInit() time.Duration {
+	if a.cfg.Watchdog != nil && a.cfg.Watchdog.Interval > 0 {
+		return a.cfg.Watchdog.Interval
+	}
+	return a.m.cfg.Timers.TwInit
+}
+
+func (a *actor) watchdogStream() uint {
+	if a.cfg.Watchdog != nil {
+		return a.cfg.Watchdog.Stream
+	}
+	return 0
+}
+
+func isMultistreamConn(c diam.Conn) bool {
+	if c == nil {
+		return false
+	}
+	raw := c.Connection()
+	for raw != nil {
+		if _, ok := raw.(diam.MultistreamConn); ok {
+			return true
+		}
+		u, ok := raw.(interface{ NetConn() net.Conn })
+		if !ok {
+			return false
+		}
+		raw = u.NetConn()
+	}
+	return false
+}
+
+func (a *actor) validateWatchdogStream(c diam.Conn) error {
+	stream := a.watchdogStream()
+	if stream > math.MaxUint16 {
+		return fmt.Errorf("peer: watchdog stream %d exceeds uint16 range: %w", stream, diam.ErrInvalidStream)
+	}
+	if c == nil || stream == 0 {
+		return nil
+	}
+	var out uint16
+	if ms, ok := diam.ConnAs[interface{ OutboundStreams() uint16 }](c); ok {
+		out = ms.OutboundStreams()
+	}
+	if out > 0 {
+		if stream >= uint(out) {
+			return fmt.Errorf("peer: watchdog stream %d out of range for %d negotiated SCTP outbound streams: %w", stream, out, diam.ErrInvalidStream)
+		}
+		return nil
+	}
+	if isMultistreamConn(c) {
+		return fmt.Errorf("peer: negotiated SCTP outbound stream count unavailable for watchdog stream %d (RFC 6458 §8.2.1; RFC 9260 §6.5): %w", stream, diam.ErrInvalidStream)
+	}
+	return nil
+}
+
+func (a *actor) advanceFailedDialEndpoint() {
+	if a.hasActiveDialIndex && len(a.cfg.Endpoints) > 0 {
+		a.endpointIndex = (a.activeDialIndex + 1) % len(a.cfg.Endpoints)
+	}
+	a.hasActiveDialIndex = false
 }
 
 func (a *actor) snapshot() PeerSnapshot {
@@ -117,7 +280,9 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		gen = a.pendingGen
 	}
 	p := PeerSnapshot{Host: a.cfg.Host, State: a.state, Generation: gen, Watchdog: health}
-	p.Eligible = (a.state == IOpen || a.state == ROpen) && health == WatchdogOkay && a.leaseLive() && !a.ownStop
+	publishedActive := a.active != nil && (!a.active.inbound || (a.active.ceaWritten.Load() && !a.deferRoutingPublish))
+	readyActive := publishedActive && !a.active.terminal.Load()
+	p.Eligible = (a.state == IOpen || a.state == ROpen) && readyActive && health == WatchdogOkay && a.leaseLive() && !a.ownStop
 	if d := a.discovery.Load(); d != nil {
 		p.Dynamic = true
 		p.ExpiresAt = d.expires
@@ -126,8 +291,24 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		p.Realm = a.meta.OriginRealm
 		p.Applications = append([]uint32(nil), a.meta.Applications...)
 	}
+	rs := &actorRoutingState{eligible: p.Eligible, gen: gen}
+	if p.Eligible && len(p.Applications) > 0 {
+		apps := make(map[uint32]struct{}, len(p.Applications))
+		for _, id := range p.Applications {
+			if id == 0xffffffff {
+				rs.remoteRelay = true
+			}
+			apps[id] = struct{}{}
+		}
+		rs.remoteApps = apps
+	}
+	a.routing.Store(rs)
 	a.snapshotValue.Store(p)
-	a.activeSession.Store(a.active)
+	if publishedActive {
+		a.activeSession.Store(a.active)
+	} else {
+		a.activeSession.Store(nil)
+	}
 	if p.Eligible && p.Dynamic {
 		a.publishDiscoveryRoutes()
 		a.signalReady(nil)
@@ -135,7 +316,9 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		a.signalReady(err)
 	}
 	if err != nil || !hasPrev || prev.State != a.state || a.state == IOpen || a.state == ROpen || a.state == Closed {
-		a.m.notify(PeerEvent{Peer: p, Reason: err})
+		eventPeer := p
+		eventPeer.Applications = append([]uint32(nil), p.Applications...)
+		a.m.notify(PeerEvent{Peer: eventPeer, Reason: err})
 	}
 }
 func (a *actor) notify(err error) { a.m.notify(PeerEvent{Peer: a.snapshot(), Reason: err}) }
@@ -146,7 +329,11 @@ func (a *actor) post(e event) {
 	}
 }
 func (a *actor) run() {
-	control := a.retirementMailbox()
+	a.ensureControls()
+	control := a.control
+	stopCh := a.stopCh
+	forceCh := a.forceCh
+	stopSessionNotify := a.stopSessionNotify
 	leaseStop := a.leaseStop
 	defer a.m.wg.Done()
 	defer close(a.done)
@@ -156,10 +343,30 @@ func (a *actor) run() {
 		select {
 		case cmd := <-control:
 			a.retireResponder(cmd)
+		case <-forceCh:
+			a.forceShutdown()
+			forceCh = nil
+		case <-stopCh:
+			a.handleEvent(event{kind: stop, cause: sm.DisconnectCause(a.stopCause.Load())})
+			stopCh = nil
+		case <-stopSessionNotify:
+			for _, s := range a.drainStopSessions() {
+				a.handleStopSession(s, sm.DisconnectRebooting)
+			}
 		default:
 			select {
 			case cmd := <-control:
 				a.retireResponder(cmd)
+			case <-forceCh:
+				a.forceShutdown()
+				forceCh = nil
+			case <-stopCh:
+				a.handleEvent(event{kind: stop, cause: sm.DisconnectCause(a.stopCause.Load())})
+				stopCh = nil
+			case <-stopSessionNotify:
+				for _, s := range a.drainStopSessions() {
+					a.handleStopSession(s, sm.DisconnectRebooting)
+				}
 			case <-leaseStop:
 				a.handleEvent(event{kind: discoveryStop})
 				leaseStop = nil
@@ -177,14 +384,106 @@ func (a *actor) run() {
 			a.signalReady(ErrLeaseExpired)
 			a.stopTimer()
 			a.stopReconnect()
+			forced := a.m.forced.Load()
 			if a.i != nil {
-				a.i.close()
+				if forced {
+					a.i.forceCloseAsync()
+				} else {
+					a.i.close()
+				}
 			}
 			if a.r != nil {
-				a.r.close()
+				if forced {
+					a.r.forceCloseAsync()
+				} else {
+					a.r.close()
+				}
 			}
 			return
 		}
+	}
+}
+
+func (a *actor) forceShutdown() {
+	a.ownStop = true
+	a.pendingStop = false
+	a.pendingStopSession = nil
+	a.retiring.Store(true)
+	if a.dialCancel != nil {
+		a.dialCancel()
+	}
+	a.stopTimer()
+	a.stopReconnect()
+	if a.i != nil {
+		a.i.forceCloseAsync()
+		a.i = nil
+	}
+	if a.r != nil {
+		a.r.forceCloseAsync()
+		a.r = nil
+	}
+	a.active = nil
+	a.meta = nil
+	if a.state != Closed {
+		a.setState(Closed, errors.New("peer: shutdown forced"))
+	}
+}
+
+// handleStopSession gracefully disconnects only the targeted bound responder
+// session without retiring the actor or disrupting an unrelated initiator or
+// replacement session on that peer.
+func (a *actor) handleStopSession(s *session, cause sm.DisconnectCause) {
+	if s == nil {
+		return
+	}
+	if s != a.r && s != a.active {
+		s.close()
+		return
+	}
+	if s == a.active && a.state == Closing {
+		// Already disconnecting gracefully; remain idempotent without
+		// interrupting the active DPR/DPA exchange.
+		return
+	}
+	d := newProtocolDelivery()
+	a.delivery = d
+	switch {
+	case s == a.active && a.state == ROpen:
+		if !s.ceaWritten.Load() {
+			if !s.ceaState.CompareAndSwap(ceaStateIdle, ceaStateCancelled) {
+				// Writer already claimed ceaStatePublishing: CEA may already be
+				// on the wire; defer graceful DPR until WrittenStage commits
+				// without overwriting any pending manager-level shutdown cause.
+				a.pendingStopSession = s
+				a.pendingStopSessionCause = cause
+				return
+			}
+			s.close()
+			a.r = nil
+			a.active = nil
+			a.meta = nil
+			reason := errors.New("peer: listener shutdown during handshake")
+			a.setState(Closed, reason)
+			a.lostConnection(reason)
+		} else {
+			a.closeCause = cause
+			a.step(stop, s, nil)
+		}
+	case s == a.r:
+		s.close()
+		a.r = nil
+		a.step(rDisc, s, nil)
+	default:
+		s.close()
+	}
+	a.delivery = nil
+	d.finish()
+	if d.hasPendingDelivery() {
+		a.m.wg.Add(1)
+		go func() {
+			defer a.m.wg.Done()
+			d.deliver(a.m)
+		}()
 	}
 }
 
@@ -200,7 +499,7 @@ func (a *actor) handleEvent(e event) {
 	a.handle(e)
 	a.delivery = nil
 	d.finish()
-	if e.delivery == nil {
+	if e.delivery == nil && d.hasPendingDelivery() {
 		a.m.wg.Add(1)
 		s, msg := e.s, e.msg
 		go func() {
@@ -208,6 +507,8 @@ func (a *actor) handleEvent(e event) {
 			d.deliver(a.m)
 			if d.request {
 				s.dispatchRequest(msg)
+			} else if d.drainReject {
+				s.enqueueOverloadRejection(msg)
 			}
 		}()
 	}
@@ -242,7 +543,12 @@ func (a *actor) failWithLog(level slog.Level, text string, err error) {
 		s = a.r
 	}
 	a.m.logFailure(s, nil, string(a.cfg.Host), level, text, fmt.Errorf("peer: closing connection: %w", err))
+	if a.state == WaitConnAck || a.state == WaitConnAckElect || a.state == WaitICEA || a.state == WaitReturns {
+		a.advanceFailedDialEndpoint()
+	}
 	a.stopTimer()
+	a.pendingStop = false
+	a.pendingStopSession = nil
 	if a.i != nil {
 		a.i.close()
 		a.i = nil
@@ -332,7 +638,7 @@ func (a *actor) handle(e event) {
 	}
 }
 func (a *actor) startDial() {
-	if a.dialing || !a.leaseLive() || a.ownStop {
+	if a.dialing || !a.leaseLive() || a.ownStop || len(a.cfg.Endpoints) == 0 {
 		return
 	}
 	a.dialing = true
@@ -340,10 +646,22 @@ func (a *actor) startDial() {
 	gen := a.nextGen
 	a.pendingGen = gen
 	endpoints := a.cfg.Endpoints
+	startIdx := a.endpointIndex % len(endpoints)
+	a.activeDialIndex = startIdx
+	a.hasActiveDialIndex = true
+	perEndpoint := a.connectTimeout()
+	aggregate := perEndpoint * time.Duration(len(endpoints))
+	// When cycling through multiple endpoints, allow small scheduling/cleanup
+	// headroom on the aggregate context and actor timer so the final endpoint
+	// receives its full per-endpoint budget.
+	actorBudget := aggregate
+	if len(endpoints) > 1 {
+		actorBudget += min(perEndpoint/2, 250*time.Millisecond)
+	}
 	m := a.m
-	ctx, cancel := context.WithTimeout(m.startContext(), m.cfg.Timers.Connect)
+	ctx, cancel := context.WithTimeout(m.startContext(), actorBudget)
 	a.dialCancel = cancel
-	a.arm(m.cfg.Timers.Connect)
+	a.arm(actorBudget)
 	// Publish Wait-Conn-Ack with the attempt's generation before launching the
 	// dial goroutine so Peers() and OnPeerEvent observe the attempt in order.
 	a.setState(WaitConnAck, nil)
@@ -352,25 +670,28 @@ func (a *actor) startDial() {
 		defer m.wg.Done()
 		defer cancel()
 		var lastErr error
-		for _, e := range endpoints {
+		for offset := range len(endpoints) {
 			if err := ctx.Err(); err != nil {
-				lastErr = err
+				lastErr = errors.Join(lastErr, err)
 				break
 			}
-			if s, err := m.dialEndpoint(ctx, e, a, gen); err == nil {
-				a.finishDial(ctx, s, gen)
+			idx := (startIdx + offset) % len(endpoints)
+			epCtx, epCancel := context.WithTimeout(ctx, perEndpoint)
+			s, err := m.dialEndpoint(epCtx, endpoints[idx], a, gen)
+			epCancel()
+			if err == nil {
+				a.finishDial(ctx, s, gen, idx)
 				return
-			} else {
-				lastErr = errors.Join(lastErr, err)
 			}
+			lastErr = errors.Join(lastErr, err)
 		}
-		a.post(event{kind: dialDone, gen: gen, err: lastErr})
+		a.post(event{kind: dialDone, gen: gen, err: lastErr, endpointIdx: (startIdx + 1) % len(endpoints)})
 	}()
 }
 
 // finishDial transfers a successful dial to the actor, or closes it if its
 // authorization ended before delivery.
-func (a *actor) finishDial(ctx context.Context, s *session, gen uint64) {
+func (a *actor) finishDial(ctx context.Context, s *session, gen uint64, endpointIdx int) {
 	err := ctx.Err()
 	if !a.leaseLive() {
 		err = ErrLeaseExpired
@@ -379,11 +700,11 @@ func (a *actor) finishDial(ctx context.Context, s *session, gen uint64) {
 		s.close()
 		// Completion owns the pending generation even when the successful
 		// transport became unusable before the actor could receive it.
-		a.post(event{kind: dialDone, gen: gen, err: err})
+		a.post(event{kind: dialDone, gen: gen, err: err, endpointIdx: endpointIdx + 1})
 		return
 	}
 	select {
-	case a.events <- event{kind: dialDone, s: s, gen: gen}:
+	case a.events <- event{kind: dialDone, s: s, gen: gen, endpointIdx: endpointIdx}:
 	case <-a.done:
 		s.close()
 	}
@@ -395,7 +716,20 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 		network = "tcp"
 	}
 	ready := make(chan *session, 1)
-	srv := &diam.Server{SCTPPartialReliability: e.SCTPPartialReliability, Network: network, Addr: e.Address, Handler: m, Dict: m.cfg.Settings.Dict, WriteTimeout: m.cfg.Timers.Closing, Logger: m.cfg.Logger, OnNewConnection: func(c diam.Conn) { ready <- m.newSession(c, a, gen, false) }}
+	srv := &diam.Server{
+		SCTPPartialReliability: e.SCTPPartialReliability,
+		SCTPConfig:             cloneSCTPConfig(m.cfg.SCTPConfig),
+		SCTPWriteTimeoutPolicy: m.cfg.SCTPWriteTimeoutPolicy,
+		DecodeLimits:           m.cfg.DecodeLimits,
+		MaxConcurrentHandlers:  m.cfg.Limits.MaxConcurrentHandlers,
+		Network:                network,
+		Addr:                   e.Address,
+		Handler:                m,
+		Dict:                   m.cfg.Settings.Dict,
+		WriteTimeout:           m.cfg.Timers.Write,
+		Logger:                 m.cfg.Logger,
+		OnNewConnection:        func(c diam.Conn) { ready <- m.newSession(c, a, gen, false) },
+	}
 	var c diam.Conn
 	var err error
 	if m.cfg.Dial != nil {
@@ -458,6 +792,10 @@ func (a *actor) onDial(e event) {
 		return
 	}
 	if e.err != nil {
+		if len(a.cfg.Endpoints) > 0 {
+			a.endpointIndex = e.endpointIdx % len(a.cfg.Endpoints)
+		}
+		a.hasActiveDialIndex = false
 		if a.state == WaitConnAck {
 			a.failLocal("dial", e.err)
 		} else {
@@ -469,7 +807,10 @@ func (a *actor) onDial(e event) {
 		}
 		return
 	}
+	a.activeDialIndex = e.endpointIdx
+	a.hasActiveDialIndex = true
 	if e.s.c.Closed() || e.s.protocolSnapshot().Phase() >= protocol.Closed {
+		a.advanceFailedDialEndpoint()
 		a.failLocal("send CER", net.ErrClosed)
 		return
 	}
@@ -499,6 +840,11 @@ func (a *actor) onCER(e event) {
 		a.signalReady(err)
 		a.m.report(e.s, e.msg, err)
 		e.s.applyProtocol(protocol.Input{Kind: protocol.RejectCandidate, Token: e.s.protocolSnapshot().Candidate(), ResultCode: diam.UnknownPeer, Message: e.msg}, a.delivery)
+		return
+	}
+	if err := a.validateWatchdogStream(e.s.c); err != nil {
+		a.m.reportLocal(e.s, e.msg, "peer: invalid watchdog stream; rejecting CER", err)
+		e.s.applyProtocol(protocol.Input{Kind: protocol.RejectCandidate, Token: e.s.protocolSnapshot().Candidate(), ResultCode: diam.UnableToComply, Message: e.msg}, a.delivery)
 		return
 	}
 	if a.state != Closed && a.state != WaitConnAck && a.state != WaitICEA && a.state != WaitConnAckElect && a.state != WaitReturns && a.state != IOpen && a.state != ROpen {
@@ -566,6 +912,9 @@ func (a *actor) onGone(s *session) {
 		old := a.state
 		wasActive := s == a.active
 		a.i = nil
+		if old == WaitICEA || old == WaitReturns {
+			a.advanceFailedDialEndpoint()
+		}
 		a.step(iDisc, s, nil)
 		if a.state == Closed && (wasActive || old == WaitICEA) {
 			a.lostConnection(errors.New("peer: initiator transport closed"))
@@ -573,6 +922,9 @@ func (a *actor) onGone(s *session) {
 		return
 	}
 	if s == a.r {
+		if a.pendingStopSession == s {
+			a.pendingStopSession = nil
+		}
 		wasActive := s == a.active
 		a.r = nil
 		a.step(rDisc, s, nil)
@@ -592,10 +944,20 @@ func (a *actor) stop(cause sm.DisconnectCause) {
 	if a.state == Closed {
 		return
 	}
-	if a.state == IOpen || a.state == ROpen {
+	if (a.state == IOpen || a.state == ROpen) && (a.active == nil || !a.active.inbound || a.active.ceaWritten.Load()) {
 		a.closeCause = cause
 		a.step(stop, a.active, nil)
 		return
+	}
+	if a.state == ROpen && a.active != nil && a.active.inbound {
+		if !a.active.ceaState.CompareAndSwap(ceaStateIdle, ceaStateCancelled) {
+			// Writer already claimed ceaStatePublishing: the peer may already
+			// have received 2001 CEA. Defer DPR with manager shutdown cause
+			// until WrittenStage transitions the core from SendingCEA to Open.
+			a.pendingStop = true
+			a.pendingStopCause = cause
+			return
+		}
 	}
 	if a.state == Closing {
 		return
@@ -671,6 +1033,9 @@ func (a *actor) step(ev psmEvent, s *session, msg *diam.Message) {
 			// The surviving initiator retains its core CER deadline.
 		}
 	case timeout:
+		if old == WaitConnAck || old == WaitConnAckElect || old == WaitICEA || old == WaitReturns {
+			a.advanceFailedDialEndpoint()
+		}
 		connection := a.active
 		if connection == nil {
 			connection = a.i
@@ -699,22 +1064,35 @@ func (a *actor) step(ev psmEvent, s *session, msg *diam.Message) {
 		a.stopTimer()
 		s.close()
 		a.active, a.meta = nil, nil
-
-	}
-	if a.active != nil && a.active.inbound && (a.state == ROpen) && !a.active.isRetired() {
-		a.active.admitted.Store(true)
-	}
-	if old != IOpen && old != ROpen && (a.state == IOpen || a.state == ROpen) {
-		a.stopReconnect()
-		if a.active != nil {
-			a.syncProtocol(a.active, protocol.Input{Kind: protocol.ReleaseAdmission})
-		}
-		a.everOpen = true
-		if a.state == Closed {
+		if !a.ownStop && !a.m.isClosing() {
+			reason := errors.New("peer: disconnected")
+			if a.everOpen && a.publishedWatchdog() != WatchdogDown {
+				a.lostConnection(reason)
+			} else {
+				a.publish(nil)
+				a.lostConnection(reason)
+			}
 			return
 		}
+
 	}
-	a.publish(nil)
+	pendingCEA := a.active != nil && a.active.inbound && a.state == ROpen && !a.active.ceaWritten.Load()
+	if !pendingCEA {
+		if a.active != nil && a.active.inbound && (a.state == ROpen) && !a.active.isRetired() {
+			a.active.admitted.Store(true)
+		}
+		if old != IOpen && old != ROpen && (a.state == IOpen || a.state == ROpen) {
+			a.stopReconnect()
+			if a.active != nil {
+				a.syncProtocol(a.active, protocol.Input{Kind: protocol.ReleaseAdmission})
+			}
+			a.everOpen = true
+			if a.state == Closed {
+				return
+			}
+		}
+		a.publish(nil)
+	}
 }
 func (a *actor) sendCEA(s *session) bool {
 	if s == nil {
@@ -729,7 +1107,21 @@ func (a *actor) sendCEA(s *session) bool {
 		a.failLocal("send CEA", errors.New("missing CER"))
 		return false
 	}
-	s.applyProtocol(protocol.Input{Kind: protocol.Activate, Token: candidate, Message: s.cerRequest, Recovery: a.publishedWatchdog() == WatchdogDown}, a.delivery)
+	s.watchdogInterval = a.watchdogTwInit()
+	s.watchdogStream = a.watchdogStream()
+	s.applyProtocol(protocol.Input{
+		Kind:                protocol.Activate,
+		Token:               candidate,
+		Message:             s.cerRequest,
+		Recovery:            a.publishedWatchdog() == WatchdogDown,
+		SetWatchdog:         true,
+		Watchdog:            true,
+		WatchdogInterval:    max(s.watchdogInterval, watchdog.MinimumTw),
+		SetHandshakeTimeout: true,
+		HandshakeTimeout:    a.cerTimeout(),
+		SetClosingTimeout:   true,
+		ClosingTimeout:      a.closingTimeout(),
+	}, a.delivery)
 	return !s.c.Closed() && !s.isRetired()
 }
 
@@ -741,6 +1133,10 @@ func (a *actor) openInitiator(s *session) {
 	}
 	old := a.state
 	a.state = row.next
+	if a.hasActiveDialIndex && len(a.cfg.Endpoints) > 0 {
+		a.endpointIndex = a.activeDialIndex % len(a.cfg.Endpoints)
+	}
+	a.hasActiveDialIndex = false
 	a.stopTimer()
 	a.stopReconnect()
 	if old == WaitReturns && a.r != nil {

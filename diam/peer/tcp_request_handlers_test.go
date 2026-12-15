@@ -293,17 +293,16 @@ func TestManagerRequestHandlersTCPConcurrency(t *testing.T) {
 				h.write(t, requestHandlerRequest(h, uint32(800+i)))
 			}
 		}
-		admitted := int64(limit + 1)
-		if concurrent {
-			admitted = int64(count)
-		}
-		requestHandlerAwaitAdmission(t, h, admitted)
-		// Sequential dispatch blocks on the first waiting callback. Concurrent
-		// Server dispatch stops reading when all eight callbacks are waiting.
+		requestHandlerAwaitAdmission(t, h, int64(count))
+		// Saturated application handlers must NOT starve protocol controls or
+		// matched outbound Send answers regardless of Server.MaxConcurrentHandlers.
 		dwr := contractBase(h.dict, diam.DeviceWatchdog, true)
 		dwr.Header.HopByHopID = 900
 		h.write(t, dwr)
-		requestHandlerSilence(t, h)
+		dwa := h.read(t)
+		if dwa.Header.CommandCode != diam.DeviceWatchdog || dwa.Header.HopByHopID != dwr.Header.HopByHopID || contractCode(t, dwa) != diam.Success {
+			t.Fatalf("watchdog answer while saturated=%+v", dwa)
+		}
 		select {
 		case id := <-started:
 			t.Fatalf("request %d exceeded the %d-handler bound", id, limit)
@@ -316,16 +315,8 @@ func TestManagerRequestHandlersTCPConcurrency(t *testing.T) {
 			}
 		}
 		seen := make(map[uint32]bool, count)
-		watchdog := false
-		for range count + 1 {
+		for range count {
 			answer := h.read(t)
-			if answer.Header.CommandCode == diam.DeviceWatchdog {
-				if watchdog || answer.Header.HopByHopID != dwr.Header.HopByHopID || contractCode(t, answer) != diam.Success {
-					t.Fatalf("watchdog answer=%+v", answer)
-				}
-				watchdog = true
-				continue
-			}
 			id := answer.Header.HopByHopID
 			if id < 800 || id >= uint32(800+count) || seen[id] || contractCode(t, answer) != diam.Success || answer.Header.CommandFlags != diam.ProxiableFlag {
 				t.Fatalf("unexpected/duplicate application answer=%+v", answer)
@@ -337,8 +328,8 @@ func TestManagerRequestHandlersTCPConcurrency(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if maximum.Load() != limit || len(seen) != count || !watchdog {
-			t.Fatalf("maximum=%d replies=%d DWA=%t", maximum.Load(), len(seen), watchdog)
+		if maximum.Load() != limit || len(seen) != count {
+			t.Fatalf("maximum=%d replies=%d", maximum.Load(), len(seen))
 		}
 		h.barrier(t)
 		h.noEvents(t)
@@ -408,7 +399,9 @@ func TestManagerRequestHandlersTCPDefaultLimit(t *testing.T) {
 			requestHandlerAwaitAdmission(t, h, limit+1)
 			dwr := contractBase(h.dict, diam.DeviceWatchdog, true)
 			h.write(t, dwr)
-			requestHandlerSilence(t, h)
+			if dwa := h.read(t); dwa.Header.CommandCode != diam.DeviceWatchdog || dwa.Header.HopByHopID != dwr.Header.HopByHopID || contractCode(t, dwa) != diam.Success {
+				t.Fatalf("DWA while default handlers saturated=%v", dwa)
+			}
 			select {
 			case <-started:
 				t.Fatal("default allowed more than 64 handlers")
@@ -416,7 +409,7 @@ func TestManagerRequestHandlersTCPDefaultLimit(t *testing.T) {
 			}
 			unblock()
 			parityAwait(t, started)
-			for range limit + 2 {
+			for range limit + 1 {
 				answer := h.read(t)
 				if contractCode(t, answer) != diam.Success {
 					t.Fatalf("drained answer=%v", answer)

@@ -18,11 +18,11 @@ type control struct {
 	attempts                    uint
 }
 type operation struct {
-	control                                                    *control
-	message                                                    diam.ProtocolMessageMetadata
-	length                                                     int64
-	required, closeAfter, handshake, peerDPA, reported, queued bool
-	notice                                                     *Notification
+	control                                                               *control
+	message                                                               diam.ProtocolMessageMetadata
+	length                                                                int64
+	required, closeAfter, handshake, peerDPA, reported, published, queued bool
+	notice                                                                *Notification
 }
 
 func metadata(m *diam.Message) diam.ProtocolMessageMetadata {
@@ -218,8 +218,22 @@ func (c *Core) writeResult(es []Effect, in Input) []Effect {
 	if op.closeAfter && in.Stage == WrittenStage {
 		es = c.terminate(es, Closed)
 	}
-	boundary := in.Stage == WrittenStage || c.cfg.QueueWrites
-	if !boundary || op.reported {
+	noticeBoundary := in.Stage == WrittenStage || c.cfg.QueueWrites
+	if noticeBoundary && !op.reported {
+		op.reported = true
+		if op.notice != nil {
+			n := *op.notice
+			n.ReplyCode = in.ReplyCode
+			if in.Stage == QueueStage {
+				n.Reply = diam.ProtocolReplyQueued
+			} else {
+				n.Reply = diam.ProtocolReplyWritten
+			}
+			es = append(es, c.notify(n))
+		}
+	}
+	pubBoundary := in.Stage == WrittenStage || (c.cfg.QueueWrites && !c.cfg.PublishOnWriteComplete)
+	if !pubBoundary || op.published {
 		if terminal && op.control != nil && op.control.logical && op.control.answered && op.control.command == diam.DeviceWatchdog {
 			es = c.settle(es, op.control)
 		}
@@ -228,17 +242,7 @@ func (c *Core) writeResult(es []Effect, in Input) []Effect {
 		}
 		return es
 	}
-	op.reported = true
-	if op.notice != nil {
-		n := *op.notice
-		n.ReplyCode = in.ReplyCode
-		if in.Stage == QueueStage {
-			n.Reply = diam.ProtocolReplyQueued
-		} else {
-			n.Reply = diam.ProtocolReplyWritten
-		}
-		es = append(es, c.notify(n))
-	}
+	op.published = true
 
 	if op.handshake {
 		// RFC 6733 §5.3.2: a CEA requires an explicit DIAMETER_SUCCESS (2001)

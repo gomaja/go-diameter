@@ -77,5 +77,6 @@ func TestManagerElectionIgnoresInvalidatedCERCandidate(t *testing.T) {
 	if got := records.Records(); len(got) != 1 || got[0].Message != "peer: dial failed" {
 		t.Fatalf("invalidated candidate emitted additional failure: %v", got)
 	}
-	assertFailureEvents(t, a, []PeerState{ROpen, ROpen}, []WatchdogState{WatchdogInitial, WatchdogInitial}, []string{"", err.Error()})
+	// R-Open is not published until CEA physically completes on the wire.
+	assertFailureEvents(t, a, []PeerState{WaitConnAckElect}, []WatchdogState{WatchdogInitial}, []string{err.Error()})
 }

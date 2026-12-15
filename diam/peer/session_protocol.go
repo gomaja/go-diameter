@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -45,16 +46,32 @@ func (s *session) initProtocol() error {
 	s.coreID = protocol.Connection{Instance: protocolInstance.Add(1), Generation: s.gen}
 	expected := ""
 	recovery := false
+	cerTimeout := s.m.cfg.Timers.CER
+	closingTimeout := s.m.cfg.Timers.Closing
+	twInit := s.m.cfg.Timers.TwInit
 	if s.actor != nil {
 		expected = string(s.actor.cfg.Host)
+		cerTimeout = s.actor.cerTimeout()
+		closingTimeout = s.actor.closingTimeout()
+		twInit = s.actor.watchdogTwInit()
+		s.watchdogInterval = twInit
+		s.watchdogStream = s.actor.watchdogStream()
+		if !s.inbound {
+			if err := s.actor.validateWatchdogStream(s.c); err != nil {
+				return err
+			}
+		}
 		if value := s.actor.snapshotValue.Load(); value != nil {
 			recovery = value.(PeerSnapshot).Watchdog == WatchdogDown
 		}
+	} else {
+		s.watchdogInterval = twInit
 	}
 	core, err := protocol.New(protocol.Config{Connection: s.coreID, Role: role, Local: local,
 		Dictionary: s.m.dictionary(), ExpectedHost: expected, TLS: s.c.TLS() != nil, QueueWrites: true,
-		HandshakeTimeout: s.m.cfg.Timers.CER, ClosingTimeout: s.m.cfg.Timers.Closing,
-		Watchdog: true, WatchdogInterval: max(s.m.cfg.Timers.TwInit, watchdog.MinimumTw), Recovery: recovery,
+		PublishOnWriteComplete: true,
+		HandshakeTimeout:       cerTimeout, ClosingTimeout: closingTimeout,
+		Watchdog: true, WatchdogInterval: max(twInit, watchdog.MinimumTw), Recovery: recovery,
 		CandidateDeadlineOwnedByPeer:    true,
 		IgnoreBoundHeaderlessInput:      true,
 		ReaderOwnsMessageErrorClosure:   true,
@@ -89,6 +106,13 @@ func (s *session) protocolSnapshot() protocol.Snapshot {
 		return protocol.Snapshot{}
 	}
 	return s.core.Snapshot()
+}
+
+func (s *session) closingTimeout() time.Duration {
+	if a, _ := s.binding(); a != nil {
+		return a.closingTimeout()
+	}
+	return s.m.cfg.Timers.Closing
 }
 
 func (s *session) postProtocol(in protocol.Input, prior ...*protocolDelivery) {
@@ -127,6 +151,11 @@ func (s *session) applyProtocol(in protocol.Input, d *protocolDelivery) {
 		}
 		if s.m.matchesPendingAnswer(s, in.Message) {
 			in.Ownership = 1
+		}
+		if in.Error != nil && in.Error.Fatal {
+			// A fatal decode error commits this session to reader-owned
+			// closure even when an error answer is queued with CloseAfter=false.
+			s.terminal.Store(true)
 		}
 	}
 	s.coreMu.Lock()
@@ -253,7 +282,9 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 			d.finish()
 			d.deliver(s.m)
 			if d.request {
-				go s.dispatchRequest(in.Message)
+				s.dispatchRequest(in.Message)
+			} else if d.drainReject {
+				s.enqueueOverloadRejection(in.Message)
 			}
 		}()
 	}
@@ -270,19 +301,111 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 	for _, e := range es {
 		switch e.Kind {
 		case protocol.ReserveIDs:
-			s.m.pendingMu.Lock()
-			hop := s.m.nextHopIDLocked(s, 0, false)
-			if s.m.controls[s] == nil {
-				s.m.controls[s] = make(map[uint32]struct{})
+			hop, err := s.reserveControlHop()
+			if err != nil {
+				if e.Command != diam.CapabilitiesExchange {
+					s.m.reportLocal(s, nil, "peer: reserve control Hop-by-Hop failed; closing connection", err)
+				}
+				s.applyProtocol(protocol.Input{Kind: protocol.ReserveResult, Token: e.Token, Err: err}, d)
+				continue
 			}
-			s.m.controls[s][hop] = struct{}{}
-			s.m.pendingMu.Unlock()
-			end := s.m.endToEnd.allocate()
+			idTimeout := s.m.cfg.Timers.Write
+			switch e.Command {
+			case diam.CapabilitiesExchange:
+				idTimeout = s.m.cfg.Timers.CER
+				if a != nil {
+					idTimeout = a.cerTimeout()
+				}
+			case diam.DisconnectPeer:
+				idTimeout = s.m.cfg.Timers.Closing
+				if a != nil {
+					idTimeout = a.closingTimeout()
+				}
+			}
+			var actorStop <-chan struct{}
+			if a != nil {
+				if e.Command == diam.DisconnectPeer {
+					actorStop = a.forceCh
+				} else {
+					actorStop = a.stopCh
+				}
+			}
+			end, err := s.m.nextEndToEndID(context.Background(), idTimeout, s.closed, actorStop)
+			if err != nil {
+				s.releaseControlHop(hop)
+				if e.Command != diam.CapabilitiesExchange {
+					s.m.reportLocal(s, nil, "peer: reserve control End-to-End failed; closing connection", err)
+				}
+				s.applyProtocol(protocol.Input{Kind: protocol.ReserveResult, Token: e.Token, Err: err}, d)
+				continue
+			}
 			s.applyProtocol(protocol.Input{Kind: protocol.ReserveResult, Token: e.Token, Reservation: protocol.Reservation{Token: e.Token, Hop: hop, End: end}}, d)
 		case protocol.ReleaseIDs:
-			s.releaseControl(e.Reservation.Hop)
+			s.releaseControlHop(e.Reservation.Hop)
 		case protocol.Send:
 			s.sendProtocol(e, in, d)
+		case protocol.Hold:
+			if e.Input == nil || s.isRetired() {
+				continue
+			}
+			// Acquire transport work ownership and any fatal-reply completion
+			// barrier before releasing the original ServeDIAM/HandleMessageError
+			// callback so TCP half-close or fatal decode closure waits for replay.
+			workDone, _ := trackConnectionWork(s.c)
+			var fatalReply *fatalReplyCompletion
+			if e.Input.Error != nil && e.Input.Error.Fatal {
+				fatalReply = newFatalReplyCompletion(s.m.cfg.Clock, s.closingTimeout(), func() {
+					// Closing deadline expired before the fatal error answer
+					// completed: abort the transport first (generation-safe) so
+					// serve() observes closure without entering blocking graceful
+					// Close(), then release transport work ownership and seal
+					// the session immediately.
+					s.closeTransport(true)
+					if workDone != nil {
+						workDone()
+					}
+					s.sealClose(true, true)
+				})
+				d.fatalReply = fatalReply
+			}
+			if s.beforeHoldInstall != nil {
+				s.beforeHoldInstall()
+			}
+			rejected := false
+			overflow := false
+			var dropped []heldInput
+			s.coreMu.Lock()
+			if s.heldClosed || s.core == nil || s.core.Phase() >= protocol.Closed || s.isRetired() {
+				rejected = true
+			} else if len(s.held) >= s.m.ingressQueueCap() {
+				dropped = s.held
+				s.held = nil
+				s.heldClosed = true
+				overflow = true
+			} else {
+				s.held = append(s.held, heldInput{input: *e.Input, workDone: workDone, fatalReply: fatalReply})
+			}
+			s.coreMu.Unlock()
+			if rejected {
+				if fatalReply != nil {
+					fatalReply.complete()
+				}
+				if workDone != nil {
+					workDone()
+				}
+				continue
+			}
+			if overflow {
+				releaseHeldInputs(dropped)
+				if fatalReply != nil {
+					fatalReply.complete()
+				}
+				if workDone != nil {
+					workDone()
+				}
+				s.m.reportLocal(s, e.Input.Message, "peer: held message queue full before handshake completion; closing connection", ErrQueueFull)
+				s.close()
+			}
 		case protocol.ValidatedCER:
 			s.cerRequest = in.Message
 			s.meta = protocolMetadata(*e.Snapshot)
@@ -327,14 +450,54 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 					a.everOpen = true
 					a.publish(nil)
 				}
+				s.replayHeld(d)
 			} else {
+				s.ceaWritten.Store(true)
+				a.stopReconnect()
+				// Keep routing eligibility unpublished until all inputs held
+				// during SendingCEA (for example a pipelined DPR or terminal
+				// rejection) have committed.
+				a.deferRoutingPublish = true
 				s.applyProtocol(protocol.Input{Kind: protocol.ReleaseAdmission, Token: e.Token}, d)
+				s.replayHeld(d)
+				a.deferRoutingPublish = false
+				deferredManagerStop := a.pendingStop
+				deferredSessionStop := a.pendingStopSession == s
+				a.pendingStop = false
+				if a.pendingStopSession == s {
+					a.pendingStopSession = nil
+				}
+				if a.active == s && !s.isRetired() && !s.terminal.Load() {
+					if (deferredManagerStop || deferredSessionStop) && a.state == ROpen && !s.closing.Load() {
+						if deferredManagerStop {
+							a.closeCause = a.pendingStopCause
+						} else {
+							a.closeCause = a.pendingStopSessionCause
+						}
+						a.step(stop, s, nil)
+					} else {
+						if a.state == ROpen && !s.closing.Load() {
+							s.admitted.Store(true)
+						}
+						a.syncProtocol(s, protocol.Input{Kind: protocol.ReleaseAdmission})
+						if a.state == ROpen && !s.closing.Load() {
+							a.everOpen = true
+							a.publish(nil)
+						} else if a.state == Closing {
+							a.publish(nil)
+						}
+					}
+				}
 			}
 		case protocol.Admit:
 			if s.isRetired() {
 				continue
 			}
 			if e.Message.Header.CommandFlags&diam.RequestFlag != 0 {
+				if !s.m.tryAdmitAppWork(&s.m.activeHandlers) {
+					d.drainReject = true
+					continue
+				}
 				// The actor/session worker is already counted, so Add cannot
 				// race a zero-counter Wait during Manager.Close.
 				s.m.wg.Add(1)
@@ -383,19 +546,35 @@ func (s *session) sendProtocol(e protocol.Effect, in protocol.Input, d *protocol
 	}
 	var ticket *diam.RequestWrite
 	if m.Header.CommandFlags&diam.RequestFlag != 0 && s.requests != nil {
-		ticket = s.requests.PrepareWrite(m.Header)
+		ticket = s.requests.PrepareControlWrite(m.Header)
 	}
-	var replyDone chan struct{}
+	var fatalReply *fatalReplyCompletion
 	if e.Required && m.Header.CommandFlags&diam.RequestFlag == 0 && in.Error != nil && in.Error.Fatal {
-		r := &fatalReplyCompletion{done: make(chan struct{}), expired: make(chan struct{})}
-		// Start at the decision, including time spent waiting in the writer
-		// queue; the transport's write deadline starts only at publication.
-		r.timer = s.m.cfg.Clock.AfterFunc(s.m.cfg.Timers.Closing, func() { close(r.expired) })
-		d.fatalReply = r
-		replyDone = r.done
+		if d.fatalReply != nil && !d.fatalReply.claimed {
+			// Transfer the completion barrier already waited on by the
+			// original HandleMessageError call rather than creating a detached one.
+			fatalReply = d.fatalReply
+			fatalReply.claimed = true
+		} else {
+			// Start at the decision, including time spent waiting in the writer
+			// queue; the transport's write deadline starts only at publication.
+			// On expiration, abort the transport first so serve() does not stall
+			// in blocking graceful Close().
+			fatalReply = newFatalReplyCompletion(s.m.cfg.Clock, s.closingTimeout(), func() {
+				s.closeTransport(true)
+				s.sealClose(true, true)
+			})
+			fatalReply.claimed = true
+			d.fatalReply = fatalReply
+		}
+	}
+	var heldWorkDone func()
+	if s.replayingWorkDone != nil && m.Header.CommandFlags&diam.RequestFlag == 0 {
+		heldWorkDone = s.replayingWorkDone
+		s.replayingWorkDone = nil
 	}
 	s.coreMu.Lock()
-	s.coreWrites[e.Token] = protocolWrite{ticket: ticket, command: m.Header.CommandCode, replyDone: replyDone}
+	s.coreWrites[e.Token] = protocolWrite{ticket: ticket, command: m.Header.CommandCode, fatalReply: fatalReply, workDone: heldWorkDone}
 	s.coreMu.Unlock()
 	w := writeRequest{msg: m, required: e.Required, closeAfter: e.CloseAfter, protocolToken: e.Token, protocolSource: in, replyDelivery: d}
 	if e.Required && s.m.ProtocolErrorEnabled() {
@@ -468,16 +647,148 @@ func controlName(m *diam.Message) string {
 	return "reply"
 }
 
+func (s *session) reserveControlHop() (uint32, error) {
+	s.m.pendingMu.Lock()
+	defer s.m.pendingMu.Unlock()
+	if s.requests == nil {
+		hop := s.m.nextHopIDLocked(s, 0, false)
+		if s.m.controls[s] == nil {
+			s.m.controls[s] = make(map[uint32]struct{})
+		}
+		s.m.controls[s][hop] = struct{}{}
+		return hop, nil
+	}
+	const maxAttempts = 1024
+	for range maxAttempts {
+		hop, err := s.requests.ReserveControlHopByHop()
+		if err != nil {
+			return 0, err
+		}
+		_, busyApp := s.m.pending[s][hop]
+		_, busyCtrl := s.m.controls[s][hop]
+		if !busyApp && !busyCtrl {
+			if s.m.controls[s] == nil {
+				s.m.controls[s] = make(map[uint32]struct{})
+			}
+			s.m.controls[s][hop] = struct{}{}
+			return hop, nil
+		}
+		s.requests.ReleaseControlHopByHop(hop)
+	}
+	return 0, diam.ErrHopByHopExhausted
+}
+
+func (s *session) releaseControlHop(hop uint32) {
+	s.releaseControl(hop)
+	if s.requests != nil {
+		s.requests.ReleaseControlHopByHop(hop)
+	}
+}
+
+func (s *session) clearHeld() {
+	s.coreMu.Lock()
+	s.heldClosed = true
+	dropped := s.held
+	s.held = nil
+	s.coreMu.Unlock()
+	releaseHeldInputs(dropped)
+}
+
+func (s *session) replayHeld(_ *protocolDelivery) {
+	var pendingDeliveries []*protocolDelivery
+	defer func() {
+		if len(pendingDeliveries) == 0 {
+			return
+		}
+		// replayHeld executes inside an active actor/session worker that is
+		// already counted on Manager.wg (before a.done closes), so wg.Add(1)
+		// cannot race Manager.Close's WaitGroup.Wait even when m.closing is true.
+		s.m.wg.Add(1)
+		go func(ds []*protocolDelivery) {
+			defer s.m.wg.Done()
+			for _, rd := range ds {
+				rd.deliver(s.m)
+			}
+		}(pendingDeliveries)
+	}()
+	for {
+		if s.isRetired() || s.c.Closed() {
+			s.clearHeld()
+			return
+		}
+		s.coreMu.Lock()
+		if len(s.held) == 0 || s.core == nil || s.core.Phase() >= protocol.Closed {
+			dropped := s.held
+			s.held = nil
+			if s.core == nil || s.core.Phase() >= protocol.Closed {
+				s.heldClosed = true
+			}
+			s.coreMu.Unlock()
+			releaseHeldInputs(dropped)
+			return
+		}
+		held := s.held[0]
+		s.held[0] = heldInput{}
+		s.held = s.held[1:]
+		if len(s.held) == 0 {
+			s.held = nil
+		}
+		s.coreMu.Unlock()
+
+		if held.input.Error != nil && held.input.Error.Fatal {
+			// A fatal decode error commits this session to closing even when
+			// closure is reader-owned rather than CloseAfter.
+			s.terminal.Store(true)
+		}
+		replayD := newProtocolDelivery()
+		replayD.fatalReply = held.fatalReply
+		s.replayingWorkDone = held.workDone
+		s.applyProtocol(held.input, replayD)
+		replayD.finish()
+		// Release any fatal-reply wait barrier not claimed by a queued error answer.
+		if held.fatalReply != nil && !held.fatalReply.claimed {
+			held.fatalReply.complete()
+		}
+		remainingWork := s.replayingWorkDone
+		s.replayingWorkDone = nil
+		if replayD.request {
+			replayD.request = false
+			s.dispatchRequestWithWork(held.input.Message, remainingWork)
+			remainingWork = nil
+		} else if replayD.drainReject {
+			replayD.drainReject = false
+			s.enqueueOverloadRejectionWithWork(held.input.Message, remainingWork)
+			remainingWork = nil
+		}
+		if remainingWork != nil {
+			remainingWork()
+		}
+		// Keep replayD's own notifications on replayD so Queued -> Failed
+		// ordering remains synchronized on one delivery, and deliver replayed
+		// notifications in strict FIFO order on one off-actor goroutine.
+		if replayD.hasPendingDelivery() {
+			pendingDeliveries = append(pendingDeliveries, replayD)
+		}
+	}
+}
+
 func (s *session) finishProtocolWriter(w writeRequest, stage protocol.WriteStage, n int64, err error) {
-	in := protocol.Input{Kind: protocol.WriteResult, Connection: s.coreID, Token: w.protocolToken, Stage: stage, Bytes: n, ExpectedBytes: int64(w.msg.Len()), ReplyCode: answerCode(w.msg), Err: err, Message: w.protocolSource.Message, Error: w.protocolSource.Error}
+	s.finishProtocolWriterAt(w, stage, n, err, s.m.now())
+}
+
+func (s *session) finishProtocolWriterAt(w writeRequest, stage protocol.WriteStage, n int64, err error, at time.Time) {
+	in := protocol.Input{Kind: protocol.WriteResult, Connection: s.coreID, Token: w.protocolToken, Stage: stage, At: at, Bytes: n, ExpectedBytes: int64(w.msg.Len()), ReplyCode: answerCode(w.msg), Err: err, Message: w.protocolSource.Message, Error: w.protocolSource.Error}
 	s.coreMu.Lock()
 	write := s.coreWrites[w.protocolToken]
 	delete(s.coreWrites, w.protocolToken)
-	if write.replyDone != nil {
-		close(write.replyDone)
-	}
 	completed := s.core.CompleteQueuedReply(in)
 	s.coreMu.Unlock()
+	if write.fatalReply != nil {
+		write.fatalReply.complete()
+	}
+	if write.workDone != nil {
+		write.workDone()
+	}
 	write.ticket.Release()
 	if completed {
 		return
@@ -496,12 +807,23 @@ func (s *session) writeProtocol(w writeRequest) bool {
 		s.beforePublication(w.msg)
 	}
 	probe := w.msg.Header.CommandCode == diam.DeviceWatchdog && w.msg.Header.CommandFlags&diam.RequestFlag != 0
+	isResponderSuccessCEA := s.inbound && w.msg.Header.CommandCode == diam.CapabilitiesExchange && w.msg.Header.CommandFlags&diam.RequestFlag == 0 && answerCode(w.msg) == diam.Success
 	if s.isRetired() || s.c.Closed() || probe && s.closing.Load() || !s.leaseAllowsWrite(w) {
+		stage, err = protocol.SkippedStage, diam.ErrConnectionRetired
+	} else if isResponderSuccessCEA && !s.ceaState.CompareAndSwap(ceaStateIdle, ceaStatePublishing) {
+		// Shutdown won ceaStateCancelled before CEA reached physical I/O;
+		// skip writing so zero bytes of CEA can touch the wire.
 		stage, err = protocol.SkippedStage, diam.ErrConnectionRetired
 	} else {
 		writeCloseGuard := deferWriteClose(s.c)
 		defer writeCloseGuard.Release()
-		n, err = w.msg.WriteTo(s.c)
+		if probe && s.watchdogStream != 0 {
+			var nInt int
+			nInt, err = w.msg.WriteToStream(s.c, s.watchdogStream)
+			n = int64(nInt)
+		} else {
+			n, err = w.msg.WriteTo(s.c)
+		}
 		if n == 0 && (errors.Is(err, diam.ErrConnectionClosing) || errors.Is(err, diam.ErrConnectionRetired) || errors.Is(err, diam.ErrRequestCompleted)) {
 			stage = protocol.SkippedStage
 		}
@@ -509,6 +831,7 @@ func (s *session) writeProtocol(w writeRequest) bool {
 			err = io.ErrShortWrite
 		}
 	}
+	writtenAt := s.m.now()
 	if err != nil && stage != protocol.SkippedStage {
 		s.m.reportLocal(s, w.msg, "peer: write failed; closing connection", err)
 	}
@@ -517,7 +840,7 @@ func (s *session) writeProtocol(w writeRequest) bool {
 	if w.replyDelivery != nil {
 		<-w.replyDelivery.done
 	}
-	s.finishProtocolWriter(w, stage, n, err)
+	s.finishProtocolWriterAt(w, stage, n, err, writtenAt)
 	if err != nil && stage == protocol.WrittenStage && w.reply != nil {
 		w.replyDelivery.replyFailed(s.m, w.reply)
 	}
@@ -539,10 +862,18 @@ func (a *actor) syncProtocol(s *session, in protocol.Input) {
 	if progress.Phase == protocol.Closing && a.state != Closing {
 		a.stopTimer()
 		a.state = Closing
-		a.publish(nil)
+		if !a.deferRoutingPublish {
+			a.publish(nil)
+		}
+	}
+	if a.deferRoutingPublish {
+		return
 	}
 	if progress.Phase >= protocol.Closed {
 		return
+	}
+	if s.terminal.Load() && a.routing.Load() != nil && a.routing.Load().eligible {
+		a.publish(nil)
 	}
 	if progress.Ready && s.inbound {
 		s.admitted.Store(true)
@@ -786,11 +1117,15 @@ func (s *session) abortProtocol() {
 			}
 		}
 	}
+	s.heldClosed = true
+	droppedHeld := s.held
+	s.held = nil
 	es := s.prepareProtocol(s.core.Handle(protocol.Input{Kind: protocol.Abort, Connection: s.coreID, At: s.m.now()}))
 	s.coreMu.Unlock()
+	releaseHeldInputs(droppedHeld)
 	for _, e := range es {
 		if e.Kind == protocol.ReleaseIDs {
-			s.releaseControl(e.Reservation.Hop)
+			s.releaseControlHop(e.Reservation.Hop)
 		}
 	}
 	s.releaseProtocolEffects(es)
@@ -810,7 +1145,7 @@ func (s *session) terminalProtocol(in protocol.Input) bool {
 	s.coreMu.Unlock()
 	for _, e := range es {
 		if e.Kind == protocol.ReleaseIDs {
-			s.releaseControl(e.Reservation.Hop)
+			s.releaseControlHop(e.Reservation.Hop)
 		}
 	}
 	s.releaseProtocolEffects(es)

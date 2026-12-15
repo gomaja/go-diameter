@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
+	"time"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
@@ -19,6 +21,7 @@ var (
 	ErrFailover        = errors.New("peer: failover exhausted")
 	ErrPendingFull     = errors.New("peer: pending limit reached")
 	ErrInvalidRequest  = errors.New("peer: invalid outbound request")
+	ErrDraining        = errors.New("peer: manager is draining")
 )
 
 type sendResult struct {
@@ -28,18 +31,23 @@ type sendResult struct {
 type pendingAttempt struct {
 	hop        uint32
 	generation uint64
+	actor      *actor
 	writing    bool
+	unsent     bool // settled definitive NotSent before failover detaches the attempt
 	drain      bool // frozen at Closing; publication cannot create later eligibility
 	write      *diam.RequestWrite
 }
 type pendingRequest struct {
-	msg               *diam.Message
-	attempted         map[*actor]bool
-	entries           map[*session]pendingAttempt
-	result            chan sendResult
-	done, failovering bool
-	lastHop           uint32
-	current           *session
+	msg                         *diam.Message
+	ctx                         context.Context
+	attempted                   map[*actor]bool
+	entries                     map[*session]pendingAttempt
+	result                      chan sendResult
+	done, failovering, everSent bool
+	unsentRetry                 bool
+	unsentCause                 error
+	lastHop                     uint32
+	current                     *session
 }
 
 func destination(msg *diam.Message, code uint32) (string, error) {
@@ -64,19 +72,14 @@ func (m *Manager) usable(a *actor, app uint32) *session {
 	if a == nil || !a.leaseLive() || !a.discoveryAllows(app) {
 		return nil
 	}
-	p := a.snapshot()
-	if !p.Eligible {
+	rs := a.routing.Load()
+	if rs == nil || !rs.eligible {
 		return nil
 	}
-	remote := false
-	for _, id := range p.Applications {
-		if id == app || id == 0xffffffff {
-			remote = true
-			break
+	if !rs.remoteRelay {
+		if _, ok := rs.remoteApps[app]; !ok {
+			return nil
 		}
-	}
-	if !remote {
-		return nil
 	}
 	// RFC 6733 §2.4: a negotiated Relay application ID covers all apps;
 	// otherwise both endpoints must advertise the request's application.
@@ -86,7 +89,7 @@ func (m *Manager) usable(a *actor, app uint32) *session {
 		return nil
 	}
 	s := a.activeSession.Load()
-	if s == nil || s.gen != p.Generation || s.isRetired() || s.closing.Load() {
+	if s == nil || s.gen != rs.gen || s.isRetired() || s.closing.Load() || s.terminal.Load() || (s.inbound && !s.ceaWritten.Load()) {
 		return nil
 	}
 	select {
@@ -158,12 +161,16 @@ func (m *Manager) selectPeer(msg *diam.Message, excluded map[*actor]bool) (*acto
 	return nil, nil, ErrUnableToDeliver
 }
 
-func cloneRequest(msg *diam.Message) (*diam.Message, error) {
+func (m *Manager) cloneRequest(msg *diam.Message) (*diam.Message, error) {
 	wire, err := msg.Serialize()
 	if err != nil {
 		return nil, err
 	}
-	return diam.ReadMessageWithSnapshot(bytes.NewReader(wire), msg.Dictionary(), msg.DictionarySnapshot(), diam.DecodeLimits{})
+	snap := msg.DictionarySnapshot()
+	if msg.Dictionary() == m.dictionary() && m.dictSnapshot != nil {
+		snap = m.dictSnapshot
+	}
+	return diam.ReadMessageWithSnapshot(bytes.NewReader(wire), msg.Dictionary(), snap, diam.DecodeLimits{})
 }
 
 func ensureOrigin(msg *diam.Message, code uint32, local datatype.DiameterIdentity, name string) error {
@@ -196,10 +203,18 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 	if msg == nil || msg.Header == nil || msg.Header.CommandFlags&diam.RequestFlag == 0 || msg.Header.CommandFlags&diam.ErrorFlag != 0 || msg.Header.ApplicationID == 0 || msg.Header.CommandCode == diam.CapabilitiesExchange || msg.Header.CommandCode == diam.DeviceWatchdog || msg.Header.CommandCode == diam.DisconnectPeer {
 		return nil, ErrInvalidRequest
 	}
-	copy, err := cloneRequest(msg)
+	if !m.tryAdmitAppWork(&m.activeSends) {
+		if m.isClosing() {
+			return nil, ErrFailover
+		}
+		return nil, ErrDraining
+	}
+	defer m.finishAppWork(&m.activeSends)
+	copy, err := m.cloneRequest(msg)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
+	copy.SetContext(ctx)
 	// RFC 6733 §6.1.1 requires the local Origin-Host and Origin-Realm on
 	// every locally created request; §3 forbids the E bit on requests.
 	if err := ensureOrigin(copy, avp.OriginHost, m.cfg.Settings.OriginHost, "Origin-Host"); err != nil {
@@ -224,20 +239,18 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 	if err != nil {
 		return nil, err
 	}
-	if m.cfg.EndToEnd != nil {
-		id, err := m.cfg.EndToEnd()
-		if err != nil {
-			return nil, fmt.Errorf("peer: End-to-End generator: %w", err)
-		}
-		copy.Header.EndToEndID = id
-	} else {
-		copy.Header.EndToEndID = m.endToEnd.allocate()
+	id, err := m.nextEndToEndID(ctx, m.cfg.Timers.Request, nil, nil)
+	if err != nil {
+		return nil, err
 	}
-	p := &pendingRequest{msg: copy, attempted: make(map[*actor]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
+	copy.Header.EndToEndID = id
+	p := &pendingRequest{msg: copy, ctx: ctx, attempted: make(map[*actor]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
 	// Arm the logical deadline before any reservation: a closing session can
 	// hand the request to another peer before queue admission returns.
 	timer := m.cfg.Clock.AfterFunc(m.cfg.Timers.Request, func() { m.complete(p, nil, ErrRequestTimeout) })
 	defer timer.Stop()
+	var lastUnsentErr error
+	excluded := make(map[*actor]bool)
 	for {
 		if err := ctx.Err(); err != nil {
 			m.complete(p, nil, err)
@@ -249,18 +262,27 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		if done {
 			break
 		}
-		err = m.reserveAndSend(p, a, s, false)
+		err = m.reserveAndSend(p, a, s, false, false)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, ErrFailover) {
+		if errors.Is(err, ErrQueueFull) {
+			lastUnsentErr = err
+		} else if !errors.Is(err, ErrFailover) {
 			m.complete(p, nil, err)
 			break
 		}
+		excluded[a] = true
+		m.pendingMu.Lock()
 		p.attempted[a] = true
-		a, s, err = m.selectPeer(copy, p.attempted)
+		m.pendingMu.Unlock()
+		a, s, err = m.selectPeer(copy, excluded)
 		if err != nil {
-			m.complete(p, nil, ErrFailover)
+			if lastUnsentErr != nil {
+				m.complete(p, nil, lastUnsentErr)
+			} else {
+				m.complete(p, nil, ErrFailover)
+			}
 			break
 		}
 	}
@@ -274,7 +296,7 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 	return out.answer, out.err
 }
 
-func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retransmission bool) error {
+func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retransmission, inRetry bool) error {
 	m.pendingMu.Lock()
 	if p.done {
 		m.pendingMu.Unlock()
@@ -284,44 +306,57 @@ func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retran
 		m.pendingMu.Unlock()
 		return ErrFailover
 	}
-	entries := m.pending[s]
-	peerPending := 0
-	for leg, requests := range m.pending {
-		if leg.actor == a {
-			peerPending += len(requests)
-		}
-	}
-	if peerPending >= m.cfg.Limits.PendingPerPeer {
+	if a.pendingCount >= m.cfg.Limits.PendingPerPeer {
 		m.pendingMu.Unlock()
 		return ErrPendingFull
 	}
+	entries := m.pending[s]
 	if entries == nil {
 		entries = make(map[uint32]*pendingRequest)
 		m.pending[s] = entries
 	}
+	// RFC 6733 §3: set the T flag only when a previous attempt was transmitted
+	// or its delivery outcome is uncertain, never after an unsent rejection.
+	setRetransmit := retransmission && p.everSent
 	// RFC 6733 §3: Hop-by-Hop is unique among outstanding requests on this
 	// connection. Scanning skips occupied IDs after uint32 wrap.
 	hop := m.nextHopIDLocked(s, p.lastHop, retransmission)
 	attempt := *p.msg
 	header := *p.msg.Header
 	header.HopByHopID = hop
-	if retransmission {
+	if setRetransmit {
 		header.CommandFlags |= diam.RetransmittedFlag
+	} else {
+		header.CommandFlags &^= diam.RetransmittedFlag
 	}
 	attempt.Header = &header
 	entries[hop] = p
-	p.entries[s] = pendingAttempt{hop: hop, generation: s.gen}
+	p.entries[s] = pendingAttempt{hop: hop, generation: s.gen, actor: a}
+	a.pendingCount++
 	p.lastHop = hop
 	p.current = s
+	p.unsentRetry = false
+	p.unsentCause = nil
 	p.attempted[a] = true
 	m.pendingMu.Unlock()
-	if err := s.sendWrite(writeRequest{msg: &attempt, pending: p}); err != nil {
-		// Closing the session transfers ownership to failover. Close may have
-		// raced ahead of this reservation, so check pending again afterwards.
-		m.reportLocal(s, &attempt, "peer: send admission failed; closing connection", err)
-		s.close()
-		m.failoverSession(s)
-		return nil
+	var enqueuedAt, writeDeadline time.Time
+	if m.cfg.Timers.Write > 0 {
+		enqueuedAt = time.Now()
+		writeDeadline = enqueuedAt.Add(m.cfg.Timers.Write)
+	}
+	if err := s.sendWrite(writeRequest{msg: &attempt, ctx: p.ctx, enqueuedAt: enqueuedAt, deadline: writeDeadline, pending: p}); err != nil {
+		stillOwner := m.releaseUnsentAttempt(s, p, inRetry)
+		if !stillOwner {
+			// Concurrent failover or completion already claimed this request
+			// (for example, s.close() ran between reservation and sendWrite).
+			return nil
+		}
+		if errors.Is(err, ErrQueueFull) {
+			m.logFailure(s, &attempt, "", slog.LevelWarn, "peer: outbound write queue full; failing over request", err)
+			return ErrQueueFull
+		}
+		m.logFailure(s, &attempt, "", slog.LevelWarn, "peer: outbound send admission rejected; failing over request", err)
+		return ErrFailover
 	}
 	if s.afterAdmission != nil {
 		s.afterAdmission()
@@ -329,12 +364,90 @@ func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retran
 	return nil
 }
 
+func (m *Manager) markSent(p *pendingRequest) {
+	m.pendingMu.Lock()
+	p.everSent = true
+	m.pendingMu.Unlock()
+}
+
+func (m *Manager) markUnsent(s *session, p *pendingRequest) {
+	m.pendingMu.Lock()
+	if attempt, ok := p.entries[s]; ok {
+		attempt.unsent = true
+		p.entries[s] = attempt
+	}
+	m.pendingMu.Unlock()
+}
+
+func (m *Manager) releaseUnsentAttempt(s *session, p *pendingRequest, inRetry bool) bool {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if attempt, ok := p.entries[s]; ok {
+		m.releasePendingLocked(s, p, attempt)
+		delete(p.entries, s)
+	}
+	if p.done || p.current != s {
+		return false
+	}
+	if !inRetry && p.failovering {
+		return false
+	}
+	p.current = nil
+	return true
+}
+
+func (m *Manager) releaseAttempt(s *session, p *pendingRequest) {
+	m.pendingMu.Lock()
+	if attempt, ok := p.entries[s]; ok {
+		m.releasePendingLocked(s, p, attempt)
+		delete(p.entries, s)
+	}
+	if p.current == s {
+		p.current = nil
+	}
+	m.pendingMu.Unlock()
+}
+
+func (m *Manager) failoverUnsentAttempt(s *session, p *pendingRequest, cause error) {
+	m.pendingMu.Lock()
+	attempt, ok := p.entries[s]
+	if ok {
+		m.releasePendingLocked(s, p, attempt)
+		delete(p.entries, s)
+	}
+	if p.done || p.current != s {
+		m.pendingMu.Unlock()
+		return
+	}
+	if p.failovering {
+		// An active retry loop owns this logical request and has not yet
+		// released ownership after reserveAndSend. Hand this unsent failure
+		// back to that loop so it immediately tries the next eligible peer.
+		p.unsentRetry = true
+		p.unsentCause = cause
+		p.current = nil
+		m.pendingMu.Unlock()
+		return
+	}
+	p.failovering = true
+	p.current = nil
+	m.pendingMu.Unlock()
+	if !m.tryAddWork() {
+		m.complete(p, nil, ErrFailover)
+		return
+	}
+	go func() {
+		defer m.wg.Done()
+		m.retryWithCause(p, cause)
+	}()
+}
+
 func (m *Manager) nextHopIDLocked(s *session, avoid uint32, skipAvoid bool) uint32 {
 	for {
 		hop := atomic.AddUint32(&m.nextHop, 1)
 		_, business := m.pending[s][hop]
 		_, control := m.controls[s][hop]
-		if !business && !control && (!skipAvoid || hop != avoid) {
+		if !business && !control && (s.requests == nil || !s.requests.HasHopByHop(hop)) && (!skipAvoid || hop != avoid) {
 			return hop
 		}
 	}
@@ -355,9 +468,14 @@ func (m *Manager) releasePendingLocked(s *session, p *pendingRequest, attempt pe
 	} else if s.requests != nil {
 		s.requests.MatchAnswer(requestAnswerHeader(p, attempt), true)
 	}
-	delete(m.pending[s], attempt.hop)
-	if len(m.pending[s]) == 0 {
-		delete(m.pending, s)
+	if _, existed := m.pending[s][attempt.hop]; existed {
+		delete(m.pending[s], attempt.hop)
+		if attempt.actor != nil {
+			attempt.actor.pendingCount--
+		}
+		if len(m.pending[s]) == 0 {
+			delete(m.pending, s)
+		}
 	}
 }
 
@@ -462,7 +580,7 @@ func (m *Manager) closeAdmission(s *session) {
 	var unsent []*pendingRequest
 	for hop, p := range m.pending[s] {
 		attempt := p.entries[s]
-		attempt.drain = attempt.writing
+		attempt.drain = attempt.writing && !attempt.unsent
 		if s.requests != nil {
 			// Writer selection precedes the native physical write gate. The
 			// connection tracker owns the shared gate/Closing admission decision.
@@ -476,10 +594,16 @@ func (m *Manager) closeAdmission(s *session) {
 			attempt.write.Cancel()
 		}
 		delete(m.pending[s], hop)
+		if attempt.actor != nil {
+			attempt.actor.pendingCount--
+		}
 		delete(p.entries, s)
-		if !p.failovering && p.current == s {
-			p.failovering = true
-			unsent = append(unsent, p)
+		if p.current == s {
+			p.current = nil
+			if !p.failovering {
+				p.failovering = true
+				unsent = append(unsent, p)
+			}
 		}
 	}
 	if len(m.pending[s]) == 0 {
@@ -516,11 +640,45 @@ func (m *Manager) failoverSession(s *session) {
 	}
 	m.pendingMu.Lock()
 	var requests []*pendingRequest
-	for _, p := range m.pending[s] {
-		if !p.done && !p.failovering && p.current == s {
-			p.failovering = true
-			requests = append(requests, p)
+	for hop, p := range m.pending[s] {
+		attempt, ok := p.entries[s]
+		if !ok {
+			delete(m.pending[s], hop)
+			continue
 		}
+		// Atomically distinguish an attempt that never reached the transport
+		// (not yet admitted to the native write gate, or settled definitive
+		// NotSent) from one whose publication is in flight or sent/uncertain.
+		unsent := !attempt.writing || attempt.unsent
+		if attempt.write != nil && attempt.write.CancelIfUnsent() {
+			unsent = true
+		}
+		if unsent {
+			// Definitely unsent: cancel and detach without setting everSent so
+			// the next peer sends with T clear unless an earlier leg transmitted
+			// (RFC 6733 §3).
+			m.releasePendingLocked(s, p, attempt)
+			delete(p.entries, s)
+			if !p.done && p.current == s {
+				p.current = nil
+				if !p.failovering {
+					p.failovering = true
+					requests = append(requests, p)
+				}
+			}
+			continue
+		}
+		if !p.done && p.current == s {
+			// Publication started or completed; delivery outcome is uncertain.
+			p.everSent = true
+			if !p.failovering {
+				p.failovering = true
+				requests = append(requests, p)
+			}
+		}
+	}
+	if len(m.pending[s]) == 0 {
+		delete(m.pending, s)
 	}
 	m.pendingMu.Unlock()
 	for _, p := range requests {
@@ -528,9 +686,47 @@ func (m *Manager) failoverSession(s *session) {
 	}
 }
 
+// failoverAllPending settles every remaining logical request when the Manager
+// shuts down so no Send caller can remain stranded past Manager.Close.
+func (m *Manager) failoverAllPending() {
+	m.pendingMu.Lock()
+	seen := make(map[*pendingRequest]struct{})
+	var pending []*pendingRequest
+	for _, entries := range m.pending {
+		for _, p := range entries {
+			if p == nil || p.done {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			pending = append(pending, p)
+		}
+	}
+	m.pendingMu.Unlock()
+	for _, p := range pending {
+		m.complete(p, nil, ErrFailover)
+	}
+}
+
 func (m *Manager) retry(p *pendingRequest) {
+	m.retryWithCause(p, nil)
+}
+
+func isSessionClosed(s *session) bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 	m.pendingMu.Lock()
 	if p.done {
+		p.failovering = false
 		m.pendingMu.Unlock()
 		return
 	}
@@ -539,41 +735,94 @@ func (m *Manager) retry(p *pendingRequest) {
 		excluded[a] = true
 	}
 	m.pendingMu.Unlock()
+	lastErr := cause
 	for {
 		a, s, err := m.selectPeer(p.msg, excluded)
 		if err != nil {
-			m.complete(p, nil, ErrFailover)
+			m.pendingMu.Lock()
+			everSent := p.everSent
+			p.failovering = false
+			m.pendingMu.Unlock()
+			if lastErr != nil {
+				if !everSent {
+					m.complete(p, nil, lastErr)
+				} else {
+					m.complete(p, nil, fmt.Errorf("%w: %w", ErrFailover, lastErr))
+				}
+			} else {
+				m.complete(p, nil, ErrFailover)
+			}
 			return
 		}
-		if err := m.reserveAndSend(p, a, s, true); err != nil {
+		if err := m.reserveAndSend(p, a, s, true, true); err != nil {
 			if errors.Is(err, ErrPendingFull) {
+				m.pendingMu.Lock()
+				p.failovering = false
+				m.pendingMu.Unlock()
 				m.complete(p, nil, err)
 				return
+			}
+			if errors.Is(err, ErrQueueFull) {
+				lastErr = err
 			}
 			excluded[a] = true
 			continue
 		}
 		m.pendingMu.Lock()
-		p.failovering = false
-		// Retirement may have removed this reservation while admission was
-		// in flight. The current retry retains ownership of its next attempt.
-		attempt, attached := p.entries[s]
-		retryRetired := !p.done && p.current == s &&
-			(s.isRetired() || s.closing.Load() && (!attached || !attempt.drain))
-		if retryRetired {
-			p.failovering = true
-		}
-		m.pendingMu.Unlock()
-		if retryRetired {
-			m.retry(p)
+		if p.done {
+			p.failovering = false
+			m.pendingMu.Unlock()
 			return
 		}
-		// A writer can close the newly queued leg before failovering clears.
-		// Recheck after clearing it so that close cannot be lost.
-		select {
-		case <-s.closed:
+		if p.unsentRetry {
+			if p.unsentCause != nil {
+				lastErr = p.unsentCause
+			}
+			p.unsentRetry = false
+			p.unsentCause = nil
+			excluded[a] = true
+			m.pendingMu.Unlock()
+			continue
+		}
+		attempt, attached := p.entries[s]
+		needsRetry := false
+		if !attached {
+			// Concurrent retirement, closing admission, or unsent release
+			// detached this attempt while we still held retry ownership.
+			if p.current == s {
+				p.current = nil
+			}
+			needsRetry = true
+		} else if p.current == s {
+			sessionDead := s.isRetired() || isSessionClosed(s)
+			closingUnsent := s.closing.Load() && !attempt.drain
+			unusable := !s.closing.Load() && m.usable(a, p.msg.Header.ApplicationID) != s
+			if sessionDead || closingUnsent || unusable {
+				unsent := !attempt.writing || attempt.unsent || closingUnsent
+				if attempt.write != nil && attempt.write.CancelIfUnsent() {
+					unsent = true
+				}
+				if !unsent {
+					p.everSent = true
+				} else {
+					m.releasePendingLocked(s, p, attempt)
+					delete(p.entries, s)
+					p.current = nil
+				}
+				needsRetry = true
+			}
+		}
+		if needsRetry {
+			excluded[a] = true
+			m.pendingMu.Unlock()
+			continue
+		}
+		p.failovering = false
+		m.pendingMu.Unlock()
+		// A writer can close the newly queued leg right after releasing
+		// failovering; recheck so that closure cannot be missed.
+		if isSessionClosed(s) {
 			m.failoverSession(s)
-		default:
 		}
 		return
 	}

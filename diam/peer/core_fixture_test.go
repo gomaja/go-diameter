@@ -66,8 +66,8 @@ func bootstrapSessionProtocol(s *session) error {
 		return err
 	}
 	s.applyProtocol(protocol.Input{Kind: protocol.Receive, Message: cer}, nil)
-	if s.core.Snapshot().Phase() != protocol.Open {
-		return fmt.Errorf("fixture handshake phase=%v", s.core.Snapshot().Phase())
+	if s.core.Snapshot().Phase() != protocol.SendingCEA {
+		return fmt.Errorf("fixture handshake phase=%v, want SendingCEA", s.core.Snapshot().Phase())
 	}
 	select {
 	case w := <-s.writes:
@@ -77,6 +77,9 @@ func bootstrapSessionProtocol(s *session) error {
 		fixtureCompleteWrite(s, w)
 	default:
 		return errors.New("fixture handshake did not queue CEA")
+	}
+	if s.core.Snapshot().Phase() != protocol.Open {
+		return fmt.Errorf("fixture handshake post-CEA phase=%v, want Open", s.core.Snapshot().Phase())
 	}
 	if peerState == IOpen {
 		a.state = IOpen
@@ -124,6 +127,18 @@ func ensureSessionProtocol(s *session) {
 }
 
 func fixtureCompleteWrite(s *session, w writeRequest) {
+	if s.actor != nil {
+		select {
+		case <-s.actor.done:
+			// Synthetic fixtures such as outboundTestManager close a.done before
+			// manually driving writes; temporarily restore an open channel so
+			// s.writeProtocol posts WrittenStage into a.events deterministically.
+			orig := s.actor.done
+			s.actor.done = make(chan struct{})
+			defer func() { s.actor.done = orig }()
+		default:
+		}
+	}
 	s.writeProtocol(w)
 	for len(s.actor.events) > 0 {
 		s.actor.handle(<-s.actor.events)
