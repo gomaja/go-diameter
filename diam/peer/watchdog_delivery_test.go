@@ -24,7 +24,7 @@ func TestManagerWatchdogExpiryWaitsForAdmittedReceives(t *testing.T) {
 			msg := testDWA(t, a)
 			if !dwa {
 				var err error
-				msg, err = base.BuildDWR(a.m.dictionary(), testBase("known.example.net"), 0)
+				msg, err = base.BuildDWR(a.m.dictionary(), testBase("known.example.net"))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -134,7 +134,7 @@ func TestManagerWatchdogReceiptBacklogDoesNotExtendTw(t *testing.T) {
 		a.m.mu.Unlock()
 		a.m.wg.Add(1)
 		go s.dispatch()
-		request, err := base.BuildDWR(a.m.dictionary(), testBase("known.example.net"), 0)
+		request, err := base.BuildDWR(a.m.dictionary(), testBase("known.example.net"))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -74,7 +74,7 @@ func watchdogRequest(t *testing.T) *diam.Message {
 	testDict := newTestDictionary(creditcontrol.Dictionary())
 
 	t.Helper()
-	m, e := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+	m, e := base.BuildDWR(testDict, testBase("known.example.net"))
 	if e != nil {
 		t.Fatal(e)
 	}

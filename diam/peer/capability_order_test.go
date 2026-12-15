@@ -56,7 +56,7 @@ func TestQueuedCERPrecedesMalformedRequest(t *testing.T) {
 	if err := s.enqueue(cer); err != nil {
 		t.Fatal(err)
 	}
-	req, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+	req, err := base.BuildDWR(testDict, testBase("known.example.net"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestCERAndMalformedRequestArrivalOrderOnWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+	req, err := base.BuildDWR(testDict, testBase("known.example.net"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestCERAndMalformedRequestArrivalOrderOnWire(t *testing.T) {
 			}
 		}
 	}
-	next, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+	next, err := base.BuildDWR(testDict, testBase("known.example.net"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestManagerRejectsNonCEAOnWire(t *testing.T) {
 			case "CER":
 				msg, err = base.BuildCER(testDict, testBase("known.example.net"))
 			case "DWR", "malformed-DWR":
-				msg, err = base.BuildDWR(testDict, testBase("known.example.net"), 0)
+				msg, err = base.BuildDWR(testDict, testBase("known.example.net"))
 			case "DWA":
 				msg = diam.NewRequest(diam.DeviceWatchdog, 0, testDict).Answer(diam.Success)
 			case "application":

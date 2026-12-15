@@ -8,7 +8,9 @@ import (
 )
 
 func TestDisabledClientWatchdogDoesNotRetainReceipts(t *testing.T) {
-	p := newProtocolClientWire(t, nil)
+	p := newProtocolClientWire(t, func(c *Client) {
+		c.Handler.cfg.AllowUntrackedAnswers = true
+	})
 	p.send(t, protocolClientCEA(p.cer, diam.Success))
 	if result := p.dialResult(t); result.err != nil {
 		t.Fatal(result.err)

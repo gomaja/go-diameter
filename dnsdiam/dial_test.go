@@ -22,7 +22,17 @@ type heldClock struct {
 func TestPlainDialRejectsClosedAuthorizationAndUnicodeIdentity(t *testing.T) {
 	for _, host := range []string{"peek.example.net", "peeK.example.net"} {
 		t.Run(host, func(t *testing.T) {
-			addr := fixturePeer(t, fixtureSettings(host, "example.net"), nil, nil)
+			peerSettings := fixtureSettings("peek.example.net", "example.net")
+			if host != "peek.example.net" {
+				// Emit a non-ASCII Origin-Host on the wire to verify client-side rejection
+				// even though local Settings.Validate rejects non-ASCII OriginHost.
+				peerSettings.OnCEA = func(_ diam.Conn, m *diam.Message) {
+					if a, err := m.FindAVP(avp.OriginHost, 0); err == nil {
+						a.Data = datatype.DiameterIdentity(host)
+					}
+				}
+			}
+			addr := fixturePeer(t, peerSettings, nil, nil)
 			d := liveDiscovery(t, addr, TCP)
 			resolver := d.cfg.Resolver.(*fakeResolver)
 			key := lookupKey{"_diameters._tcp.example.net.", TypeSRV}

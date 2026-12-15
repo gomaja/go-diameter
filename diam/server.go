@@ -210,14 +210,19 @@ type conn struct {
 	// generation is retired, closed, or fenced after a terminal write error.
 	writeClosed    chan struct{}
 	writeCloseOnce sync.Once
+	localClosed    chan struct{}
+	localCloseOnce sync.Once
 	writeFenced    atomic.Bool
 	// accepted marks a connection taken from a listener by Serve. Dialed
 	// connections share serve but run the client side of the handshake.
 	accepted bool
+	serving  atomic.Bool
 	closed   atomic.Bool
 
 	hwg           sync.WaitGroup // tracks in-flight handler goroutines
 	sem           chan struct{}  // bounds concurrent handlers; nil = unbounded/sequential
+	ctrlSem       chan struct{}  // bounds concurrent base protocol controls (CER/CEA/DWR/DWA/DPR/DPA)
+	admSem        chan struct{}  // bounds concurrent protocol admission for non-control messages
 	drainSem      chan struct{}  // bounds concurrent drain answers/controls; nil = unbounded/sequential
 	dispatchOrder dispatchQueue  // pending reader callbacks
 
@@ -249,6 +254,44 @@ func (c *conn) closeNotify() <-chan struct{} {
 // MultistreamConn retains its transport-owned asynchronous error observer.
 func (c *conn) readDone() <-chan struct{} {
 	return c.closeSignal(false)
+}
+
+// orderedEOF closes once the read loop exits AND every message decoded before
+// EOF has released its BeginDispatch admission barrier.
+func (c *conn) orderedEOF() <-chan struct{} {
+	return c.dispatchOrder.orderedEOF()
+}
+
+func (c *conn) localClosedCh() <-chan struct{} {
+	return c.localClosed
+}
+
+// trackAsyncWork registers an asynchronously queued application callback on
+// this generation's WaitGroup and active handler counter so DispatchDone,
+// Shutdown, and Closed wait for it to finish.
+func (c *conn) trackAsyncWork() (func(), bool) {
+	c.drainMu.Lock()
+	if c.dispatchEnded {
+		c.drainMu.Unlock()
+		return nil, false
+	}
+	c.active++
+	c.hwg.Add(1)
+	c.drainMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.finishDispatch()
+			c.hwg.Done()
+		})
+	}, true
+}
+
+func (c *conn) dispatchLimits() (int, int) {
+	if c.server == nil {
+		return 0, 0
+	}
+	return c.server.MaxConcurrentHandlers, c.server.MaxQueuedHandlers
 }
 
 func (c *conn) closeSignal(monitor bool) <-chan struct{} {
@@ -324,6 +367,7 @@ func (c *conn) readMessage() (m *Message, err error) {
 
 // Serve a new connection.
 func (c *conn) serve() {
+	c.serving.Store(true)
 	p := c.owner
 	defer func() {
 		c.finishInit(false)
@@ -334,6 +378,10 @@ func (c *conn) serve() {
 			c = p.current
 			p.mu.Unlock()
 		}
+		// Mark read-loop end before waiting on concurrent handlers so waiting
+		// protocol consumers (e.g. Disconnect) see EOF right after all pre-EOF
+		// BeginDispatch barriers commit, without waiting on unrelated callbacks.
+		c.dispatchOrder.markReadEnded()
 		// Finish already received messages before normal EOF closure.
 		c.hwg.Wait()
 		if err := p.close(); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -419,18 +467,37 @@ func (c *conn) serve() {
 			break
 		}
 		if c.accepted && c.server.RenewAcceptedCER && isAcceptedCER(m) {
-			if h, ok := HandlerAs[AcceptedCERHandler](c.server.handler()); ok {
+			rh, cerh := resolveAcceptedRenewal(c.server.handler())
+			if rh != nil {
 				if !c.waitAdmission(time.Now().Add(c.server.retirementTimeout())) {
 					c.log(slog.LevelWarn, "diam: CER renewal admission timeout; closing connection")
 					_ = p.close()
 					break
 				}
-				if h.CanRenewAcceptedCER(c.writer) {
+				if release, claimed := rh.BeginAcceptedCERRenewal(c.writer); claimed {
+					next := c.renew(AcceptedCERRenewal, nil)
+					if release != nil {
+						release(next != nil)
+					}
+					if next == nil {
+						break
+					}
+					c = next
+					c.serving.Store(true)
+				}
+			} else if cerh != nil {
+				if !c.waitAdmission(time.Now().Add(c.server.retirementTimeout())) {
+					c.log(slog.LevelWarn, "diam: CER renewal admission timeout; closing connection")
+					_ = p.close()
+					break
+				}
+				if cerh.CanRenewAcceptedCER(c.writer) {
 					next := c.renew(AcceptedCERRenewal, nil)
 					if next == nil {
 						break
 					}
 					c = next
+					c.serving.Store(true)
 				}
 			}
 		}
@@ -613,6 +680,52 @@ func (c *conn) admitWhileDrainingLocked(m *Message, active int) bool {
 	return false
 }
 
+func hasProtocolControlDispatch(h Handler) bool {
+	for cur := h; cur != nil; {
+		if transport.HasProtocolControlDispatch(cur) {
+			return true
+		}
+		u, ok := cur.(interface{ Unwrap() Handler })
+		if !ok {
+			return false
+		}
+		cur = u.Unwrap()
+	}
+	return false
+}
+
+// resolveAcceptedRenewal walks the handler chain in outer-to-inner wrapper
+// order and returns the first layer implementing AcceptedRenewalHandler or
+// AcceptedCERHandler so an outer middleware policy cannot be bypassed by an
+// inner protocol handler.
+func resolveAcceptedRenewal(h Handler) (AcceptedRenewalHandler, AcceptedCERHandler) {
+	for cur := h; cur != nil; {
+		if rh, ok := cur.(AcceptedRenewalHandler); ok {
+			return rh, nil
+		}
+		if cerh, ok := cur.(AcceptedCERHandler); ok {
+			return nil, cerh
+		}
+		u, ok := cur.(interface{ Unwrap() Handler })
+		if !ok {
+			return nil, nil
+		}
+		cur = u.Unwrap()
+	}
+	return nil, nil
+}
+
+func isBaseControlMessage(m *Message) bool {
+	if m == nil || m.Header == nil || m.Header.ApplicationID != 0 {
+		return false
+	}
+	switch m.Header.CommandCode {
+	case CapabilitiesExchange, DeviceWatchdog, DisconnectPeer:
+		return true
+	}
+	return false
+}
+
 // dispatch invokes the handler for m either in the current goroutine
 // (sequential, default) or in a new goroutine (concurrent), depending
 // on Server.MaxConcurrentHandlers. A positive value bounds concurrency
@@ -628,36 +741,78 @@ func (c *conn) dispatch(m *Message) {
 		c.drainMu.Unlock()
 		return
 	}
-	c.prepareDispatch(m)
+	sequential := c.server.MaxConcurrentHandlers == 0
+	if sequential {
+		c.prepareDispatchSequential(m, !c.hasUnreadBufferedBytes())
+	} else {
+		c.prepareDispatch(m)
+	}
 	c.active++
 	c.drainMu.Unlock()
-	if c.server.MaxConcurrentHandlers == 0 {
+	if sequential {
 		// Sequential dispatch preserves the historical Handler contract.
 		defer c.finishDispatch()
+		defer c.dispatchOrder.leaveSequentialDispatch()
 		defer m.releaseDispatch()
 		serverHandler{c.server}.ServeDIAM(c.writer, m)
 		return
 	}
 	var releaseSem chan struct{}
 	if !draining && c.sem != nil {
-		select {
-		case c.sem <- struct{}{}:
-			releaseSem = c.sem
-		case <-c.drainCh:
-			// Shutdown began while this message waited for a worker slot.
-			// Re-evaluate under draining admission so a needed answer does
-			// not deadlock behind active handlers waiting for it.
-			c.drainMu.Lock()
-			admit := c.admitWhileDrainingLocked(m, c.active-1)
-			c.drainMu.Unlock()
-			if !admit {
+		if c.ctrlSem != nil && hasProtocolControlDispatch(c.dispatchHandler()) {
+			target := c.admSem
+			if isBaseControlMessage(m) {
+				target = c.ctrlSem
+			}
+			select {
+			case target <- struct{}{}:
+				releaseSem = target
+			case <-c.drainCh:
+				c.drainMu.Lock()
+				admit := c.admitWhileDrainingLocked(m, c.active-1)
+				c.drainMu.Unlock()
+				if !admit {
+					m.releaseDispatch()
+					c.finishDispatch()
+					return
+				}
+				select {
+				case c.drainSem <- struct{}{}:
+					releaseSem = c.drainSem
+				case <-c.writeClosed:
+					m.releaseDispatch()
+					c.finishDispatch()
+					return
+				}
+			case <-c.writeClosed:
 				m.releaseDispatch()
 				c.finishDispatch()
 				return
 			}
+		} else {
 			select {
-			case c.drainSem <- struct{}{}:
-				releaseSem = c.drainSem
+			case c.sem <- struct{}{}:
+				releaseSem = c.sem
+			case <-c.drainCh:
+				// Shutdown began while this message waited for a worker slot.
+				// Re-evaluate under draining admission so a needed answer does
+				// not deadlock behind active handlers waiting for it.
+				c.drainMu.Lock()
+				admit := c.admitWhileDrainingLocked(m, c.active-1)
+				c.drainMu.Unlock()
+				if !admit {
+					m.releaseDispatch()
+					c.finishDispatch()
+					return
+				}
+				select {
+				case c.drainSem <- struct{}{}:
+					releaseSem = c.drainSem
+				case <-c.writeClosed:
+					m.releaseDispatch()
+					c.finishDispatch()
+					return
+				}
 			case <-c.writeClosed:
 				m.releaseDispatch()
 				c.finishDispatch()
@@ -693,9 +848,31 @@ func (c *conn) dispatch(m *Message) {
 	}()
 }
 
+// hasUnreadBufferedBytes reports whether the read loop still holds already-read
+// wire bytes in bufio.Reader or orderedReader. Must only be called on the
+// connection's serve goroutine (the sole reader of c.buf.Reader and or.pending).
+func (c *conn) hasUnreadBufferedBytes() bool {
+	if c.buf != nil && c.buf.Reader != nil && c.buf.Reader.Buffered() > 0 {
+		return true
+	}
+	if p := c.owner; p != nil && p.sr != nil {
+		p.sr.Lock()
+		r := p.sr.r
+		p.sr.Unlock()
+		if or, ok := r.(*orderedReader); ok && len(or.pending.data) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // RFC 6733 §§5.6 and 7: admission observes reader order even when a wrapper
 // consumes a callback instead of forwarding it to the protocol handler.
 func (c *conn) prepareDispatch(m *Message) {
+	c.prepareDispatchSequential(m, false)
+}
+
+func (c *conn) prepareDispatchSequential(m *Message, sequentialEmpty bool) {
 	if m == nil {
 		return
 	}
@@ -713,6 +890,9 @@ func (c *conn) prepareDispatch(m *Message) {
 		queue.tail.next = barrier
 	}
 	queue.tail = barrier
+	if sequentialEmpty {
+		queue.inSequentialDispatch = true
+	}
 	m.dispatch = barrier
 }
 
@@ -767,6 +947,10 @@ func (c *conn) dictionary() *dict.Parser {
 // It implements the Conn and CloseNotifier interfaces.
 type response struct {
 	transport.Signal
+	transport.OrderedEOFSignal
+	transport.LocalCloseSignal
+	transport.WorkTracker
+	transport.DispatchLimits
 	transport.WriteCloseDefer
 	conn     *conn           // socket, reader and writer
 	xmu      sync.Mutex      // guards ctx
@@ -1216,6 +1400,7 @@ func (c *conn) close() error {
 	}
 	c.closed.Store(true)
 	c.fenceWrites()
+	c.markLocalClosed()
 	abort := c.writeAbortPending
 	c.writeClosePending = false
 	c.writeAbortPending = false
@@ -1226,6 +1411,9 @@ func (c *conn) close() error {
 	c.owner.closed = true
 	c.owner.mu.Unlock()
 	c.notifyClientGone()
+	if !c.serving.Load() {
+		c.dispatchOrder.markReadEnded()
+	}
 	if abort {
 		if !c.owner.aborted.CompareAndSwap(false, true) {
 			return net.ErrClosed
@@ -1622,8 +1810,15 @@ type Server struct {
 	//                 completion before the next is read. Preserves the
 	//                 historical Handler contract.
 	//   >0          - concurrent dispatch bounded by this many in-flight
-	//                 handlers per connection; once reached, the read
-	//                 loop blocks until a slot frees.
+	//                 handlers per connection. For raw handlers, once reached
+	//                 the read loop blocks until a slot frees. For protocol
+	//                 handlers such as sm.StateMachine, protocol admission and
+	//                 base controls (CER/CEA/DWR/DWA/DPR/DPA) stay decoupled
+	//                 from application callbacks, bounding concurrent
+	//                 application requests and concurrent matched answers
+	//                 separately to MaxConcurrentHandlers while buffering
+	//                 excess work up to MaxQueuedHandlers (returning RFC 6733
+	//                 §7.1.3/§7.1.5 overload errors when full).
 	//   <0          - unbounded concurrent dispatch (not recommended for
 	//                 untrusted peers).
 	//
@@ -1650,6 +1845,15 @@ type Server struct {
 	// intercept it must delegate synchronously or take responsibility themselves.
 	// Shared application state still needs its own synchronization.
 	MaxConcurrentHandlers int
+
+	// MaxQueuedHandlers optionally bounds the per-connection application queue
+	// used by protocol-owning handlers (such as sm.StateMachine) when
+	// MaxConcurrentHandlers > 0. Zero defaults to max(MaxConcurrentHandlers*4, 64).
+	// When the queue is full, excess application requests are rejected with
+	// DIAMETER_TOO_BUSY (3004, when Destination-Host is present per RFC 6733
+	// §7.1.3) or DIAMETER_UNABLE_TO_COMPLY (5012) without stalling protocol
+	// reads or watchdog/disconnect traffic.
+	MaxQueuedHandlers int
 
 	// OnNewConnection, if non-nil, is invoked once per accepted connection
 	// after the transport is fully established (TLS handshake complete, if
@@ -1822,6 +2026,7 @@ func (srv *Server) Close() error {
 const (
 	shutdownWorkerLimit = 64
 	abortWorkerLimit    = 32
+	controlWorkerMin    = 16
 )
 
 func (srv *Server) shutdownSnapshot() (listeners []net.Listener, conns []*physicalConn, handshaking []*physicalConn) {

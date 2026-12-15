@@ -278,17 +278,16 @@ func TestWatchdogReopenSuppressesApplicationButAnswersDWR(t *testing.T) {
 	if len(s.writes) != 0 {
 		t.Fatal("application message dispatched in REOPEN")
 	}
-	if tw.active {
-		t.Fatal("decoded REOPEN traffic did not reset its recovery timer")
+	if !tw.active {
+		t.Fatal("non-DWA REOPEN traffic reset its recovery timer")
 	}
-	tw = clock.timers[len(clock.timers)-1]
-	dwr, err := base.BuildDWR(a.m.dictionary(), testBase("known.example.net"), 0)
+	dwr, err := base.BuildDWR(a.m.dictionary(), testBase("known.example.net"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.onWire(event{s: s, msg: dwr})
-	if tw.active {
-		t.Fatal("peer DWR did not reset the recovery timer")
+	if !tw.active {
+		t.Fatal("peer DWR reset the REOPEN recovery timer")
 	}
 	if len(s.writes) != 1 || (<-s.writes).msg.Header.CommandFlags&diam.RequestFlag != 0 {
 		t.Fatal("peer DWR not answered")

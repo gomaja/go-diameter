@@ -76,6 +76,7 @@ func newClientStartupForTest(t *testing.T, delayAddress bool) *clientStartupForT
 	cli := newLivenessClient(t)
 	cli.EnableWatchdog = false
 	cli.Handler.cfg.HostIPAddresses = nil
+	cli.Handler.baseCaps.HostIPAddresses = nil
 	cli.RetransmitInterval = time.Hour
 	f := &clientStartupForTest{
 		rw:      &clientAlreadyClosedTransport{closed: make(chan struct{})},

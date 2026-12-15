@@ -130,7 +130,7 @@ func BuildCEA(request *diam.Message, cfg Settings, resultCode uint32) (*diam.Mes
 }
 
 // BuildDWR constructs the RFC 6733 §5.5.1 request.
-func BuildDWR(dictionary *dict.Parser, cfg Settings, osid uint32) (*diam.Message, error) {
+func BuildDWR(dictionary *dict.Parser, cfg Settings) (*diam.Message, error) {
 	m := diam.NewRequest(diam.DeviceWatchdog, 0, dictionary)
 	if _, err := m.NewAVP(avp.OriginHost, avp.Mbit, 0, cfg.OriginHost); err != nil {
 		return nil, err
@@ -139,7 +139,7 @@ func BuildDWR(dictionary *dict.Parser, cfg Settings, osid uint32) (*diam.Message
 		return nil, err
 	}
 	if cfg.OriginStateID != 0 {
-		if _, err := m.NewAVP(avp.OriginStateID, avp.Mbit, 0, datatype.Unsigned32(osid)); err != nil {
+		if _, err := m.NewAVP(avp.OriginStateID, avp.Mbit, 0, cfg.OriginStateID); err != nil {
 			return nil, err
 		}
 	}

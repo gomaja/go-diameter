@@ -19,12 +19,25 @@ type DWR struct {
 }
 
 // Parse parses and validates the given message, and returns nil when
-// all AVPs are ok.
+// all AVPs are ok. Each invocation parses into a fresh state and replaces
+// the receiver so reusing a DWR instance never carries stale fields.
 func (dwr *DWR) Parse(m *diam.Message) error {
-	parsed := &base.DWR{OriginHost: dwr.OriginHost, OriginRealm: dwr.OriginRealm, OriginStateID: dwr.OriginStateID}
+	parsed := new(base.DWR)
 	err := parsed.Parse(m)
-	dwr.OriginHost = parsed.OriginHost
-	dwr.OriginRealm = parsed.OriginRealm
-	dwr.OriginStateID = parsed.OriginStateID
+	*dwr = DWR{
+		OriginHost:    parsed.OriginHost,
+		OriginRealm:   parsed.OriginRealm,
+		OriginStateID: parsed.OriginStateID,
+	}
 	return adaptError(err)
+}
+
+// ValidateAndParse runs full RFC 6733 base header, direction, grammar,
+// cardinality, and AVP type validation before semantic DWR parsing.
+func (dwr *DWR) ValidateAndParse(m *diam.Message) error {
+	if err := validateBaseCommand(m, diam.DeviceWatchdog, true); err != nil {
+		*dwr = DWR{}
+		return err
+	}
+	return dwr.Parse(m)
 }

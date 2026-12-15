@@ -327,8 +327,9 @@ func TestManagerCoreValidActivityAndOwnedDWATCP(t *testing.T) {
 	}
 }
 
-// Reconnect enters REOPEN through the real transport lifecycle. The adopted
-// #108 policy refreshes Tw on decoded traffic while preserving Appendix A's
+// Reconnect enters REOPEN through the real transport lifecycle. Per RFC 3539
+// Appendix A, non-DWA traffic in REOPEN must not reset Tw (preventing
+// indefinite recovery postponement under continuous traffic) and preserves the
 // three successful DWA requirement and application admission gate.
 func TestManagerCoreReopenActivityTCP(t *testing.T) {
 	for _, dialed := range []bool{false, true} {
@@ -362,8 +363,8 @@ func TestManagerCoreReopenActivityTCP(t *testing.T) {
 					p.receiveError(t, msg, reply)
 				}
 				after := p.state(t)
-				if after.timer == nil || after.timer == before.timer || after.token == before.token || after.health != WatchdogReopen || !after.pending || after.num != 0 || p.m.Peers()[0].Eligible {
-					t.Errorf("REOPEN activity failed reset-only contract: before=%+v after=%+v", before, after)
+				if after.timer == nil || after.timer != before.timer || after.token != before.token || after.health != WatchdogReopen || !after.pending || after.num != 0 || p.m.Peers()[0].Eligible {
+					t.Errorf("REOPEN non-DWA activity altered recovery timer or state: before=%+v after=%+v", before, after)
 				}
 				for want := 1; want <= 3; want++ {
 					dwa, err := base.BuildDWA(probe, testBase("known.example.net"))

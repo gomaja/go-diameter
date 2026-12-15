@@ -15,7 +15,7 @@ import (
 // completion order, panics, abandoned batches and route removal. RFC 6733 §5.4: each wire DPA
 // reflects the request handlers still owed at its admission point.
 func FuzzAcceptedHandlerAccounting(f *testing.F) {
-	for _, seed := range [][]byte{{}, {1}, {0}, {3}, {5}, {7}, {9}, {11}, {1, 0, 5, 9, 3}, {1, 1, 1, 1}, {17}, {33}, {49}, {51}, {1, 49, 0, 7}} {
+	for _, seed := range [][]byte{{}, {1}, {0}, {3}, {5}, {7}, {9}, {11}, {1, 0, 5, 9, 3}, {1, 1, 1, 1}, {17}, {33}, {49}, {51}, {1, 49, 0, 7}, {19, 1}} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, operations []byte) {
@@ -48,6 +48,7 @@ func FuzzAcceptedHandlerAccounting(f *testing.F) {
 		}
 		var pending []committed
 		remaining := 0
+		aborted := false
 		run := func(item committed) {
 			t.Helper()
 			mux := sm.mux
@@ -70,6 +71,7 @@ func FuzzAcceptedHandlerAccounting(f *testing.F) {
 			var wantPanic any
 			if item.flags&16 != 0 {
 				wantPanic = "synthetic pre-admit panic"
+				aborted = true
 			} else if item.flags&4 != 0 && item.flags&8 == 0 {
 				wantPanic = "synthetic handler panic"
 			}
@@ -91,6 +93,12 @@ func FuzzAcceptedHandlerAccounting(f *testing.F) {
 			for _, effect := range item.batch.effects {
 				admitted = admitted || effect.Kind == protocol.Admit
 			}
+			if aborted {
+				if admitted {
+					t.Fatalf("closed core admitted application message: flags=%02x effects=%v", flags, item.batch.effects)
+				}
+				continue
+			}
 			if !admitted {
 				t.Fatalf("application message not admitted: flags=%02x effects=%v", flags, item.batch.effects)
 			}
@@ -105,6 +113,15 @@ func FuzzAcceptedHandlerAccounting(f *testing.F) {
 		}
 		probe := func(sequence uint32) {
 			t.Helper()
+			if got := state.runningHandlers.Load(); got != int64(remaining) {
+				t.Fatalf("running handlers=%d; want=%d", got, remaining)
+			}
+			if aborted {
+				if !c.Closed() || state.snapshot().Phase() != protocol.Closed {
+					t.Fatalf("aborted hook left connection open: closed=%t phase=%v", c.Closed(), state.snapshot().Phase())
+				}
+				return
+			}
 			dpr := diam.NewMessage(diam.DisconnectPeer, diam.RequestFlag, 0, 100+sequence, 200+sequence, c.Dictionary())
 			dpr.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("saved.example")))
 			dpr.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example")))

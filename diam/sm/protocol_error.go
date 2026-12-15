@@ -37,13 +37,21 @@ func protocolAnswerCode(m *diam.Message) uint32 {
 	if m == nil {
 		return 0
 	}
+	var code uint32
+	found := false
 	for _, a := range m.AVP {
 		if a != nil && a.Code == avp.ResultCode && a.VendorID == 0 {
-			if v, ok := a.Data.(datatype.Unsigned32); ok {
-				return uint32(v)
+			if found {
+				// Duplicate Result-Code AVP is invalid per RFC 6733 §5.3.2.
+				return 0
 			}
-			return 0
+			v, ok := a.Data.(datatype.Unsigned32)
+			if !ok {
+				return 0
+			}
+			code = uint32(v)
+			found = true
 		}
 	}
-	return 0
+	return code
 }

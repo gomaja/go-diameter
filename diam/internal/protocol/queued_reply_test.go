@@ -10,7 +10,7 @@ import (
 type queuedReplyCompleter interface{ CompleteQueuedReply(Input) bool }
 
 func TestQueuedReplyCompletionPreservesOtherObligations(t *testing.T) {
-	for _, name := range []string{"success", "post-hook length", "short", "long", "connection", "kind", "queue stage", "skipped stage", "error", "not queued", "not reported", "close after", "handshake", "control", "unknown token", "closing", "closed"} {
+	for _, name := range []string{"success", "post-hook length", "short", "long", "connection", "kind", "queue stage", "skipped stage", "error", "not queued", "not reported", "close after", "handshake", "peer DPA", "control", "unknown token", "closing", "closed"} {
 		t.Run(name, func(t *testing.T) {
 			c := machine(t)
 			c.phase = Open
@@ -47,6 +47,8 @@ func TestQueuedReplyCompletionPreservesOtherObligations(t *testing.T) {
 				op.closeAfter = true
 			case "handshake":
 				op.handshake = true
+			case "peer DPA":
+				op.peerDPA = true
 			case "control":
 				op.control = &control{command: diam.DisconnectPeer, logical: true, writers: 1}
 			case "unknown token":

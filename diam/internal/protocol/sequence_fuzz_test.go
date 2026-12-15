@@ -13,14 +13,15 @@ import (
 // It uses semantic events and its own state numbers, never Core guards or the
 // watchdog transition implementation. Exact packet/error rows live in tables.
 type sequenceModel struct {
-	phase                                                                              int // 0 unadmitted, 1 outbound, 2 active, 3 draining, 4 dead, 5 retired
+	phase                                                                              int // 0 unadmitted, 1 outbound, 2 active, 3 draining, 4 dead, 5 retired, 6 sendingCEA
 	initiator, started, candidate, callback, ready, frozen, localDPR, dprSent, cerSent bool
 	handTimer, closeTimer                                                              bool
-	queued, dprWritten, earlyDPA                                                       bool
+	queued, cerWritten, earlyCEA, dprWritten, earlyDPA, localDPADone                   bool
+	pendingPeerDPAs                                                                    int
 }
 
 func (m *sequenceModel) step(action byte) {
-	if m.phase >= 4 {
+	if m.phase == 4 || m.phase == 5 {
 		return
 	}
 	switch action {
@@ -33,6 +34,9 @@ func (m *sequenceModel) step(action byte) {
 			}
 		}
 	case 1: // received valid CER
+		if m.phase == 6 || m.earlyCEA {
+			break
+		}
 		switch m.phase {
 		case 0:
 			if m.initiator {
@@ -49,12 +53,21 @@ func (m *sequenceModel) step(action byte) {
 		}
 	case 2:
 		if m.phase == 0 && m.candidate {
-			m.phase = 2
 			m.candidate = false
-			m.handTimer = false
+			if m.queued {
+				m.phase = 2
+				m.handTimer = false
+			} else {
+				m.phase = 6
+			}
 		}
 	case 3:
-		if m.phase == 2 {
+		switch m.phase {
+		case 6:
+			m.phase = 2
+			m.handTimer = false
+			m.callback = true
+		case 2:
 			m.callback = true
 		} // CEA reply completed
 	case 4:
@@ -62,6 +75,9 @@ func (m *sequenceModel) step(action byte) {
 			m.ready = true
 		}
 	case 5: // application request
+		if m.phase == 6 || m.earlyCEA {
+			break
+		}
 		if m.phase == 0 || m.phase == 1 {
 			m.end(4)
 		}
@@ -73,8 +89,11 @@ func (m *sequenceModel) step(action byte) {
 			m.localDPR = true
 		}
 	case 7:
-		if m.phase == 3 {
+		if m.phase == 3 && !m.frozen {
 			m.frozen = true
+			if !m.localDPR {
+				m.pendingPeerDPAs++
+			}
 		}
 	case 8:
 		if m.phase == 1 {
@@ -84,9 +103,12 @@ func (m *sequenceModel) step(action byte) {
 			m.dprSent = true
 		}
 	case 9:
+		if m.phase == 6 || m.earlyCEA {
+			break
+		}
 		if m.phase == 3 && m.dprSent {
 			if m.queued || m.dprWritten {
-				m.end(4)
+				m.completeLocalDPA()
 			} else {
 				m.earlyDPA = true
 			}
@@ -103,24 +125,39 @@ func (m *sequenceModel) step(action byte) {
 	case 13:
 		m.end(4)
 	case 14: // received valid CEA
+		if m.phase == 6 || m.earlyCEA {
+			break
+		}
 		if m.phase == 1 && m.cerSent {
-			m.phase = 2
-			m.callback = true
-			m.handTimer = false
+			if m.queued || m.cerWritten {
+				m.phase = 2
+				m.callback = true
+				m.handTimer = false
+			} else {
+				m.earlyCEA = true
+			}
 		} else if m.phase == 0 && !m.initiator {
 			m.end(4)
 		}
 	case 15: // received DPR
+		if m.phase == 6 || m.earlyCEA {
+			break
+		}
 		if m.phase == 0 || m.phase == 1 {
 			m.end(4)
 		} else if m.phase == 2 && m.ready {
 			m.phase = 3
 			m.ready = false
 			m.closeTimer = true
+		} else if m.phase == 3 && m.frozen {
+			m.pendingPeerDPAs++
 		}
 	case 16: // queue acceptance; queued responder CEA makes callback ready
 	case 17: // write failure handled separately against a live send
 	case 18: // uncorrelated DPA
+		if m.phase == 6 || m.earlyCEA {
+			break
+		}
 		if m.phase == 0 || m.phase == 1 {
 			m.end(4)
 		}
@@ -131,6 +168,9 @@ func (m *sequenceModel) step(action byte) {
 		}
 	case 21: // unsupported application handed back to core
 	case 22: // owned application answer
+		if m.phase == 6 || m.earlyCEA {
+			break
+		}
 		if m.phase == 0 || m.phase == 1 {
 			m.end(4)
 		}
@@ -143,7 +183,31 @@ func (m *sequenceModel) end(phase int) {
 	m.callback = false
 	m.handTimer = false
 	m.closeTimer = false
+	m.earlyCEA = false
 	m.earlyDPA = false
+	m.localDPADone = false
+	m.pendingPeerDPAs = 0
+}
+
+func (m *sequenceModel) completeLocalDPA() {
+	if m.pendingPeerDPAs > 0 {
+		m.localDPADone = true
+		return
+	}
+	m.end(4)
+}
+
+func (m *sequenceModel) writtenCER() {
+	if m.phase != 1 || !m.cerSent {
+		return
+	}
+	m.cerWritten = true
+	if m.earlyCEA {
+		m.earlyCEA = false
+		m.phase = 2
+		m.callback = true
+		m.handTimer = false
+	}
 }
 
 // A matched answer can precede the synchronous writer's return. Its logical
@@ -154,10 +218,24 @@ func (m *sequenceModel) writtenDPR() {
 	}
 	m.dprWritten = true
 	if m.earlyDPA {
+		m.earlyDPA = false
+		m.completeLocalDPA()
+	}
+}
+
+func (m *sequenceModel) writtenPeerDPA() {
+	if m.phase != 3 || m.pendingPeerDPAs == 0 {
+		return
+	}
+	m.pendingPeerDPAs--
+	if m.pendingPeerDPAs == 0 && m.localDPADone {
 		m.end(4)
 	}
 }
-func modelPhase(p int) Phase { return [...]Phase{PreCER, WaitCEA, Open, Closing, Closed, Retired}[p] }
+
+func modelPhase(p int) Phase {
+	return [...]Phase{PreCER, WaitCEA, Open, Closing, Closed, Retired, SendingCEA}[p]
+}
 
 type sequenceRunner struct {
 	c                           *Core
@@ -393,7 +471,7 @@ func FuzzProtocolSequences(f *testing.F) {
 				in.Ownership = 99
 			}
 			before := c.Snapshot()
-			wasTerminal := model.phase >= 4
+			wasTerminal := model.phase == 4 || model.phase == 5
 			// Completions only matter when the runner still owns the operation.
 			send, live := r.lastSend()
 			switch action {
@@ -401,8 +479,14 @@ func FuzzProtocolSequences(f *testing.F) {
 				if live && send.Message.Header.CommandCode == diam.CapabilitiesExchange && send.Message.Header.CommandFlags&diam.RequestFlag == 0 {
 					model.step(action)
 				}
+				if live && send.Message.Header.CommandCode == diam.CapabilitiesExchange && send.Message.Header.CommandFlags&diam.RequestFlag != 0 {
+					model.writtenCER()
+				}
 				if live && send.Message.Header.CommandCode == diam.DisconnectPeer && send.Message.Header.CommandFlags&diam.RequestFlag != 0 {
 					model.writtenDPR()
+				}
+				if live && send.Message.Header.CommandCode == diam.DisconnectPeer && send.Message.Header.CommandFlags&diam.RequestFlag == 0 {
+					model.writtenPeerDPA()
 				}
 			case 16:
 				if cfg.QueueWrites && live && send.Message.Header.CommandCode == diam.CapabilitiesExchange && send.Message.Header.CommandFlags&diam.RequestFlag == 0 {

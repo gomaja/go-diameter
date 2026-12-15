@@ -29,6 +29,7 @@ type Phase uint8
 
 const (
 	PreCER Phase = iota
+	SendingCEA
 	WaitCEA
 	Open
 	Closing
@@ -117,6 +118,10 @@ type Config struct {
 	// the next write's actual error completes the handshake; otherwise the
 	// response timer reports timeout. This does not govern accepted peers.
 	KeepCERDeadlineAfterTransportLoss bool
+	// RequireAnswerOwnership discards unowned application answers (Ownership == 0)
+	// with ProtocolUnexpectedMessage instead of crediting watchdog health or
+	// admitting them to handlers (RFC 6733 §§3, 6.2.1).
+	RequireAnswerOwnership bool
 }
 
 // Reservation identifies a lease in the caller's shared application/control ID
@@ -191,6 +196,11 @@ type Input struct {
 	// Recovery seeds accepted activation from peer history, which cannot be
 	// selected until a validated CER identifies the peer.
 	Recovery bool
+	// SetWatchdog overrides Config.Watchdog and Config.WatchdogInterval for
+	// this connection generation during Activate.
+	SetWatchdog      bool
+	Watchdog         bool
+	WatchdogInterval time.Duration
 	// Resolved outside the core mutex before the first CER is built.
 	RefreshLocalAddresses        bool
 	LocalAddresses               []datatype.Address

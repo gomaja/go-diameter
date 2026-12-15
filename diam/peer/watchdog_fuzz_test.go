@@ -13,7 +13,7 @@ import (
 func FuzzManagedDWA(f *testing.F) {
 	testDict := newTestDictionary(creditcontrol.Dictionary())
 
-	request, err := base.BuildDWR(testDict, testBase("local.example.net"), 0)
+	request, err := base.BuildDWR(testDict, testBase("local.example.net"))
 	if err != nil {
 		f.Fatal(err)
 	}

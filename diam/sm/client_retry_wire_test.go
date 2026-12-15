@@ -43,6 +43,7 @@ func TestClientQueuedCERRetryStopsAfterCEA(t *testing.T) {
 		cli.MaxRetransmits = 3
 		cli.RetransmitInterval = time.Minute
 		cli.Handler.cfg.HostIPAddresses = []datatype.Address{{Family: datatype.AddressFamilyIPv4, Value: []byte{127, 0, 0, 1}}}
+		cli.Handler.baseCaps.HostIPAddresses = []datatype.Address{{Family: datatype.AddressFamilyIPv4, Value: []byte{127, 0, 0, 1}}}
 		cli.AuthApplicationID = []*diam.AVP{diam.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(4))}
 		cli.Handler.cfg.OnProtocolError = func(e diam.ProtocolErrorEvent) { opened <- e.Conn }
 		cli.Handler.cfg.OnHandshake = func(diam.Conn, *smpeer.Metadata) { close(handshake) }

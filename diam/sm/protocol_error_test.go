@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -189,6 +190,18 @@ func newProtocolWire(t *testing.T, configure func(*Settings), admit bool) *proto
 	if configure != nil {
 		configure(cfg)
 	}
+	var handshaked chan struct{}
+	if admit {
+		handshaked = make(chan struct{})
+		origOnHandshake := cfg.OnHandshake
+		var once sync.Once
+		cfg.OnHandshake = func(c diam.Conn, m *smpeer.Metadata) {
+			if origOnHandshake != nil {
+				origOnHandshake(c, m)
+			}
+			once.Do(func() { close(handshaked) })
+		}
+	}
 	p.sm = mustNewStateMachine(t, cfg, testDict)
 	opened := make(chan diam.Conn, 1)
 	dictionary := cfg.Dict
@@ -218,6 +231,11 @@ func newProtocolWire(t *testing.T, configure func(*Settings), admit bool) *proto
 		writeValidSMErrorCER(t, p.peer)
 		if m, err := diam.ReadMessage(p.peer, testDict); err != nil || !testResultCode(m, diam.Success) {
 			t.Fatalf("handshake: %v %v", m, err)
+		}
+		select {
+		case <-handshaked:
+		case <-time.After(10 * time.Second):
+			t.Fatal("accepted handshake publication missing")
 		}
 	}
 	return p

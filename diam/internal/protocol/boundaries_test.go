@@ -14,15 +14,21 @@ import (
 	"github.com/gomaja/go-diameter/diam/internal/base"
 )
 
-// #108/#128: handshake callback cannot precede the CEA send boundary.
+// Handshake publication and callback cannot precede the CEA send boundary.
 func TestAdmissionReleaseRequiresReady(t *testing.T) {
 	c := machine(t)
 	es := accept(t, c)
-	publish := find(t, es, Publish)
+	wantKinds(t, es, Send)
+	if c.Snapshot().Phase() != SendingCEA || c.Snapshot().Admission() != 0 || c.Snapshot().Ready() {
+		t.Fatal("synchronous responder published or opened before CEA completion")
+	}
+	queued := machine(t, func(cfg *Config) { cfg.QueueWrites = true })
+	qes := accept(t, queued)
+	publish := find(t, qes, Publish)
 	in := event(ReleaseAdmission)
 	in.Token = publish.Token
-	wantKinds(t, c.Handle(in))
-	if c.Snapshot().Ready() {
+	wantKinds(t, queued.Handle(in))
+	if queued.Snapshot().Ready() {
 		t.Fatal("released before CEA completion")
 	}
 }

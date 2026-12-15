@@ -143,6 +143,7 @@ func TestClientTLSWriteTimeoutBeforeCER(t *testing.T) {
 	cli.EnableWatchdog = false
 	cli.WriteTimeout = 30 * time.Millisecond
 	cli.Handler.cfg.HostIPAddresses = append(cli.Handler.cfg.HostIPAddresses, localhostAddress)
+	cli.Handler.baseCaps.HostIPAddresses = append(cli.Handler.baseCaps.HostIPAddresses, localhostAddress)
 	transport := tls.Client(rw, &tls.Config{ServerName: "synthetic.example", MinVersion: tls.VersionTLS12})
 	done := make(chan error, 1)
 	go func() {
@@ -174,6 +175,7 @@ func TestClientTLSAddressErrorBeforeHandshake(t *testing.T) {
 	cli := newLivenessClient(t)
 	cli.EnableWatchdog = false
 	cli.Handler.cfg.HostIPAddresses = nil
+	cli.Handler.baseCaps.HostIPAddresses = nil
 	transport := tls.Client(rw, &tls.Config{ServerName: "synthetic.example", MinVersion: tls.VersionTLS12})
 	done := make(chan error, 1)
 	go func() {

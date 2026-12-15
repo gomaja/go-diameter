@@ -55,7 +55,9 @@ func (o *watchdogOracle) apply(action byte) {
 				}
 			}
 		}
-	case 2, 3, 4: // mismatched DWA, rejected DWA, malformed repeated CER: activity only
+	case 2, 4: // mismatched DWA, malformed repeated CER: activity only
+	case 3: // rejected DWA consumes probe correlation without clearing Pending
+		o.outstanding = false
 	case 5: // valid non-DWA recovers without clearing Pending
 		if o.status == 1 {
 			o.status = 0
@@ -164,6 +166,7 @@ func FuzzWatchdogSequences(f *testing.F) {
 				in.Message = cer(t)
 			}
 			before := c.Snapshot()
+			beforeStatus, beforeOutstanding := oracle.status, oracle.outstanding
 			oracle.apply(action)
 			es := c.Handle(in)
 			for _, e := range es {
@@ -182,8 +185,14 @@ func FuzzWatchdogSequences(f *testing.F) {
 				if s.Phase() != Open || string(wd.State) != want || wd.Pending != oracle.pending || wd.NumDWA != oracle.answers {
 					t.Fatalf("sequence=%v index=%d action=%d got=%+v phase=%v oracle=%+v", data, index, action, wd, s.Phase(), oracle)
 				}
-				if action >= 1 && action <= 5 && s.Timer(WatchdogTimer).Deadline != at.Add(6*time.Second) {
-					t.Fatal("activity used processing time")
+				if action >= 1 && action <= 5 {
+					if beforeStatus != 2 || (action == 1 && beforeOutstanding) {
+						if s.Timer(WatchdogTimer).Deadline != at.Add(6*time.Second) {
+							t.Fatal("activity used processing time")
+						}
+					} else if s.Timer(WatchdogTimer) != before.Timer(WatchdogTimer) {
+						t.Fatalf("REOPEN non-recovery activity altered watchdog timer: before=%+v after=%+v", before.Timer(WatchdogTimer), s.Timer(WatchdogTimer))
+					}
 				}
 			} else {
 				want := [...]Phase{Closed, Retired, Closing}[oracle.status-3]

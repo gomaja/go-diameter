@@ -14,7 +14,7 @@ func TestAdmissionStateReadsFollowTransitions(t *testing.T) {
 		c := machine(t)
 		check(t, c, PreCER, false)
 		sent := find(t, accept(t, c), Send)
-		check(t, c, Open, false)
+		check(t, c, SendingCEA, false)
 		ready := find(t, c.Handle(complete(sent)), HandshakeReady)
 		check(t, c, Open, false)
 		release := event(ReleaseAdmission)

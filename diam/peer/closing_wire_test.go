@@ -739,7 +739,7 @@ func TestManagerClosingSentFailoverAnswerOnWire(t *testing.T) {
 	}
 	// A valid DWR reply follows each actor's completed admission/publication.
 	for i, c := range peers {
-		dwr, err := base.BuildDWR(m.dictionary(), testBase([]string{"a.example.net", "b.example.net"}[i]), 0)
+		dwr, err := base.BuildDWR(m.dictionary(), testBase([]string{"a.example.net", "b.example.net"}[i]))
 		if err != nil {
 			t.Fatal(err)
 		}

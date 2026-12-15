@@ -16,11 +16,24 @@ type DWA struct {
 	OriginStateID uint32 `avp:"Origin-State-Id"`
 }
 
-// Parse parses the given message.
+// Parse parses the given message into a fresh state and replaces the receiver
+// so reusing a DWA instance never carries stale fields.
 func (dwa *DWA) Parse(m *diam.Message) error {
-	parsed := &base.DWA{ResultCode: dwa.ResultCode, OriginStateID: dwa.OriginStateID}
+	parsed := new(base.DWA)
 	err := parsed.Parse(m)
-	dwa.ResultCode = parsed.ResultCode
-	dwa.OriginStateID = parsed.OriginStateID
+	*dwa = DWA{
+		ResultCode:    parsed.ResultCode,
+		OriginStateID: parsed.OriginStateID,
+	}
 	return adaptError(err)
+}
+
+// ValidateAndParse runs full RFC 6733 base header, direction, grammar,
+// cardinality, and AVP type validation before semantic DWA parsing.
+func (dwa *DWA) ValidateAndParse(m *diam.Message) error {
+	if err := validateBaseCommand(m, diam.DeviceWatchdog, false); err != nil {
+		*dwa = DWA{}
+		return err
+	}
+	return dwa.Parse(m)
 }

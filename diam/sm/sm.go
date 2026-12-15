@@ -7,15 +7,16 @@ package sm
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
-
-	"github.com/gomaja/go-diameter/diam/internal/protocol"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/base"
+	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
 
@@ -212,6 +213,26 @@ type Settings struct {
 	// A panic is logged and closes only the affected connection.
 	OnWatchdogConnEvent func(diam.Conn, WatchdogEvent)
 
+	// SelectWatchdog, if non-nil, selects the watchdog policy for each accepted
+	// connection generation after its CER validates and before CEA is sent.
+	// Returning an error, an invalid WatchdogConfig, an out-of-range SCTP
+	// stream, or panicking rejects the CER with DIAMETER_UNABLE_TO_COMPLY (5012)
+	// and closes the connection without opening it. Runs again on accepted CER
+	// renewal and SCTP restart.
+	SelectWatchdog WatchdogSelector
+
+	// AllowUntrackedAnswers permits application answers that do not match an
+	// active entry in diam.PendingRequests to be dispatched on connections
+	// backed by request tracking. Defaults to false (RFC 6733 §§3, 6.2.1).
+	AllowUntrackedAnswers bool
+
+	// EndToEnd optionally supplies End-to-End identifiers for locally
+	// originated base requests (CER, DWR, DPR). Nil uses diam.NextEndToEndID
+	// (RFC 6733 §3). The callback may run concurrently from watchdog,
+	// disconnect, or dial goroutines and must return promptly without waiting
+	// on inbound traffic from the same connection.
+	EndToEnd func() (uint32, error)
+
 	watchdogTiming *watchdogTiming // test-only short Tw and deterministic jitter
 
 	// HandshakeTimeout bounds the CER/CEA exchange on accepted connections
@@ -238,12 +259,23 @@ func (settings *Settings) Validate() error {
 	if settings == nil {
 		return fmt.Errorf("nil settings")
 	}
+	if settings.OriginHost != "" && !settings.OriginHost.Valid() {
+		return fmt.Errorf("invalid OriginHost %q (RFC 6733 §4.3)", settings.OriginHost)
+	}
+	if settings.OriginRealm != "" && !settings.OriginRealm.Valid() {
+		return fmt.Errorf("invalid OriginRealm %q (RFC 6733 §4.3)", settings.OriginRealm)
+	}
 	for i, address := range settings.HostIPAddresses {
-		if err := address.Valid(); err != nil {
+		if err := base.ValidateHostIPAddress(address); err != nil {
 			return fmt.Errorf("HostIPAddresses[%d]: %w", i, err)
 		}
 	}
-	if err := base.ValidateCapabilities(baseSettings(settings)); err != nil {
+	if settings.WatchdogStream >= math.MaxUint16 {
+		return fmt.Errorf("WatchdogStream %d exceeds SCTP maximum %d", settings.WatchdogStream, math.MaxUint16-1)
+	}
+	// Validate original AVP structure and concrete datatypes before cloning so
+	// malformed settings (such as typed nil pointers or cycles) fail cleanly.
+	if err := base.ValidateCapabilities(rawBaseSettings(settings)); err != nil {
 		return fmt.Errorf("invalid capabilities configuration: %w", err)
 	}
 	return nil
@@ -272,8 +304,11 @@ var (
 // Settings.EnableWatchdog supervises each successful accepted connection using
 // RFC 3539 §3.4.1 and Appendix A. Conforming deployments should enable it
 // (RFC 6733 §5.5.3). Dialed connections use Client.EnableWatchdog instead.
-// Choose Twinit to tolerate handler latency: saturating MaxConcurrentHandlers
-// stops the reader and can delay DWA processing (RFC 3539 §3.4).
+// Choose Twinit to tolerate transport write stalls and (in sequential mode,
+// MaxConcurrentHandlers == 0) handler latency that can delay DWA processing
+// (RFC 3539 §3.4). With bounded concurrency (MaxConcurrentHandlers > 0), base
+// protocol controls (DWR/DWA, DPR/DPA) are isolated from saturated application
+// handlers.
 // Server.WriteTimeout bounds socket writes, including DWR; it does not bound
 // callbacks or custom Conn wrappers. A blocked DWR write delays publication
 // and its observer; core receipt, credit, deadlines and retirement still run.
@@ -299,7 +334,9 @@ var (
 // With concurrent dispatch, a running application request handler makes DPR
 // receive DPA 5012 (RFC 6733 §5.4); it can still answer while the transport is open.
 type StateMachine struct {
+	transport.ProtocolControlMarker
 	cfg           *Settings
+	baseCaps      base.Settings
 	mux           *diam.ServeMux
 	supportedApps []*SupportedApp
 	dictionary    *dict.Parser
@@ -325,6 +362,7 @@ func New(settings *Settings) (*StateMachine, error) {
 	}
 	sm := &StateMachine{
 		cfg:           settings,
+		baseCaps:      baseSettings(settings),
 		watchdog:      policy,
 		mux:           diam.NewServeMux(),
 		supportedApps: PrepareSupportedApps(dp),
@@ -356,6 +394,18 @@ func (sm *StateMachine) ServeDIAM(c diam.Conn, m *diam.Message) {
 		return
 	}
 	if s := sm.acceptedCore(c, m, true); s != nil {
+		// On dialed connections, wait for the initial synchronous CER write to
+		// settle while retaining CEA's BeginDispatch barrier so OnHandshake and
+		// any subsequent messages stay on the receive lifecycle rather than
+		// executing on the dialing goroutine (RFC 6733 §5.3).
+		if s.cerWriteDone != nil && m != nil && m.Header != nil &&
+			m.Header.CommandCode == diam.CapabilitiesExchange &&
+			m.Header.CommandFlags&diam.RequestFlag == 0 {
+			select {
+			case <-s.cerWriteDone:
+			case <-s.aborted:
+			}
+		}
 		batch := s.prepare(protocol.Input{Kind: protocol.Receive, Message: m})
 		s.run(batch)
 		return
@@ -404,6 +454,39 @@ func (sm *StateMachine) CanRenewAcceptedCER(c diam.Conn) bool {
 		return s.readyOpen()
 	}
 	return false
+}
+
+// BeginAcceptedCERRenewal implements diam.AcceptedRenewalHandler, atomically
+// claiming renewal ownership under the connection's serialization lock so a
+// concurrent Disconnect cannot enter Closing while renewal is in progress.
+func (sm *StateMachine) BeginAcceptedCERRenewal(c diam.Conn) (func(committed bool), bool) {
+	if c == nil || c.Closed() {
+		return nil, false
+	}
+	if _, accepted := sm.accepted.Load(c); !accepted {
+		return nil, false
+	}
+	s := sm.acceptedCore(c, nil, false)
+	if s == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	if c.Closed() || s.renewing || s.waiter != nil || s.core.Phase() != protocol.Open || !s.core.Ready() {
+		s.mu.Unlock()
+		return nil, false
+	}
+	s.renewing = true
+	s.mu.Unlock()
+	var once sync.Once
+	return func(committed bool) {
+		once.Do(func() {
+			s.mu.Lock()
+			if !committed {
+				s.renewing = false
+			}
+			s.mu.Unlock()
+		})
+	}, true
 }
 func (sm *StateMachine) acceptedClosing(c diam.Conn) bool {
 	if s := sm.acceptedCore(c, nil, false); s != nil {

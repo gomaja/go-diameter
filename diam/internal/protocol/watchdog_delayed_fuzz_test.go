@@ -12,9 +12,9 @@ import (
 // publication, answers and writer disposal are separately scheduled events.
 // This oracle uses its own protocol states and lease ledger, never Machine.Step.
 type delayedProbe struct {
-	logical, pin, queued, answered bool
-	id                             uint64
-	send                           Effect
+	logical, pin, queued, written, answered bool
+	id                                      uint64
+	send                                    Effect
 }
 
 type delayedWatchdog struct {
@@ -272,8 +272,14 @@ func FuzzWatchdogDelayedCompletions(f *testing.F) {
 								o.deadline = at.Add(6 * time.Second)
 							}
 						}
-					} else if !p.queued || !c.cfg.QueueWrites {
-						o.publication(p, at)
+					} else {
+						p.written = true
+						if !p.queued || !c.cfg.QueueWrites {
+							o.publication(p, at)
+						}
+						if p.answered && o.status != 3 && o.status != 4 {
+							p.logical = false
+						}
 					}
 				}
 			case 5, 6, 7:
@@ -288,17 +294,23 @@ func FuzzWatchdogDelayedCompletions(f *testing.F) {
 					in.Message = dwa(t, o.current.send, diam.UnableToComply)
 				}
 				if o.status < 3 {
-					o.deadline = at.Add(6 * time.Second)
-					if o.current != nil && o.current.logical && action != 6 {
-						if !o.current.answered {
-							completion = o.current
-						}
+					if o.status < 2 {
+						o.deadline = at.Add(6 * time.Second)
+					}
+					if o.current != nil && o.current.logical && !o.current.answered && action != 6 {
+						completion = o.current
 						o.current.answered = true
 						if action == 5 {
 							if o.tentative != nil {
 								o.watchdogOracle, o.tentative = *o.tentative, nil
 							}
+							prevStatus := o.status
 							o.apply(1)
+							o.current.logical = false
+							if prevStatus == 2 || o.deadline.IsZero() {
+								o.deadline = at.Add(6 * time.Second)
+							}
+						} else if o.current.written {
 							o.current.logical = false
 						}
 					}
@@ -310,7 +322,9 @@ func FuzzWatchdogDelayedCompletions(f *testing.F) {
 					in.Message, in.Error = diam.NewRequest(999, 4, c.cfg.Dictionary), nil
 				}
 				if o.status < 3 {
-					o.deadline = at.Add(6 * time.Second)
+					if o.status < 2 {
+						o.deadline = at.Add(6 * time.Second)
+					}
 					if action == 9 {
 						o.apply(5)
 					}

@@ -30,6 +30,7 @@ func newEOFDispatchGate(t *testing.T) *eofDispatchGate {
 
 	t.Helper()
 	cfg := *serverSettings2
+	cfg.AllowUntrackedAnswers = true
 	h := &eofDispatchGate{inner: mustNewStateMachine(t, &cfg, testDict), entered: make(chan diam.Conn, 1), delivered: make(chan *diam.Message, 1), release: make(chan struct{})}
 	h.inner.Handle("ALL", diam.HandlerFunc(func(_ diam.Conn, m *diam.Message) { h.delivered <- m }))
 	t.Cleanup(h.resume)

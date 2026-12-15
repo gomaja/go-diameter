@@ -56,7 +56,7 @@ func TestManagerPayloadErrorIncludesFailedAVP(t *testing.T) {
 					if cea := read(t, conn); code(t, cea) != diam.Success {
 						t.Fatalf("CEA = %v", cea)
 					}
-					request, err = base.BuildDWR(testDict, testBase("known.example.net"), 0)
+					request, err = base.BuildDWR(testDict, testBase("known.example.net"))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -84,7 +84,7 @@ func TestManagerPayloadErrorIncludesFailedAVP(t *testing.T) {
 					t.Fatalf("Failed-AVP = %x, want %x", got, want)
 				}
 				if !first {
-					dwr, err := base.BuildDWR(testDict, testBase("known.example.net"), 0)
+					dwr, err := base.BuildDWR(testDict, testBase("known.example.net"))
 					if err != nil {
 						t.Fatal(err)
 					}

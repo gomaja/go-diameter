@@ -71,7 +71,7 @@ func TestPreparedRecursiveEffectsPreserveUnreadTail(t *testing.T) {
 			for _, e := range got {
 				kinds = append(kinds, e.Kind)
 			}
-			want := []protocol.EffectKind{protocol.Publish, protocol.Send, protocol.Discard, protocol.Discard}
+			want := []protocol.EffectKind{protocol.Send, protocol.Discard, protocol.Discard}
 			if kind == protocol.FreezeAdmission {
 				want = []protocol.EffectKind{protocol.FreezeAdmission, protocol.ReserveIDs, protocol.Discard, protocol.Discard}
 			}

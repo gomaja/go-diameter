@@ -877,7 +877,12 @@ func TestStateMachineRequestHandlersTCPAnswerDPR(t *testing.T) {
 				close(started)
 				<-release
 			}))
-			answer := requestHandlerAnswer(requestHandlerRequest(h, 1910))
+			req := requestHandlerRequest(h, 1910)
+			if _, err := req.WriteTo(h.conn); err != nil {
+				t.Fatal(err)
+			}
+			outbound := h.read(t)
+			answer := requestHandlerAnswer(outbound)
 			h.write(t, answer)
 			parityAwait(t, started)
 			dpr := contractBase(h.dict, diam.DisconnectPeer, true)

@@ -122,6 +122,7 @@ func TestRemoteApplicationOfferIsComplete(t *testing.T) {
 			m.AddAVP(diam.NewAVP(258, 64, 0, datatype.Unsigned32(99)))
 			if role == Initiator {
 				sent := grant(t, c, c.Handle(event(Start)))
+				c.Handle(complete(sent))
 				cfg := remote(t)
 				cfg.Local.AuthApplicationID = append(cfg.Local.AuthApplicationID, diam.NewAVP(258, 64, 0, datatype.Unsigned32(99)))
 				var err error
@@ -139,8 +140,9 @@ func TestRemoteApplicationOfferIsComplete(t *testing.T) {
 	}
 }
 
-// #108: unsuccessful DWA settles native in-flight ownership without credit.
-// A later valid correlated success may clear the separately retained Pending.
+// An unsuccessful correlated DWA settles probe ownership once without
+// crediting Pending; a later success DWA reusing that probe's identifiers
+// cannot retroactively clear Pending.
 func TestDWACompletesNativeOwnershipOnce(t *testing.T) {
 	c := supervised(t, false)
 	sent := probe(t, c)
@@ -161,8 +163,8 @@ func TestDWACompletesNativeOwnershipOnce(t *testing.T) {
 			t.Fatalf("answer=%d completions=%d want=%d", i, completions, want)
 		}
 	}
-	if c.Snapshot().Watchdog().Pending {
-		t.Fatal("later valid success lost credit")
+	if !c.Snapshot().Watchdog().Pending {
+		t.Fatal("rejected probe was retroactively cleared by a second DWA")
 	}
 }
 

@@ -41,7 +41,8 @@ func TestCandidateParsedApplicationsPreserveOrderAndIsolation(t *testing.T) {
 	}
 	in := event(Activate)
 	in.Token = candidate.Token
-	published := find(t, c.Handle(in), Publish)
+	sent := find(t, c.Handle(in), Send)
+	published := find(t, c.Handle(complete(sent)), Publish)
 	if !slices.Equal(published.Snapshot.Capabilities().ParsedApplications, want) {
 		t.Fatal("candidate mutation affected published capabilities")
 	}

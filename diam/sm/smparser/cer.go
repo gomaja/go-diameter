@@ -47,30 +47,36 @@ type ParseOptions struct {
 
 // Parse decodes a CER and validates common security and applications
 // (RFC 6733 §§5.3, 6.10). AVP errors identify the offending AVP.
+// Each invocation parses into a fresh state and replaces the receiver so
+// reusing a CER instance never carries fields from an earlier message.
 func (cer *CER) Parse(m *diam.Message, options ParseOptions) (failedAVP *diam.AVP, err error) {
-	parsed := &base.CER{
-		HostIPAddresses:             cer.HostIPAddresses,
-		OriginHost:                  cer.OriginHost,
-		OriginRealm:                 cer.OriginRealm,
-		OriginStateID:               cer.OriginStateID,
-		InbandSecurityID:            cer.InbandSecurityID,
-		AcctApplicationID:           cer.AcctApplicationID,
-		AuthApplicationID:           cer.AuthApplicationID,
-		VendorSpecificApplicationID: cer.VendorSpecificApplicationID,
-	}
+	parsed := new(base.CER)
 	failedAVP, err = parsed.Parse(m, base.ParseOptions{Role: base.Role(options.Role), TLS: options.TLS, Dictionary: options.Dictionary, LocalApplications: options.LocalApplications})
-	cer.HostIPAddresses = parsed.HostIPAddresses
-	cer.OriginHost = parsed.OriginHost
-	cer.OriginRealm = parsed.OriginRealm
-	cer.OriginStateID = parsed.OriginStateID
-	cer.InbandSecurityID = parsed.InbandSecurityID
-	cer.AcctApplicationID = parsed.AcctApplicationID
-	cer.AuthApplicationID = parsed.AuthApplicationID
-	cer.VendorSpecificApplicationID = parsed.VendorSpecificApplicationID
-	if err == nil {
-		cer.appID = parsed.Applications()
+	next := CER{
+		HostIPAddresses:             parsed.HostIPAddresses,
+		OriginHost:                  parsed.OriginHost,
+		OriginRealm:                 parsed.OriginRealm,
+		OriginStateID:               parsed.OriginStateID,
+		InbandSecurityID:            parsed.InbandSecurityID,
+		AcctApplicationID:           parsed.AcctApplicationID,
+		AuthApplicationID:           parsed.AuthApplicationID,
+		VendorSpecificApplicationID: parsed.VendorSpecificApplicationID,
 	}
+	if err == nil {
+		next.appID = parsed.Applications()
+	}
+	*cer = next
 	return failedAVP, adaptError(err)
+}
+
+// ValidateAndParse runs full RFC 6733 base header, direction, grammar,
+// cardinality, and AVP type validation before semantic CER parsing.
+func (cer *CER) ValidateAndParse(m *diam.Message, options ParseOptions) (*diam.AVP, error) {
+	if err := validateBaseCommand(m, diam.CapabilitiesExchange, true); err != nil {
+		*cer = CER{}
+		return err.FailedAVP, err
+	}
+	return cer.Parse(m, options)
 }
 
 // Applications return a list of supported Application IDs.

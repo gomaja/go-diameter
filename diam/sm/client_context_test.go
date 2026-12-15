@@ -251,8 +251,9 @@ func testClientDialContextSurvivesCancellation(t *testing.T, network string) {
 	for _, secure := range []bool{false, true} {
 		t.Run(map[bool]string{false: "tcp", true: "tls"}[secure], func(t *testing.T) {
 			received := make(chan struct{}, 1)
-			serverSM := mustNewStateMachine(t, serverSettings, testDict)
-			serverSM.HandleFunc("DWA", func(diam.Conn, *diam.Message) { received <- struct{}{} })
+			serverCfg := *serverSettings
+			serverCfg.OnDWR = func(diam.Conn, *diam.Message) { received <- struct{}{} }
+			serverSM := mustNewStateMachine(t, &serverCfg, testDict)
 			srv := diamtest.NewUnstartedServerNetwork(network, serverSM, testDict)
 			if secure {
 				srv.StartTLS()
@@ -283,7 +284,7 @@ func testClientDialContextSurvivesCancellation(t *testing.T, network string) {
 			case <-time.After(20 * time.Millisecond):
 			}
 			// A valid post-handshake message must reach the peer after cancellation.
-			m := diam.NewRequest(diam.DeviceWatchdog, 0, testDict).Answer(diam.Success)
+			m := diam.NewRequest(diam.DeviceWatchdog, 0, testDict)
 			mustSMClientAVP(t, m, avp.OriginHost, avp.Mbit, 0, clientSettings.OriginHost)
 			mustSMClientAVP(t, m, avp.OriginRealm, avp.Mbit, 0, clientSettings.OriginRealm)
 			if _, err := m.WriteTo(c); err != nil {

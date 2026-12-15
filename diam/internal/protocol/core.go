@@ -34,6 +34,13 @@ type Core struct {
 	disconnectToken, fenceToken   uint64
 	closeRequest                  Input
 	earlyDPA                      *Input
+	pendingPeerDPAs               int
+	localDPADone                  bool
+	localDPAResult                uint32
+	localDPAMsg                   *diam.Message
+	earlyCEA                      *diam.Header
+	earlyCEAParsed                *base.CEA
+	earlyCEAApps                  []uint32
 
 	lateCERToken                     uint64
 	lateCER                          Input
@@ -130,6 +137,13 @@ func (c *Core) stop(es []Effect, k TimerKind) []Effect {
 func (c *Core) terminate(es []Effect, phase Phase) []Effect {
 	c.phase = phase
 	c.earlyDPA = nil
+	c.pendingPeerDPAs = 0
+	c.localDPADone = false
+	c.localDPAResult = 0
+	c.localDPAMsg = nil
+	c.earlyCEA = nil
+	c.earlyCEAParsed = nil
+	c.earlyCEAApps = nil
 	c.candidateToken, c.hookToken, c.admission = 0, 0, 0
 	c.ready = false
 	c.callbackReady = false
@@ -253,6 +267,12 @@ func (c *Core) HandleInto(in Input, dst []Effect) []Effect {
 			// retry or completes the handshake with timeout.
 			return es
 		}
+		if c.phase == Closing && c.localDPADone && c.pendingPeerDPAs > 0 {
+			// A peer half-close (TCP CloseWrite) after sending its DPA for our
+			// DPR must not abort our in-flight DPA reply to a crossed peer DPR;
+			// the ClosingTimer still bounds completion (RFC 6733 §5.4).
+			return es
+		}
 		return c.terminate(es, Closed)
 	case Receive:
 		start := len(es)
@@ -319,17 +339,19 @@ func (c *Core) HandleInto(in Input, dst []Effect) []Effect {
 		if c.candidateToken == 0 || in.Token != c.candidateToken {
 			return es
 		}
+		cerMsg := c.cer
+		c.cer = nil
 		if in.ResultCode == 0 {
 			return c.terminate(es, Closed)
 		}
 		c.candidateToken = 0
 		c.terminal = true
-		answer, err := base.BuildCEA(c.cer, c.cfg.Local, in.ResultCode)
+		answer, err := base.BuildCEA(cerMsg, c.cfg.Local, in.ResultCode)
 		if err != nil {
-			in.Message = c.cer
+			in.Message = cerMsg
 			return c.failedRejection(es, in, diam.ProtocolCERRejected, in.ResultCode, err)
 		}
-		notice := Notification{Protocol: diam.ProtocolCERRejected, ResultCode: in.ResultCode, Closing: true, Message: metadata(c.cer)}
+		notice := Notification{Protocol: diam.ProtocolCERRejected, ResultCode: in.ResultCode, Closing: true, Message: metadata(cerMsg)}
 		return c.send(es, answer, nil, true, true, false, &notice)
 	case ReleaseAdmission:
 		if c.phase != Open || in.Token == 0 || in.Token != c.admission || c.ready || !c.callbackReady {
