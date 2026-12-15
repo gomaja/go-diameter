@@ -48,6 +48,18 @@ func (e *tlsEvidence) noteVerified() {
 	e.mu.Unlock()
 }
 
+// abortVerified retires the verification counter for a handshake whose
+// GetClientCertificate callback aborted the handshake with an error or panic,
+// preventing a transient credential-selection failure from poisoning subsequent
+// reconnects on the same tlsEvidence (Go 1.26 fallback path).
+func (e *tlsEvidence) abortVerified() {
+	e.mu.Lock()
+	if e.verified > e.selected {
+		e.verified--
+	}
+	e.mu.Unlock()
+}
+
 func (e *tlsEvidence) recordSelection(deadline time.Time) {
 	e.mu.Lock()
 	e.selected++
@@ -153,6 +165,12 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 			}
 			if get := config.GetClientCertificate; get != nil {
 				config.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					succeeded := false
+					defer func() {
+						if !succeeded {
+							evidence.abortVerified()
+						}
+					}()
 					cert, err := get(info)
 					if err != nil {
 						return nil, err
@@ -165,6 +183,7 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 						return nil, err
 					}
 					evidence.recordSelection(deadline)
+					succeeded = true
 					return cert, nil
 				}
 			} else {
@@ -175,6 +194,12 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 				evidence.staticFallback = staticCerts
 				config.Certificates = nil
 				config.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					succeeded := false
+					defer func() {
+						if !succeeded {
+							evidence.abortVerified()
+						}
+					}()
 					for i := range staticCerts {
 						if info == nil || info.SupportsCertificate(&staticCerts[i]) == nil {
 							deadline, err := localCertificateDeadline(staticCerts[i], now())
@@ -182,6 +207,7 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 								return nil, err
 							}
 							evidence.recordSelection(deadline)
+							succeeded = true
 							chosen := staticCerts[i]
 							return &chosen, nil
 						}

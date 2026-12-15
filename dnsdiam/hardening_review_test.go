@@ -908,6 +908,46 @@ func TestTLSClientCredentialPerHandshakeAndResumption(t *testing.T) {
 		}
 	})
 
+	t.Run("transient-get-client-cert-error-does-not-poison-next-handshake", func(t *testing.T) {
+		serverTLS, clientTLS := fixtureTLS(t, []string{"peer.example.net"})
+		cred := clientTLS.Certificates[0]
+		clientTLS.Certificates = nil
+		var attempts atomic.Int32
+		clientTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			if attempts.Add(1) == 1 {
+				return nil, errors.New("transient kms error")
+			}
+			return &cred, nil
+		}
+		policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
+		cand := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
+		spec, ev, err := policy.prepareWithEvidence(cand, clock, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := serverTLS.Certificates[0].Leaf
+		state := tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+		meta := &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
+
+		// Attempt 1 passes VerifyConnection, then aborts in GetClientCertificate.
+		if err := ev.config.VerifyConnection(state); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err == nil {
+			t.Fatal("expected transient GetClientCertificate error on attempt 1")
+		}
+		// Attempt 2 on the same shared tlsEvidence succeeds and MUST be admitted.
+		if err := ev.config.VerifyConnection(state); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
+			t.Fatalf("attempt 2 GetClientCertificate: %v", err)
+		}
+		if deadline, err := spec.Validate(&refreshTLSConn{state: state}, meta); err != nil || !deadline.Equal(cred.Leaf.NotAfter) {
+			t.Fatalf("attempt 2 rejected after transient attempt 1 error: deadline=%s err=%v", deadline, err)
+		}
+	})
+
 	t.Run("static-client-certs-reject-non-mutual-tls-server", func(t *testing.T) {
 		// Real TLS server that does NOT request a client certificate (NoClientCert),
 		// with client configured with static Certificates (no GetClientCertificate).
