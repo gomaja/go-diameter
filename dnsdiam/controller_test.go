@@ -159,11 +159,13 @@ func controllerRefresh(t *testing.T, c *Controller, app uint32) error {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := c.lock(ctx); err != nil {
+	key := bindingKey{"example.net", app}
+	if err := c.lockKey(ctx, key); err != nil {
 		return err
 	}
-	defer c.unlock()
-	return c.ensureLocked(ctx, Request{Realm: "example.net", ApplicationID: app, Transports: []Transport{TCP}}, bindingKey{"example.net", app}, true)
+	defer c.unlockKey(key)
+	_, err := c.reconcileKey(ctx, Request{Realm: "example.net", ApplicationID: app, Transports: []Transport{TCP}}, key, true)
+	return err
 }
 func TestControllerStaticRoutePrecedesDNS(t *testing.T) {
 	target := controllerPeer(t, "manual.example.net", "example.net")

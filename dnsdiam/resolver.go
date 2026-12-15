@@ -1,6 +1,7 @@
 package dnsdiam
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -18,41 +19,61 @@ import (
 
 // DNSConfig selects literal-IP nameservers or a Unix resolv.conf file.
 type DNSConfig struct {
-	Servers    []string
-	ResolvConf string
-	Timeout    time.Duration
-	Attempts   int
-	Network    string
-	TrustAD    bool
-	Now        func() time.Time
+	Servers         []string
+	ResolvConf      string
+	Timeout         time.Duration
+	Attempts        int
+	Network         string
+	TrustAD         bool
+	Now             func() time.Time
+	MaxCacheEntries int // bounded negative/failure cache size; default 1024, max 65536
+	MaxInFlight     int // bounded active concurrent DNS exchanges; default 256, max 4096
 }
 
 const (
-	maxDNSRecords = 1024
-	maxDNSCache   = 1024
-	maxDNSServers = 8
-	maxDNSTimeout = 30 * time.Second
+	maxDNSRecords    = 1024
+	maxDNSCache      = 1024
+	maxDNSCacheLimit = 65536
+	defaultInFlight  = 256
+	maxInFlightLimit = 4096
+	maxDNSServers    = 8
+	maxDNSTimeout    = 30 * time.Second
 )
 
 type dnsKey struct {
 	name   string
 	rrtype RRType
 }
-type dnsEntry struct {
-	ready   chan struct{}
+type dnsInFlight struct {
+	ready    chan struct{}
+	answer   Answer
+	err      error
+	canceled bool
+}
+type dnsCacheEntry struct {
+	key     dnsKey
 	answer  Answer
+	expires time.Time
+}
+type dnsFailEntry struct {
 	err     error
 	expires time.Time
 }
 type dnsResolver struct {
-	servers  []string
-	timeout  time.Duration
-	attempts int
-	network  string
-	trustAD  bool
-	now      func() time.Time
-	mu       sync.Mutex
-	entries  map[dnsKey]*dnsEntry
+	servers     []string
+	timeout     time.Duration
+	attempts    int
+	network     string
+	trustAD     bool
+	now         func() time.Time
+	maxCache    int
+	maxInFlight int
+	mu          sync.Mutex
+	inFlight    map[dnsKey]*dnsInFlight
+	failCache   map[dnsKey]dnsFailEntry
+	cache       map[dnsKey]*list.Element
+	lru         *list.List
+	testOnWait  func()
 }
 
 // NewResolver creates a concurrent resolver using the Codeberg DNS client.
@@ -65,6 +86,17 @@ type dnsResolver struct {
 func NewResolver(cfg DNSConfig) (Resolver, error) {
 	if cfg.Timeout < 0 || cfg.Timeout > maxDNSTimeout || cfg.Attempts < 0 || cfg.Attempts > 3 {
 		return nil, fmt.Errorf("%w: timeout or attempt limit", ErrInvalid)
+	}
+	if cfg.MaxCacheEntries < 0 || cfg.MaxCacheEntries > maxDNSCacheLimit || cfg.MaxInFlight < 0 || cfg.MaxInFlight > maxInFlightLimit {
+		return nil, fmt.Errorf("%w: cache or in-flight limit", ErrInvalid)
+	}
+	maxCache := cfg.MaxCacheEntries
+	if maxCache == 0 {
+		maxCache = maxDNSCache
+	}
+	maxInFlight := cfg.MaxInFlight
+	if maxInFlight == 0 {
+		maxInFlight = defaultInFlight
 	}
 	servers := cfg.Servers
 	if len(servers) == 0 {
@@ -105,7 +137,19 @@ func NewResolver(cfg DNSConfig) (Resolver, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	r := &dnsResolver{timeout: cfg.Timeout, attempts: cfg.Attempts, network: cfg.Network, trustAD: cfg.TrustAD, now: cfg.Now, entries: make(map[dnsKey]*dnsEntry)}
+	r := &dnsResolver{
+		timeout:     cfg.Timeout,
+		attempts:    cfg.Attempts,
+		network:     cfg.Network,
+		trustAD:     cfg.TrustAD,
+		now:         cfg.Now,
+		maxCache:    maxCache,
+		maxInFlight: maxInFlight,
+		inFlight:    make(map[dnsKey]*dnsInFlight),
+		failCache:   make(map[dnsKey]dnsFailEntry),
+		cache:       make(map[dnsKey]*list.Element),
+		lru:         list.New(),
+	}
 	seen := make(map[string]bool)
 	for _, server := range servers {
 		normalized, err := dnsServer(server)
@@ -169,39 +213,70 @@ func (r *dnsResolver) Lookup(ctx context.Context, name string, rrtype RRType) (A
 	for {
 		r.mu.Lock()
 		now := r.now()
-		if entry, ok := r.entries[key]; ok {
-			if entry.ready != nil {
-				ready := entry.ready
-				r.mu.Unlock()
-				select {
-				case <-ready:
+		if flight, ok := r.inFlight[key]; ok {
+			ready := flight.ready
+			onWait := r.testOnWait
+			r.mu.Unlock()
+			if onWait != nil {
+				onWait()
+			}
+			select {
+			case <-ready:
+				// Share the completed leader result directly with every waiter
+				// (even for uncached positive answers), unless the leader failed
+				// solely due to its own context cancellation.
+				if flight.canceled {
 					continue
-				case <-ctx.Done():
-					return Answer{}, ctx.Err()
 				}
+				return cloneDNSAnswer(flight.answer), flight.err
+			case <-ctx.Done():
+				return Answer{}, ctx.Err()
 			}
-			if now.Before(entry.expires) {
-				a, e := cloneDNSAnswer(entry.answer), entry.err
+		}
+		if f, ok := r.failCache[key]; ok {
+			if now.Before(f.expires) {
 				r.mu.Unlock()
-				return a, e
+				return Answer{}, f.err
 			}
-			delete(r.entries, key)
+			delete(r.failCache, key)
 		}
-		if len(r.entries) >= maxDNSCache {
-			for k, e := range r.entries {
-				if e.ready == nil && !now.Before(e.expires) {
-					delete(r.entries, k)
-				}
+		if elem, ok := r.cache[key]; ok {
+			entry := elem.Value.(*dnsCacheEntry)
+			if now.Before(entry.expires) {
+				r.lru.MoveToFront(elem)
+				a := cloneDNSAnswer(entry.answer)
+				r.mu.Unlock()
+				return a, nil
 			}
+			r.lru.Remove(elem)
+			delete(r.cache, key)
 		}
-		if len(r.entries) >= maxDNSCache {
+		if len(r.inFlight) >= r.maxInFlight {
 			r.mu.Unlock()
 			return Answer{}, fmt.Errorf("%w: %w", ErrDNS, ErrLimit)
 		}
-		entry := &dnsEntry{ready: make(chan struct{})}
-		r.entries[key] = entry
+		// Reserve RFC 9520 §3.2 failure-suppression capacity before admitting a
+		// new upstream exchange: sweep expired failures first, then reject new
+		// exchanges if unexpired failures plus active exchanges already reach
+		// maxCache so every admitted exchange is guaranteed a full 1s minimum
+		// failure-suppression slot if it fails.
+		if len(r.failCache)+len(r.inFlight) >= r.maxCache {
+			for k, entry := range r.failCache {
+				if !now.Before(entry.expires) {
+					delete(r.failCache, k)
+				}
+			}
+			if len(r.failCache)+len(r.inFlight) >= r.maxCache {
+				r.mu.Unlock()
+				return Answer{}, fmt.Errorf("%w: %w", ErrDNS, ErrLimit)
+			}
+		}
+		flight := &dnsInFlight{ready: make(chan struct{})}
+		r.inFlight[key] = flight
 		r.mu.Unlock()
+
 		a, e := r.lookup(ctx, name, rrtype)
+		leaderCanceled := e != nil && ctx.Err() != nil
 		expires := a.NegativeExpiresAt
 		// A cached negative response cannot extend its accompanying alias lifetimes
 		// (RFC 1034 §3.2.1; RFC 6604 §3 preserves final-cycle NXDOMAIN).
@@ -213,25 +288,90 @@ func (r *dnsResolver) Lookup(ctx context.Context, name string, rrtype RRType) (A
 				}
 			}
 		}
-		if e != nil && ctx.Err() == nil {
+		if e != nil && !leaderCanceled {
 			// RFC 9520 §3.2: hold resolution failures for at least one second;
 			// matching outgoing resolution is suppressed until this deadline.
 			expires = r.now().Add(time.Second)
 		}
 		r.mu.Lock()
-		ready := entry.ready
-		entry.ready = nil
-		if expires.IsZero() || !r.now().Before(expires) {
-			delete(r.entries, key)
-		} else {
-			entry.answer = cloneDNSAnswer(a)
-			entry.err = e
-			entry.expires = expires
+		delete(r.inFlight, key)
+		flight.canceled = leaderCanceled
+		if !leaderCanceled {
+			flight.answer = cloneDNSAnswer(a)
+			flight.err = e
 		}
-		close(ready)
+		if !leaderCanceled && !expires.IsZero() && r.now().Before(expires) {
+			if e != nil {
+				r.putFailLocked(key, e, expires)
+			} else {
+				r.putNegCacheLocked(key, cloneDNSAnswer(a), expires)
+			}
+		}
+		close(flight.ready)
 		r.mu.Unlock()
 		return a, e
 	}
+}
+
+// putFailLocked records an RFC 9520 §3.2 failure-suppression entry in a
+// dedicated map isolated from ordinary negative-response LRU eviction. Admission
+// reserves capacity against len(failCache)+len(inFlight), guaranteeing every
+// admitted failing exchange a protected minimum suppression lifetime.
+func (r *dnsResolver) putFailLocked(key dnsKey, err error, expires time.Time) {
+	if elem, ok := r.cache[key]; ok {
+		r.lru.Remove(elem)
+		delete(r.cache, key)
+	}
+	if _, ok := r.failCache[key]; ok {
+		r.failCache[key] = dnsFailEntry{err: err, expires: expires}
+		return
+	}
+	now := r.now()
+	if len(r.failCache) >= r.maxCache {
+		for k, entry := range r.failCache {
+			if !now.Before(entry.expires) {
+				delete(r.failCache, k)
+			}
+		}
+	}
+	if len(r.failCache) >= r.maxCache {
+		return
+	}
+	r.failCache[key] = dnsFailEntry{err: err, expires: expires}
+}
+
+func (r *dnsResolver) putNegCacheLocked(key dnsKey, answer Answer, expires time.Time) {
+	delete(r.failCache, key)
+	if elem, ok := r.cache[key]; ok {
+		entry := elem.Value.(*dnsCacheEntry)
+		entry.answer = answer
+		entry.expires = expires
+		r.lru.MoveToFront(elem)
+		return
+	}
+	now := r.now()
+	if len(r.cache) >= r.maxCache {
+		for elem := r.lru.Back(); elem != nil; {
+			prev := elem.Prev()
+			entry := elem.Value.(*dnsCacheEntry)
+			if !now.Before(entry.expires) {
+				r.lru.Remove(elem)
+				delete(r.cache, entry.key)
+			}
+			elem = prev
+		}
+	}
+	for len(r.cache) >= r.maxCache {
+		oldest := r.lru.Back()
+		if oldest == nil {
+			break
+		}
+		entry := oldest.Value.(*dnsCacheEntry)
+		r.lru.Remove(oldest)
+		delete(r.cache, entry.key)
+	}
+	elem := r.lru.PushFront(&dnsCacheEntry{key: key, answer: answer, expires: expires})
+	r.cache[key] = elem
 }
 
 func cloneDNSAnswer(a Answer) Answer {

@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"math/big"
+	"net"
 	"net/netip"
 	"os"
 	"sync/atomic"
@@ -36,6 +37,7 @@ func (refreshWatchdogClock) AfterFunc(delay time.Duration, callback func()) peer
 }
 
 func (c *refreshTLSConn) Closed() bool                   { return false }
+func (c *refreshTLSConn) Connection() net.Conn           { return nil }
 func (c *refreshTLSConn) TLS() *tls.ConnectionState      { return &c.state }
 func (c *refreshTLSConn) Context() context.Context       { return c.ctx }
 func (c *refreshTLSConn) SetContext(ctx context.Context) { c.ctx = ctx }
@@ -47,7 +49,7 @@ func TestTLSRetainedSelectionEvidence(t *testing.T) {
 	clientTLS.Certificates = nil
 	clientTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &selected, nil }
 	policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
-	candidate := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
+	candidate := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
 	clock := func() time.Time { return now }
 	initial, evidence, err := policy.prepareWithEvidence(candidate, clock, nil)
 	if err != nil {
@@ -82,17 +84,34 @@ func TestTLSRetainedSelectionEvidence(t *testing.T) {
 	if err != nil || retained != evidence || refreshed.Peer.Endpoints[0].TLSConfig != initial.Peer.Endpoints[0].TLSConfig {
 		t.Fatalf("TLS callback and validator evidence separated: retained=%p old=%p err=%v", retained, evidence, err)
 	}
-	for i, validity := range []time.Duration{30 * time.Minute, 45 * time.Minute} {
-		selected, _, _ = makeCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(int64(i + 10)), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(validity), KeyUsage: x509.KeyUsageDigitalSignature}, nil, nil)
-		if _, err = initial.Peer.Endpoints[0].TLSConfig.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-			t.Fatal(err)
-		}
-		for _, conn := range []*refreshTLSConn{first, newConn()} {
-			deadline, err = refreshed.Validate(conn, meta)
-			if err != nil || !deadline.Equal(now.Add(30*time.Minute)) {
-				t.Fatalf("rotation %d lost conservative selected credential cap: deadline=%s err=%v", i, deadline, err)
-			}
-		}
+	// Rotating to a shorter 30m credential bounds the newly authenticated
+	// connection to 30m without shortening the already-established connection
+	// (which keeps its own 60m pinned credential expiry across refreshes).
+	selected, _, _ = makeCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(10), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(30 * time.Minute), KeyUsage: x509.KeyUsageDigitalSignature}, nil, nil)
+	if _, err = initial.Peer.Endpoints[0].TLSConfig.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	second := newConn()
+	if deadline, err = refreshed.Validate(second, meta); err != nil || !deadline.Equal(now.Add(30*time.Minute)) {
+		t.Fatalf("second connection with 30m rotated cert: deadline=%s err=%v", deadline, err)
+	}
+	if deadline, err = refreshed.Validate(first, meta); err != nil || !deadline.Equal(now.Add(time.Hour)) {
+		t.Fatalf("first connection lost its own pinned 60m expiry on refresh: deadline=%s err=%v", deadline, err)
+	}
+
+	// Rotating forward to a 45m credential lets a new connection use the full
+	// 45m lifetime rather than being permanently capped at 30m, while second
+	// keeps its own 30m expiry on refresh.
+	selected, _, _ = makeCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(11), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(45 * time.Minute), KeyUsage: x509.KeyUsageDigitalSignature}, nil, nil)
+	if _, err = initial.Peer.Endpoints[0].TLSConfig.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	third := newConn()
+	if deadline, err = refreshed.Validate(third, meta); err != nil || !deadline.Equal(now.Add(45*time.Minute)) {
+		t.Fatalf("third connection capped by stale earlier rotation: deadline=%s want %s err=%v", deadline, now.Add(45*time.Minute), err)
+	}
+	if deadline, err = refreshed.Validate(second, meta); err != nil || !deadline.Equal(now.Add(30*time.Minute)) {
+		t.Fatalf("second connection lost its own pinned 30m expiry on refresh: deadline=%s err=%v", deadline, err)
 	}
 	fresh, freshEvidence, err := policy.prepareWithEvidence(candidate, clock, nil)
 	if err != nil || freshEvidence == evidence {
@@ -183,11 +202,11 @@ func TestTLSCallbackRefreshReconnect(t *testing.T) {
 		t.Fatalf("initial client certificate cap: %s, want %s", before.ExpiresAt, credential.Leaf.NotAfter)
 	}
 	key := bindingKey{"example.net", 4}
-	if err = controller.lock(ctx); err != nil {
+	if err = controller.lockKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	err = controller.ensureLocked(ctx, Request{Realm: "example.net", ApplicationID: 4}, key, true)
-	controller.unlock()
+	_, err = controller.reconcileKey(ctx, Request{Realm: "example.net", ApplicationID: 4}, key, true)
+	controller.unlockKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -62,11 +62,12 @@ func TestControllerTLSSharedNamingChainsRefresh(t *testing.T) {
 	old := c.owned["peer.example.net"].lease
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := c.lock(ctx); err != nil {
+	bkey := bindingKey{"example.net", 4}
+	if err := c.lockKey(ctx, bkey); err != nil {
 		t.Fatal(err)
 	}
-	err = c.ensureLocked(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TLS}}, bindingKey{"example.net", 4}, true)
-	c.unlock()
+	_, err = c.reconcileKey(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TLS}}, bkey, true)
+	c.unlockKey(bkey)
 	if err != nil {
 		t.Fatal(err)
 	}

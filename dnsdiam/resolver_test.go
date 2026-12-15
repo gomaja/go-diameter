@@ -592,11 +592,166 @@ func TestResolverLimitsRecordsAndCache(t *testing.T) {
 	}
 	concrete := r.(*dnsResolver)
 	concrete.mu.Lock()
-	for i := 0; i < 1024; i++ {
-		concrete.entries[dnsKey{name: fmt.Sprintf("cache%d.test.", i), rrtype: TypeA}] = &dnsEntry{expires: time.Now().Add(time.Minute), err: ErrDNS}
+	for i := 0; i < concrete.maxCache; i++ {
+		concrete.putNegCacheLocked(dnsKey{name: fmt.Sprintf("cache%d.test.", i), rrtype: TypeA}, Answer{RCode: RCodeNameError}, time.Now().Add(time.Minute))
 	}
 	concrete.mu.Unlock()
-	if _, e := r.Lookup(context.Background(), "new.test", TypeA); !errors.Is(e, ErrLimit) {
-		t.Fatalf("cache limit: %v", e)
+	// A full negative-response cache must evict the exact LRU victim when a new
+	// cacheable negative response arrives, without blocking unrelated lookups.
+	var negQueries atomic.Int32
+	negAddr := authoritative(t, func(q *dns.Msg, _ string) *dns.Msg {
+		name := q.Question[0].Header().Name
+		r := reply(q)
+		if name == "healthy.test." {
+			r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("192.0.2.7")}}}
+			return r
+		}
+		negQueries.Add(1)
+		r.Rcode = dns.RcodeNameError
+		r.Ns = []dns.RR{&dns.SOA{Hdr: dns.Header{Name: "test.", Class: dns.ClassINET, TTL: 60}, SOA: rdata.SOA{Ns: "ns.test.", Mbox: "hostmaster.test.", Minttl: 60}}}
+		return r
+	})
+	r2 := adapter(t, negAddr, DNSConfig{Network: "tcp", MaxCacheEntries: 2, MaxInFlight: 2})
+	if ans, e := r2.Lookup(context.Background(), "neg-a.test", TypeA); e != nil || ans.RCode != RCodeNameError {
+		t.Fatalf("neg-a lookup: ans=%+v err=%v", ans, e)
+	}
+	if ans, e := r2.Lookup(context.Background(), "neg-b.test", TypeA); e != nil || ans.RCode != RCodeNameError {
+		t.Fatalf("neg-b lookup: ans=%+v err=%v", ans, e)
+	}
+	// Touch neg-a so neg-b becomes the LRU victim.
+	if _, e := r2.Lookup(context.Background(), "neg-a.test", TypeA); e != nil {
+		t.Fatalf("neg-a cached lookup: %v", e)
+	}
+	if negQueries.Load() != 2 {
+		t.Fatalf("neg-a should have been served from cache, queries=%d", negQueries.Load())
+	}
+	// Insert neg-c; neg-b must be evicted while neg-a remains cached.
+	if ans, e := r2.Lookup(context.Background(), "neg-c.test", TypeA); e != nil || ans.RCode != RCodeNameError {
+		t.Fatalf("neg-c lookup: ans=%+v err=%v", ans, e)
+	}
+	if _, e := r2.Lookup(context.Background(), "neg-a.test", TypeA); e != nil {
+		t.Fatalf("neg-a post-eviction lookup: %v", e)
+	}
+	if negQueries.Load() != 3 {
+		t.Fatalf("neg-a was unexpectedly evicted, queries=%d want 3", negQueries.Load())
+	}
+	if _, e := r2.Lookup(context.Background(), "neg-b.test", TypeA); e != nil {
+		t.Fatalf("neg-b re-lookup: %v", e)
+	}
+	if negQueries.Load() != 4 {
+		t.Fatalf("neg-b should have been evicted as LRU victim, queries=%d want 4", negQueries.Load())
+	}
+	// Healthy lookup succeeds even with a full negative cache.
+	if ans, e := r2.Lookup(context.Background(), "healthy.test", TypeA); e != nil || len(ans.Records) != 1 {
+		t.Fatalf("full negative cache blocked healthy lookup: ans=%+v err=%v", ans, e)
+	}
+	// Active in-flight concurrency limit still enforces ErrLimit.
+	c2 := r2.(*dnsResolver)
+	c2.mu.Lock()
+	c2.inFlight[dnsKey{name: "inflight1.test.", rrtype: TypeA}] = &dnsInFlight{ready: make(chan struct{})}
+	c2.inFlight[dnsKey{name: "inflight2.test.", rrtype: TypeA}] = &dnsInFlight{ready: make(chan struct{})}
+	c2.mu.Unlock()
+	if _, e := r2.Lookup(context.Background(), "overflow.test", TypeA); !errors.Is(e, ErrLimit) {
+		t.Fatalf("in-flight limit: %v, want ErrLimit", e)
+	}
+}
+
+func TestResolverFailureSuppressionSurvivesNegativeCacheChurn(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	var failAQueries, failBQueries, negQueries atomic.Int32
+	addr := authoritative(t, func(q *dns.Msg, _ string) *dns.Msg {
+		name := q.Question[0].Header().Name
+		r := reply(q)
+		switch name {
+		case "failing-a.test.":
+			failAQueries.Add(1)
+			r.Rcode = dns.RcodeServerFailure
+			return r
+		case "failing-b.test.":
+			failBQueries.Add(1)
+			r.Rcode = dns.RcodeServerFailure
+			return r
+		default:
+			negQueries.Add(1)
+			r.Rcode = dns.RcodeNameError
+			r.Ns = []dns.RR{&dns.SOA{Hdr: dns.Header{Name: "test.", Class: dns.ClassINET, TTL: 60}, SOA: rdata.SOA{Ns: "ns.test.", Mbox: "hostmaster.test.", Minttl: 60}}}
+			return r
+		}
+	})
+
+	// 1. With MaxCacheEntries: 1, once failing-a occupies the single protected
+	// failure-suppression slot, failing-b MUST be rejected before starting an
+	// upstream exchange rather than running uncached and violating RFC 9520 §3.2.
+	r1 := adapter(t, addr, DNSConfig{Network: "tcp", Attempts: 1, MaxCacheEntries: 1, Now: clock})
+	if _, err := r1.Lookup(context.Background(), "failing-a.test", TypeA); !errors.Is(err, ErrDNS) {
+		t.Fatalf("failing-a lookup: %v, want ErrDNS", err)
+	}
+	if failAQueries.Load() != 1 {
+		t.Fatalf("initial failAQueries = %d, want 1", failAQueries.Load())
+	}
+	for range 2 {
+		if _, err := r1.Lookup(context.Background(), "failing-b.test", TypeA); !errors.Is(err, ErrLimit) {
+			t.Fatalf("saturated failure cache lookup B: %v, want ErrLimit", err)
+		}
+	}
+	if failBQueries.Load() != 0 {
+		t.Fatalf("saturated failure cache admitted uncached upstream exchange for B: queries=%d, want 0", failBQueries.Load())
+	}
+	// Advance past 1s: failing-a expires, failing-b is admitted, fails once, and
+	// is then suppressed for its own full 1s minimum lifetime.
+	advance(1100 * time.Millisecond)
+	if _, err := r1.Lookup(context.Background(), "failing-b.test", TypeA); !errors.Is(err, ErrDNS) {
+		t.Fatalf("post-expiry failing-b lookup: %v, want ErrDNS", err)
+	}
+	if _, err := r1.Lookup(context.Background(), "failing-b.test", TypeA); !errors.Is(err, ErrDNS) {
+		t.Fatalf("suppressed failing-b lookup: %v, want ErrDNS", err)
+	}
+	if failBQueries.Load() != 1 {
+		t.Fatalf("failing-b was not suppressed after admission: queries=%d, want 1", failBQueries.Load())
+	}
+
+	// 2. With MaxCacheEntries: 2, negative-response LRU churn (4 distinct
+	// cacheable NXDOMAINs > cap 2) MUST NOT evict an unexpired failure entry.
+	failAQueries.Store(0)
+	r2 := adapter(t, addr, DNSConfig{Network: "tcp", Attempts: 1, MaxCacheEntries: 2, Now: clock})
+	if _, err := r2.Lookup(context.Background(), "failing-a.test", TypeA); !errors.Is(err, ErrDNS) {
+		t.Fatalf("initial failing-a lookup: %v, want ErrDNS", err)
+	}
+	if failAQueries.Load() != 1 {
+		t.Fatalf("initial failAQueries = %d, want 1", failAQueries.Load())
+	}
+	for _, host := range []string{"neg1.test", "neg2.test", "neg3.test", "neg4.test"} {
+		if ans, err := r2.Lookup(context.Background(), host, TypeA); err != nil || ans.RCode != RCodeNameError {
+			t.Fatalf("negative churn %s: ans=%+v err=%v", host, ans, err)
+		}
+	}
+	if negQueries.Load() != 4 {
+		t.Fatalf("negQueries = %d, want 4", negQueries.Load())
+	}
+	advance(500 * time.Millisecond)
+	if _, err := r2.Lookup(context.Background(), "failing-a.test", TypeA); !errors.Is(err, ErrDNS) {
+		t.Fatalf("suppressed failing-a lookup: %v, want ErrDNS", err)
+	}
+	if failAQueries.Load() != 1 {
+		t.Fatalf("RFC 9520 failure suppression defeated by negative cache churn: failAQueries=%d, want 1", failAQueries.Load())
+	}
+	advance(600 * time.Millisecond)
+	if _, err := r2.Lookup(context.Background(), "failing-a.test", TypeA); !errors.Is(err, ErrDNS) {
+		t.Fatalf("post-suppression failing-a lookup: %v, want ErrDNS", err)
+	}
+	if failAQueries.Load() != 2 {
+		t.Fatalf("post-suppression failAQueries = %d, want 2", failAQueries.Load())
 	}
 }

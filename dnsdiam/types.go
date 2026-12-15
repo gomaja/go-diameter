@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
+	"github.com/gomaja/go-diameter/diam/peer"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
 
@@ -108,6 +109,15 @@ type Candidate struct {
 	ExpiresAt                           time.Time
 }
 
+// RefreshEvent reports the outcome of a Controller.Watch reconciliation cycle.
+type RefreshEvent struct {
+	Realm         string
+	ApplicationID uint32
+	Err           error
+	ExpiresAt     time.Time
+	NextRetry     time.Time
+}
+
 // Policy supplies transport credentials and explicit Diameter role authority.
 // TLS and authenticated DNS alone do not authorize a Diameter role (RFC 6733
 // §5.2). Authorize must be configured for both secure and plaintext peers.
@@ -116,6 +126,39 @@ type Policy struct {
 	AllowPlaintext bool
 	Authorize      func(Candidate, diam.Conn, *smpeer.Metadata) error
 	AllowRealm     func(requested, actual string) bool
+
+	// TargetPeers sets the desired number of discovered peers acquired per
+	// (realm, application) binding by Controller. Zero defaults to 2; values
+	// above 64 are rejected by NewController.
+	TargetPeers int
+
+	// MaxConcurrentReconciliations bounds parallel discovery and acquisition
+	// operations across distinct (realm, application) bindings in Controller.
+	// Zero defaults to 16; values above 256 are rejected by NewController.
+	MaxConcurrentReconciliations int
+
+	// SCTPMultihome, when true, constructs a primary multihomed SCTP bootstrap
+	// endpoint containing all discovered candidate addresses (ip1/ip2/...:port)
+	// before single-address fallbacks.
+	SCTPMultihome bool
+
+	// OrderAddresses optionally reorders a candidate's discovered IP addresses
+	// before constructing endpoints. It receives a defensive copy and must return
+	// a non-empty subset of those same addresses.
+	OrderAddresses func([]netip.Addr) []netip.Addr
+
+	// OnRefresh optionally observes Controller.Watch reconciliation cycles (both
+	// initial and subsequent refreshes). Delivery is best-effort and ordered
+	// among delivered events on a dedicated observer goroutine backed by a
+	// bounded 256-event queue outside controller locks and watch timers; if the
+	// queue fills while an observer is slow, new events are dropped rather than
+	// blocking watch reconciliation or Controller.Close. Panics are recovered,
+	// and calling Controller.Close from OnRefresh will not deadlock.
+	OnRefresh func(RefreshEvent)
+
+	// Clock optionally replaces time.AfterFunc for Controller background reaping
+	// timers in tests. Nil uses the standard real clock.
+	Clock peer.Clock
 }
 
 var (
@@ -126,4 +169,5 @@ var (
 	ErrExpired              = errors.New("dnsdiam: discovery expired")
 	ErrUnauthorized         = errors.New("dnsdiam: peer not authorized")
 	ErrUnsupportedTransport = errors.New("dnsdiam: transport is not supported")
+	ErrConflict             = errors.New("dnsdiam: conflicting concurrent watch policy")
 )
