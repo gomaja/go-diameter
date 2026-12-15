@@ -117,11 +117,11 @@ func TestAuthoritativeDNSAndTLSManager(t *testing.T) {
 	// Force refresh through the same controller path used by Watch. A dynamic
 	// client credential cap must survive TLS-config reuse on the live connection.
 	key := bindingKey{"example.net", 4}
-	if err = controller.lock(ctx); err != nil {
+	if err = controller.lockKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	err = controller.ensureLocked(ctx, Request{Realm: "example.net", ApplicationID: 4}, key, true)
-	controller.unlock()
+	_, err = controller.reconcileKey(ctx, Request{Realm: "example.net", ApplicationID: 4}, key, true)
+	controller.unlockKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,11 +130,11 @@ func TestAuthoritativeDNSAndTLSManager(t *testing.T) {
 		t.Fatalf("refresh changed verified identity/certificate cap: %+v", refreshed)
 	}
 	withdrawn.Store(true)
-	if err = controller.lock(ctx); err != nil {
+	if err = controller.lockKey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	err = controller.ensureLocked(ctx, Request{Realm: "example.net", ApplicationID: 4}, key, true)
-	controller.unlock()
+	_, err = controller.reconcileKey(ctx, Request{Realm: "example.net", ApplicationID: 4}, key, true)
+	controller.unlockKey(key)
 	if err == nil || manager.HasRoute("example.net", 4) {
 		t.Fatalf("withdrawn authority retained route: %v", err)
 	}

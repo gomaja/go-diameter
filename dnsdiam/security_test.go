@@ -183,12 +183,17 @@ func TestDialMutualTLSDiscoveryAdmission(t *testing.T) {
 }
 
 func TestPolicyRejectsUnsafeConfiguration(t *testing.T) {
-	candidate := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: time.Now().Add(time.Minute)}
+	candidate := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: time.Now().Add(time.Minute)}
 	_, client := fixtureTLS(t, []string{"peer.example.net"})
 	for _, policy := range []Policy{{}, {Authorize: authorizeFixture}, {TLSConfig: client}, {TLSConfig: &tls.Config{InsecureSkipVerify: true}, Authorize: authorizeFixture}} {
 		if _, err := policy.prepare(candidate, time.Now); err == nil {
 			t.Fatal("unsafe policy accepted")
 		}
+	}
+	zeroPort := candidate
+	zeroPort.Port = 0
+	if _, err := (Policy{TLSConfig: client, Authorize: authorizeFixture}).prepare(zeroPort, time.Now); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("zero port accepted: %v", err)
 	}
 	candidate.Transport = TCP
 	if _, err := (Policy{Authorize: authorizeFixture}).prepare(candidate, time.Now); !errors.Is(err, ErrUnauthorized) {

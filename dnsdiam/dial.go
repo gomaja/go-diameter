@@ -21,16 +21,25 @@ import (
 // expiry-checked Conn. Settings.OnHandshake runs after the same validation.
 // Clock and the Discoverer's Now may be replaced together in tests.
 type DialConfig struct {
-	Settings           sm.Settings
-	Policy             Policy
-	Handler            diam.Handler
-	Clock              peer.Clock
-	ReadTimeout        time.Duration
-	WriteTimeout       time.Duration
-	MaxRetransmits     uint
-	RetransmitInterval time.Duration
-	EnableWatchdog     bool
-	WatchdogInterval   time.Duration
+	Settings               sm.Settings
+	Policy                 Policy
+	Handler                diam.Handler
+	Clock                  peer.Clock
+	ReadTimeout            time.Duration
+	WriteTimeout           time.Duration
+	MaxRetransmits         uint
+	RetransmitInterval     time.Duration
+	EnableWatchdog         bool
+	WatchdogInterval       time.Duration
+	WatchdogStream         uint
+	Watchdog               *sm.WatchdogConfig
+	OnWatchdogEvent        func(sm.WatchdogEvent)
+	OnWatchdogConnEvent    func(diam.Conn, sm.WatchdogEvent)
+	MaxConcurrentHandlers  int
+	MaxQueuedHandlers      int
+	SCTPConfig             *diam.SCTPConfig
+	SCTPWriteTimeoutPolicy diam.SCTPWriteTimeoutPolicy
+	DecodeLimits           diam.DecodeLimits
 }
 
 // DialContext discovers, connects and validates CER/CEA before returning a
@@ -52,11 +61,26 @@ func (d *Discoverer) DialContext(ctx context.Context, request Request, cfg DialC
 			failures = append(failures, err)
 			continue
 		}
-		for _, endpoint := range spec.Peer.Endpoints {
+		// Freeze the ordered endpoint sequence once per candidate; for TLS,
+		// create independent per-attempt TLS evidence without re-invoking
+		// Policy.OrderAddresses or falling back to an earlier attempt's state.
+		endpoints := spec.Peer.Endpoints
+		for i, endpoint := range endpoints {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			conn, err := d.dialCandidate(ctx, spec, endpoint, cfg)
+			attemptSpec := spec
+			attemptEndpoint := endpoint
+			if i > 0 && candidate.Transport == TLS {
+				fresh, prepErr := cfg.Policy.prepareForEndpoint(candidate, endpoint, d.cfg.Now)
+				if prepErr != nil {
+					failures = append(failures, prepErr)
+					continue
+				}
+				attemptSpec = fresh
+				attemptEndpoint = fresh.Peer.Endpoints[0]
+			}
+			conn, err := d.dialCandidate(ctx, attemptSpec, attemptEndpoint, cfg)
 			if err == nil {
 				return conn, nil
 			}
@@ -107,10 +131,27 @@ func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, end
 			}
 		}
 	}
-	if user := settings.OnWatchdogConnEvent; user != nil {
-		settings.OnWatchdogConnEvent = func(c diam.Conn, event sm.WatchdogEvent) {
-			if checked := guard(c); checked != nil {
-				user(checked, event)
+	var wrappedWatchdogConn func(diam.Conn, sm.WatchdogEvent)
+	if cfg.OnWatchdogConnEvent != nil || settings.OnWatchdogConnEvent != nil {
+		userClient := cfg.OnWatchdogConnEvent
+		userSettings := settings.OnWatchdogConnEvent
+		wrappedWatchdogConn = func(c diam.Conn, event sm.WatchdogEvent) {
+			checked := guard(c)
+			if checked == nil {
+				return
+			}
+			if userClient != nil {
+				userClient(checked, event)
+			}
+			if userSettings != nil {
+				userSettings(checked, event)
+			}
+		}
+		if userSettings != nil {
+			settings.OnWatchdogConnEvent = func(c diam.Conn, event sm.WatchdogEvent) {
+				if checked := guard(c); checked != nil {
+					userSettings(checked, event)
+				}
 			}
 		}
 	}
@@ -135,7 +176,7 @@ func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, end
 			c.Close()
 			return
 		}
-		admitted := &expiryConn{Conn: c, expires: expires, now: d.cfg.Now, application: spec.ApplicationIDs[0], realm: string(spec.Realm)}
+		admitted := &expiryConn{Conn: c, expires: expires, now: d.cfg.Now, application: spec.ApplicationIDs[0], realm: string(spec.Realm), closedCh: make(chan struct{})}
 		admission.Store(&result{conn: admitted})
 		admitted.arm(cfg.Clock)
 		if ctx.Err() != nil {
@@ -150,35 +191,69 @@ func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, end
 	if err != nil {
 		return nil, err
 	}
-	// StateMachine holds the CEA dispatch barrier through OnHandshake, so this
-	// closure cannot observe an uninitialized admission result.
-	machine.HandleFunc("ALL", func(c diam.Conn, m *diam.Message) {
-		admitted := admission.Load()
-		if admitted == nil || admitted.conn == nil || admitted.conn.Closed() {
-			c.Close()
-			return
-		}
-		if m.Header.ApplicationID != 0 {
-			allowed := false
-			for _, app := range spec.ApplicationIDs {
-				if app == m.Header.ApplicationID {
-					allowed = true
+	var wrappedWatchdog *sm.WatchdogConfig
+	if cfg.Watchdog != nil {
+		wdCopy := *cfg.Watchdog
+		if userWD := wdCopy.OnEvent; userWD != nil {
+			wdCopy.OnEvent = func(c diam.Conn, event sm.WatchdogEvent) {
+				if checked := guard(c); checked != nil {
+					userWD(checked, event)
 				}
 			}
-			if !allowed {
+		}
+		wrappedWatchdog = &wdCopy
+	}
+	// Only install the ALL application wrapper when an application Handler is
+	// configured; otherwise leave unhandled requests to sm.StateMachine's
+	// RFC 6733 §7.1.3 rejection path rather than silently swallowing them.
+	// StateMachine holds the CEA dispatch barrier through OnHandshake, so this
+	// closure cannot observe an uninitialized admission result.
+	if cfg.Handler != nil {
+		machine.HandleFunc("ALL", func(c diam.Conn, m *diam.Message) {
+			admitted := admission.Load()
+			if admitted == nil || admitted.conn == nil || admitted.conn.Closed() {
 				c.Close()
 				return
 			}
-		}
-		if cfg.Handler != nil {
+			if m.Header.ApplicationID != 0 {
+				allowed := false
+				for _, app := range spec.ApplicationIDs {
+					if app == m.Header.ApplicationID {
+						allowed = true
+					}
+				}
+				if !allowed {
+					c.Close()
+					return
+				}
+			}
 			if admitted.conn.Closed() {
 				c.Close()
 				return
 			}
 			cfg.Handler.ServeDIAM(admitted.conn, m)
-		}
-	})
-	client := &sm.Client{Dict: settings.Dict, Handler: machine, TLSConfig: endpoint.TLSConfig, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout, MaxRetransmits: cfg.MaxRetransmits, RetransmitInterval: cfg.RetransmitInterval, EnableWatchdog: cfg.EnableWatchdog, WatchdogInterval: cfg.WatchdogInterval}
+		})
+	}
+	client := &sm.Client{
+		Dict:                   settings.Dict,
+		Handler:                machine,
+		TLSConfig:              endpoint.TLSConfig,
+		ReadTimeout:            cfg.ReadTimeout,
+		WriteTimeout:           cfg.WriteTimeout,
+		MaxRetransmits:         cfg.MaxRetransmits,
+		RetransmitInterval:     cfg.RetransmitInterval,
+		EnableWatchdog:         cfg.EnableWatchdog,
+		WatchdogInterval:       cfg.WatchdogInterval,
+		WatchdogStream:         cfg.WatchdogStream,
+		Watchdog:               wrappedWatchdog,
+		OnWatchdogEvent:        cfg.OnWatchdogEvent,
+		OnWatchdogConnEvent:    wrappedWatchdogConn,
+		MaxConcurrentHandlers:  cfg.MaxConcurrentHandlers,
+		MaxQueuedHandlers:      cfg.MaxQueuedHandlers,
+		SCTPConfig:             cfg.SCTPConfig,
+		SCTPWriteTimeoutPolicy: cfg.SCTPWriteTimeoutPolicy,
+		DecodeLimits:           cfg.DecodeLimits,
+	}
 	var conn diam.Conn
 	if endpoint.TLSConfig != nil {
 		conn, err = client.DialTLSContext(ctx, endpoint.Network, endpoint.Address, "", "", nil)
@@ -212,6 +287,7 @@ type expiryConn struct {
 	mu          sync.Mutex
 	timer       peer.Timer
 	closed      bool
+	closedCh    chan struct{}
 }
 
 type unadmittedConn struct{ diam.Conn }
@@ -240,17 +316,52 @@ func (c *expiryConn) arm(clock peer.Clock) {
 		c.timer = timer
 	}
 	c.mu.Unlock()
-	if notifier, ok := diam.ConnAs[diam.CloseNotifier](c.Conn); ok {
-		go func() { <-notifier.CloseNotify(); c.Close() }()
+	// Prefer dispatch-completion lifecycle (DispatchDone) over CloseNotify so
+	// early TCP read loss never triggers premature local closure while already-
+	// decoded final answers or running handlers are still draining. Actual
+	// authorization expiry remains enforced independently by the expiry timer.
+	if done := dispatchDone(c.Conn); done != nil {
+		go func() {
+			select {
+			case <-done:
+				c.stopTimer()
+			case <-c.closedCh:
+			}
+		}()
+	} else if notifier, ok := diam.ConnAs[diam.CloseNotifier](c.Conn); ok {
+		go func() {
+			select {
+			case <-notifier.CloseNotify():
+				c.stopTimer()
+			case <-c.closedCh:
+			}
+		}()
 	}
+}
+func dispatchDone(c diam.Conn) <-chan struct{} {
+	if dd, ok := diam.ConnAs[interface{ DispatchDone() <-chan struct{} }](c); ok {
+		return dd.DispatchDone()
+	}
+	return nil
+}
+func (c *expiryConn) stopTimer() {
+	c.mu.Lock()
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.mu.Unlock()
 }
 func (c *expiryConn) Close() {
 	c.mu.Lock()
+	alreadyClosed := c.closed
 	c.closed = true
 	if c.timer != nil {
 		c.timer.Stop()
 	}
 	c.mu.Unlock()
+	if !alreadyClosed && c.closedCh != nil {
+		close(c.closedCh)
+	}
 	c.Conn.Close()
 }
 func (c *expiryConn) Closed() bool { return !c.now().Before(c.expires) || c.Conn.Closed() }

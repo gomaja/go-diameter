@@ -774,8 +774,25 @@ severity ERROR, carrying the span's context, through the OpenTelemetry Logs
 API. It is not recorded as a span event, which the semantic conventions
 deprecate ([exceptions in logs](https://opentelemetry.io/docs/specs/semconv/exceptions/exceptions-logs/),
 [recording errors](https://opentelemetry.io/docs/specs/semconv/general/recording-errors/)).
-The panic then continues to `diam.Server`. `WithTracerProvider` and
-`WithLoggerProvider` choose the providers; the defaults are the global ones.
+The panic then continues to `diam.Server` or `peer.Manager`. `WithTracerProvider`,
+`WithLoggerProvider`, and `WithMeterProvider` choose the providers; metrics
+(`diameter.server.requests`, `diameter.server.request.duration`,
+`diameter.client.requests`, `diameter.client.request.duration`,
+`diameter.protocol.errors`) enforce strictly bounded attribute sets (known
+dictionary commands or `"unknown"`, standard RFC 6733 result codes, bounded
+`diameter.result_class` buckets, and normalized `error.type` categories) while
+spans retain full transaction and result details. Use `WithRecordAnswerWrite(true)`
+at application-handler boundaries to observe the first complete matching answer's
+result code and write errors on SERVER spans (connection-owning handlers such as
+`sm.StateMachine` and `peer.Manager` always receive the original `diam.Conn` to
+preserve session identity), `WithExtract`/`WithInject` for trace context
+propagation (`(*Tracer).Send` clones the request defensively before injection so
+callers' messages are never mutated), `(*Tracer).Send` to instrument outbound
+`peer.Manager.Send` calls, `(*Tracer).ProtocolErrorObserver` for protocol error
+counters classified by `ProtocolError.Kind()`, and `(*Tracer).WrapHandler` /
+`(*Tracer).WrapHandlerFunc` on handlers registered with `peer.Manager.HandleIdx`
+or `sm.StateMachine.HandleFunc` so spans cover asynchronous application execution,
+written answers, and panics rather than transport admission alone.
 
 ## Peer-initiated requests
 
@@ -987,18 +1004,38 @@ Ordinary Web PKI and DNSSEC alone do not authorize Diameter roles; requiring
 authenticated DNS also requires a trusted validating resolver.
 
 Eligible configured routes take precedence. Discovered peers and each of their
-realm routes expire together at the earliest DNS or certificate deadline.
+realm routes expire together at the earliest DNS or certificate deadline;
+client session resumption is disabled for full mutual-TLS verification on every
+handshake, client-certificate expiry is tracked per connection so credential
+rotation advances expiry on new connections without altering live ones, and
+static `Certificates` are skipped when `GetClientCertificate` is configured.
 Each application retains the discovery ranking; later candidates serve requests
 when earlier candidates are unavailable.
-Failed refresh never extends authorization; zero TTL is never installed.
-Unchanged authorized connections survive refresh, while changed endpoint or
-security evidence triggers replacement. One discovered host can share several
-applications within one requested realm; sharing it across different requested
-realms is rejected. Closing the controller releases its leases.
+Unrelated `(realm, application)` bindings reconcile concurrently (bounded by
+`Policy.MaxConcurrentReconciliations`, with per-key queuing before slot
+acquisition), while concurrent watches on the same binding share ownership only
+when the collective intersection of their transport and `RequireAuthenticated`
+policies is non-empty (incompatible watches fail immediately with `ErrConflict`,
+and tightening constraints withdraws incompatible bindings synchronously before
+discovery starts). `Policy.TargetPeers` sets desired peer redundancy (default 2),
+`Policy.OnRefresh` observes watch refresh cycles and failures via a best-effort,
+ordered 256-event asynchronous queue (dropping overflow events rather than
+blocking timers or `Close`), `Policy.SCTPMultihome` and `Policy.OrderAddresses`
+configure multihomed SCTP bootstrap address sets, and expired `Ensure`-only bindings are reaped automatically at their effective
+certificate-capped deadline. Failed refresh never extends authorization; zero
+TTL is never installed. Unchanged authorized connections survive refresh, while
+changed endpoint or security evidence triggers replacement. One discovered host
+can share several applications within one requested realm; sharing it across
+different requested realms is rejected. Closing the controller releases its
+leases.
 
 TLS/TCP is the default. Plain TCP/SCTP requires `AllowPlaintext` and configured
 external security, normally IPsec. Discovery can report DTLS/SCTP records,
-but current dialing and Manager integration reject that transport.
+but current dialing and Manager integration reject that transport. Set
+`Config.AllowPartialOnLimit` on direct `Discover` calls to return higher-priority
+discovered candidates alongside `ErrLimit` when a later search branch exhausts
+`MaxQueries` or `MaxCandidates` (cycles, depth limits, oversized responses, and
+resolver saturation remain fail-closed, as do `DialContext` and `Controller`).
 
 Without a Manager, inspect ordered `Candidate` values with `Discover`, or use
 the helper that completes capability and security admission before exposing
@@ -1011,7 +1048,10 @@ conn, err := discovery.DialContext(ctx, request, dnsdiam.DialConfig{
 ```
 
 The helper preserves the DNS hostname for TLS while dialing the resolved IP and
-advertised port. It gates application traffic by the requested application and
+advertised port, forwards dispatch concurrency, watchdog, SCTP, and decode-limit
+settings to `sm.Client`, leaves unhandled requests to `sm.StateMachine` when
+`Handler` is nil, and cleans up expiry timers on dispatch completion rather than
+early read loss. It gates application traffic by the requested application and
 realm. Writes must contain complete Diameter frames, as `Message.WriteTo`
 produces. Its connection closes at expiry; rediscover and dial again to
 refresh it. The `Resolver`, current time, RNG and timer boundaries are injectable

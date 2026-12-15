@@ -3,11 +3,13 @@ module github.com/gomaja/go-diameter/oteldiam
 go 1.26.0
 
 require (
-	github.com/gomaja/go-diameter v0.0.0-20261208182951-40ef1f576dc1
+	github.com/gomaja/go-diameter v0.0.0-20261215145121-c059d114a7c8
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/log v1.48.0
+	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/sdk/log v1.48.0
+	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
 )
 
@@ -19,7 +21,6 @@ require (
 	github.com/gomaja/go-sctp v0.0.0-20261112061005-2d7d4d9cb936 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
-	go.opentelemetry.io/otel/metric v1.48.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
 

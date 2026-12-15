@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,40 +17,191 @@ import (
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
 
+const (
+	defaultTargetPeers                = 2
+	maxTargetPeers                    = 64
+	defaultMaxConcurrentReconciles    = 16
+	maxConcurrentReconciliationsLimit = 256
+	refreshEventQueueSize             = 256
+)
+
+const (
+	transportBitTLS uint8 = 1 << iota
+	transportBitTCP
+	transportBitSCTP
+)
+
 type bindingKey struct {
 	realm string
 	app   uint32
 }
-type managedBinding struct {
-	candidate Candidate
-	spec      peer.Discovery
-	evidence  *tlsEvidence
+
+type watchConstraints struct {
+	requireAuthenticated bool
+	mask                 uint8
+	order                []Transport
 }
+
+func transportBit(t Transport) uint8 {
+	switch t {
+	case TLS:
+		return transportBitTLS
+	case TCP:
+		return transportBitTCP
+	case SCTP:
+		return transportBitSCTP
+	default:
+		return 0
+	}
+}
+
+func normalizeConstraints(req Request, allowTLS, allowPlaintext bool) (watchConstraints, error) {
+	transports := req.Transports
+	if len(transports) == 0 {
+		transports = []Transport{TLS}
+	}
+	var c watchConstraints
+	c.requireAuthenticated = req.RequireAuthenticated
+	seen := make(map[Transport]bool, len(transports))
+	hasNonDTLS := false
+	for _, t := range transports {
+		if !knownTransport(t) || seen[t] {
+			return watchConstraints{}, fmt.Errorf("%w: transport %q", ErrInvalid, t)
+		}
+		seen[t] = true
+		if t == DTLS {
+			continue
+		}
+		hasNonDTLS = true
+		if t == TLS && !allowTLS {
+			continue
+		}
+		if (t == TCP || t == SCTP) && !allowPlaintext {
+			continue
+		}
+		c.mask |= transportBit(t)
+		c.order = append(c.order, t)
+	}
+	if c.mask == 0 {
+		if !hasNonDTLS {
+			return watchConstraints{}, ErrUnsupportedTransport
+		}
+		return watchConstraints{}, ErrUnauthorized
+	}
+	return c, nil
+}
+
+func intersectConstraints(base, other watchConstraints) (watchConstraints, bool) {
+	mask := base.mask & other.mask
+	if mask == 0 {
+		return watchConstraints{}, false
+	}
+	order := make([]Transport, 0, len(base.order))
+	for _, t := range base.order {
+		if mask&transportBit(t) != 0 {
+			order = append(order, t)
+		}
+	}
+	for _, t := range other.order {
+		if mask&transportBit(t) != 0 && !slices.Contains(order, t) {
+			order = append(order, t)
+		}
+	}
+	return watchConstraints{
+		requireAuthenticated: base.requireAuthenticated || other.requireAuthenticated,
+		mask:                 mask,
+		order:                order,
+	}, true
+}
+
+func (w watchConstraints) toRequest(key bindingKey) Request {
+	return Request{
+		Realm:                key.realm,
+		ApplicationID:        key.app,
+		Transports:           slices.Clone(w.order),
+		RequireAuthenticated: w.requireAuthenticated,
+	}
+}
+
+func bindingMatchesConstraints(b managedBinding, w watchConstraints) bool {
+	if w.mask&transportBit(b.candidate.Transport) == 0 {
+		return false
+	}
+	if w.requireAuthenticated && !b.authenticated {
+		return false
+	}
+	return true
+}
+
+type managedBinding struct {
+	candidate     Candidate
+	spec          peer.Discovery
+	evidence      *tlsEvidence
+	authenticated bool
+	gen           uint64
+}
+
 type managedHost struct {
 	lease    *peer.Lease
 	bindings map[bindingKey]managedBinding
 	spec     peer.Discovery
 }
 
-// Controller owns the leases it acquires. Operations are serialized, including
-// callbacks supplied through Policy; cancellation interrupts pending discovery
-// and acquisition. It never replaces manually configured peer ownership.
-// A single host can serve multiple applications in one requested realm. Sharing
-// one host across different requested realms is rejected conservatively.
+type hostMutation struct {
+	host         string
+	removedOnly  bool
+	hadPriorKey  bool
+	priorBinding managedBinding
+	installedGen uint64
+}
+
+type refGate struct {
+	ch   chan struct{}
+	refs int
+}
+
+// Controller owns the leases it acquires. Unrelated (realm, application)
+// bindings reconcile concurrently up to Policy.MaxConcurrentReconciliations,
+// while operations on the same binding serialize per key before consuming a
+// global reconciliation slot, and shared-host lease updates serialize per host
+// without holding a global lock across DNS or peer acquisition. Strict acyclic
+// lock ordering is maintained throughout: keyGates -> concSem -> hostGates -> mu.
+// Cancellation rolls back uncommitted additions, refreshes, and replacements
+// started by the canceled operation while preserving still-valid prior bindings
+// and sibling applications. It never replaces manually configured peer
+// ownership. A single host can serve multiple applications in one requested
+// realm; sharing one host across different requested realms is rejected
+// conservatively.
 type Controller struct {
 	discoverer *Discoverer
 	manager    *peer.Manager
 	policy     Policy
-	gate       chan struct{}
 	ctx        context.Context
 	cancel     context.CancelFunc
 	closeOnce  sync.Once
 	done       chan struct{}
+	activeOps  sync.WaitGroup
 	retired    sync.WaitGroup
-	closed     bool
-	owned      map[string]*managedHost
-	persistent map[bindingKey]bool
-	watchers   map[bindingKey]int
+	concSem    chan struct{}
+	refreshCh  chan RefreshEvent
+
+	mu              sync.Mutex
+	closed          bool
+	owned           map[string]*managedHost
+	inFlightHosts   map[string]map[bindingKey]managedBinding
+	publishingHosts map[string]map[bindingKey]managedBinding
+	persistent      map[bindingKey]bool
+	watchOwners     map[bindingKey]map[uint64]watchConstraints
+	nextWatchID     uint64
+	nextBindingGen  uint64
+	keyGates        map[bindingKey]*refGate
+	hostGates       map[string]*refGate
+	reapTimer       peer.Timer
+	reapAt          time.Time
+
+	testReapBeforeRemove func(host string, key bindingKey)
+	testBeforeAcquire    func(host string)
+	testOnStaleWithdraw  func(host string)
 }
 
 // NewController binds discovery to an already configured Manager. Start the
@@ -62,37 +214,191 @@ func NewController(discoverer *Discoverer, manager *peer.Manager, policy Policy)
 	if policy.TLSConfig == nil && !policy.AllowPlaintext {
 		return nil, ErrUnauthorized
 	}
+	if policy.TargetPeers < 0 || policy.TargetPeers > maxTargetPeers {
+		return nil, fmt.Errorf("%w: TargetPeers out of range", ErrInvalid)
+	}
+	if policy.MaxConcurrentReconciliations < 0 || policy.MaxConcurrentReconciliations > maxConcurrentReconciliationsLimit {
+		return nil, fmt.Errorf("%w: MaxConcurrentReconciliations out of range", ErrInvalid)
+	}
+	conc := policy.MaxConcurrentReconciliations
+	if conc == 0 {
+		conc = defaultMaxConcurrentReconciles
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Controller{discoverer: discoverer, manager: manager, policy: policy, gate: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{}), owned: make(map[string]*managedHost), persistent: make(map[bindingKey]bool), watchers: make(map[bindingKey]int)}
-	c.gate <- struct{}{}
+	c := &Controller{
+		discoverer:      discoverer,
+		manager:         manager,
+		policy:          policy,
+		ctx:             ctx,
+		cancel:          cancel,
+		done:            make(chan struct{}),
+		concSem:         make(chan struct{}, conc),
+		owned:           make(map[string]*managedHost),
+		inFlightHosts:   make(map[string]map[bindingKey]managedBinding),
+		publishingHosts: make(map[string]map[bindingKey]managedBinding),
+		persistent:      make(map[bindingKey]bool),
+		watchOwners:     make(map[bindingKey]map[uint64]watchConstraints),
+		keyGates:        make(map[bindingKey]*refGate),
+		hostGates:       make(map[string]*refGate),
+	}
+	if policy.OnRefresh != nil {
+		c.refreshCh = make(chan RefreshEvent, refreshEventQueueSize)
+		go c.runRefreshObserver()
+	}
 	return c, nil
 }
-func (c *Controller) lock(ctx context.Context) error {
+
+func (c *Controller) runRefreshObserver() {
+	for ev := range c.refreshCh {
+		c.deliverRefresh(ev)
+	}
+}
+
+func (c *Controller) deliverRefresh(ev RefreshEvent) {
+	defer func() { _ = recover() }()
+	c.policy.OnRefresh(ev)
+}
+
+func (c *Controller) emitRefresh(ev RefreshEvent) {
+	if c.refreshCh == nil {
+		return
+	}
+	select {
+	case c.refreshCh <- ev:
+	default:
+	}
+}
+
+func (c *Controller) targetPeers() int {
+	if c.policy.TargetPeers > 0 {
+		return c.policy.TargetPeers
+	}
+	return defaultTargetPeers
+}
+
+func (c *Controller) beginOp() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.ctx.Err() != nil {
+		return false
+	}
+	c.activeOps.Add(1)
+	return true
+}
+
+func (c *Controller) endOp() {
+	c.activeOps.Done()
+}
+
+func (c *Controller) acquireSlot(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case c.concSem <- struct{}{}:
+		if c.ctx.Err() != nil {
+			<-c.concSem
+			return context.Canceled
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.ctx.Done():
+		return context.Canceled
+	}
+}
+
+func (c *Controller) releaseSlot() { <-c.concSem }
+
+func acquireRefGate[K comparable](mu *sync.Mutex, closed *bool, ctrlCtx context.Context, m map[K]*refGate, key K, ctx context.Context) error {
 	if ctx == nil {
 		return ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	mu.Lock()
+	if *closed || ctrlCtx.Err() != nil {
+		mu.Unlock()
+		return context.Canceled
+	}
+	g := m[key]
+	if g == nil {
+		g = &refGate{ch: make(chan struct{}, 1)}
+		g.ch <- struct{}{}
+		m[key] = g
+	}
+	g.refs++
+	mu.Unlock()
+
 	select {
+	case <-g.ch:
 	case <-ctx.Done():
+		mu.Lock()
+		g.refs--
+		if g.refs == 0 && m[key] == g {
+			delete(m, key)
+		}
+		mu.Unlock()
 		return ctx.Err()
-	case <-c.ctx.Done():
+	case <-ctrlCtx.Done():
+		mu.Lock()
+		g.refs--
+		if g.refs == 0 && m[key] == g {
+			delete(m, key)
+		}
+		mu.Unlock()
 		return context.Canceled
-	case <-c.gate:
 	}
-	if c.closed || c.ctx.Err() != nil {
-		c.unlock()
+
+	mu.Lock()
+	if *closed || ctrlCtx.Err() != nil {
+		g.refs--
+		if g.refs == 0 && m[key] == g {
+			delete(m, key)
+		}
+		g.ch <- struct{}{}
+		mu.Unlock()
 		return context.Canceled
 	}
+	mu.Unlock()
 	return nil
 }
-func (c *Controller) unlock() { c.gate <- struct{}{} }
+
+func releaseRefGate[K comparable](mu *sync.Mutex, m map[K]*refGate, key K) {
+	mu.Lock()
+	if g := m[key]; g != nil {
+		g.refs--
+		if g.refs == 0 {
+			delete(m, key)
+		}
+		g.ch <- struct{}{}
+	}
+	mu.Unlock()
+}
+
+func (c *Controller) lockKey(ctx context.Context, key bindingKey) error {
+	return acquireRefGate(&c.mu, &c.closed, c.ctx, c.keyGates, key, ctx)
+}
+
+func (c *Controller) unlockKey(key bindingKey) {
+	releaseRefGate(&c.mu, c.keyGates, key)
+}
+
+func (c *Controller) lockHost(ctx context.Context, host string) error {
+	return acquireRefGate(&c.mu, &c.closed, c.ctx, c.hostGates, host, ctx)
+}
+
+func (c *Controller) unlockHost(host string) {
+	releaseRefGate(&c.mu, c.hostGates, host)
+}
+
 func (c *Controller) operationContext(ctx context.Context) (context.Context, func()) {
 	op, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
 	return op, func() { stop(); cancel() }
 }
+
 func requestKey(request Request) (bindingKey, error) {
 	realm, err := absolute(request.Realm, false)
 	if err != nil {
@@ -100,6 +406,7 @@ func requestKey(request Request) (bindingKey, error) {
 	}
 	return bindingKey{identityName(realm), request.ApplicationID}, nil
 }
+
 func (c *Controller) defaultRequest(realm string, app uint32) Request {
 	r := Request{Realm: realm, ApplicationID: app, Transports: []Transport{TLS}}
 	if c.policy.AllowPlaintext {
@@ -108,74 +415,188 @@ func (c *Controller) defaultRequest(realm string, app uint32) Request {
 	return r
 }
 
+// collectiveConstraintsLocked folds the transport and authentication
+// intersection across all existing watchers for key (plus prospective when
+// non-nil). Returns hasAny=false when neither existing nor prospective exist.
+func (c *Controller) collectiveConstraintsLocked(key bindingKey, prospective *watchConstraints) (merged watchConstraints, hasAny bool, ok bool) {
+	owners := c.watchOwners[key]
+	if len(owners) == 0 {
+		if prospective == nil {
+			return watchConstraints{}, false, true
+		}
+		return *prospective, true, true
+	}
+	ids := make([]uint64, 0, len(owners))
+	for id := range owners {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for i, id := range ids {
+		w := owners[id]
+		if i == 0 {
+			merged = w
+			continue
+		}
+		var valid bool
+		merged, valid = intersectConstraints(merged, w)
+		if !valid {
+			return watchConstraints{}, true, false
+		}
+	}
+	if prospective != nil {
+		var valid bool
+		merged, valid = intersectConstraints(merged, *prospective)
+		if !valid {
+			return watchConstraints{}, true, false
+		}
+	}
+	return merged, true, true
+}
+
+func (c *Controller) effectiveRequestLocked(key bindingKey, fallback Request) (Request, error) {
+	merged, hasAny, ok := c.collectiveConstraintsLocked(key, nil)
+	if !ok {
+		return Request{}, ErrConflict
+	}
+	if !hasAny {
+		return fallback, nil
+	}
+	// Preserve caller's preferred transport ordering within the intersected mask.
+	if fallbackNorm, err := normalizeConstraints(fallback, c.policy.TLSConfig != nil, c.policy.AllowPlaintext); err == nil {
+		if ordered, valid := intersectConstraints(fallbackNorm, merged); valid {
+			merged.order = ordered.order
+		}
+	}
+	return merged.toRequest(key), nil
+}
+
+func (c *Controller) bindingSatisfiesWatchersLocked(key bindingKey, b managedBinding) bool {
+	merged, hasAny, ok := c.collectiveConstraintsLocked(key, nil)
+	if !ok {
+		return false
+	}
+	if !hasAny {
+		return true
+	}
+	return bindingMatchesConstraints(b, merged)
+}
+
+func effectiveBindingExpiry(b managedBinding, lease *peer.Lease) time.Time {
+	return earlier(b.spec.ExpiresAt, lease.ExpiresAt())
+}
+
 // Ensure uses an eligible configured route before querying DNS. Acquired leases
 // remain until their deadlines or Close. Cancellation during this operation
-// releases its requested binding; unrelated bindings remain owned.
+// rolls back uncommitted changes started by this call while preserving
+// pre-existing live bindings owned by active watches or prior Ensure calls.
 func (c *Controller) Ensure(ctx context.Context, realm string, app uint32) error {
-	if c == nil {
+	if c == nil || ctx == nil {
 		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	request := c.defaultRequest(realm, app)
 	key, err := requestKey(request)
 	if err != nil {
 		return err
 	}
-	if err = c.lock(ctx); err != nil {
-		return err
+	if !c.beginOp() {
+		return context.Canceled
 	}
-	defer c.unlock()
+	defer c.endOp()
+
 	op, stop := c.operationContext(ctx)
 	defer stop()
-	err = c.ensureLocked(op, request, key, false)
-	if err == nil && c.owns(key) {
-		c.persistent[key] = true
+
+	// Serialize per-key waiters before acquiring a global reconciliation slot so
+	// contention on one slow key cannot starve unrelated realms.
+	if err = c.lockKey(op, key); err != nil {
+		return err
 	}
+	defer c.unlockKey(key)
+
+	if err = c.acquireSlot(op); err != nil {
+		return err
+	}
+	defer c.releaseSlot()
+
+	c.reapExpiredKeys(op)
+
+	c.mu.Lock()
+	effReq, reqErr := c.effectiveRequestLocked(key, request)
+	wasPersistent := c.persistent[key]
+	c.mu.Unlock()
+	if reqErr != nil {
+		return reqErr
+	}
+
+	mutations, err := c.reconcileKey(op, effReq, key, false)
 	if op.Err() != nil {
-		c.removeBindingLocked(key)
+		c.rollbackMutations(key, mutations, wasPersistent)
 		return op.Err()
+	}
+	if err == nil {
+		c.mu.Lock()
+		if c.ownsLocked(key) {
+			c.persistent[key] = true
+			c.scheduleReapLocked()
+		}
+		c.mu.Unlock()
 	}
 	return err
 }
-func (c *Controller) owns(key bindingKey) bool {
+
+func (c *Controller) ownsLocked(key bindingKey) bool {
+	now := c.discoverer.cfg.Now()
 	for _, host := range c.owned {
-		if _, ok := host.bindings[key]; ok {
+		if b, ok := host.bindings[key]; ok && now.Before(effectiveBindingExpiry(b, host.lease)) {
 			return true
 		}
 	}
 	return false
 }
-func (c *Controller) ensureLocked(ctx context.Context, request Request, key bindingKey, force bool) error {
+
+func (c *Controller) owns(key bindingKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ownsLocked(key)
+}
+
+func (c *Controller) reconcileKey(ctx context.Context, request Request, key bindingKey, force bool) ([]hostMutation, error) {
 	if (!force || !c.owns(key)) && c.manager.HasRoute(datatype.DiameterIdentity(key.realm), key.app) {
-		return nil
+		return nil, nil
 	}
 	request.Realm = key.realm
 	if len(request.Transports) > 0 {
 		request.Transports = slices.DeleteFunc(slices.Clone(request.Transports), func(t Transport) bool { return t == DTLS })
 		if len(request.Transports) == 0 {
-			return ErrUnsupportedTransport
+			return nil, ErrUnsupportedTransport
 		}
 	}
+	// DNS discovery executes completely outside c.mu and host locks.
 	candidates, err := c.discoverer.Discover(ctx, request)
 	if err != nil {
 		if onlyNoService(err) {
-			c.removeBindingLocked(key)
+			c.removeBinding(key)
 		}
-		return err
+		return nil, err
 	}
 	selected := make(map[string]bool)
+	var mutations []hostMutation
 	var protocol Transport
 	failures := []error{ErrNoService}
+	target := c.targetPeers()
 	for rank, candidate := range candidates {
 		if err = ctx.Err(); err != nil {
-			c.removeBindingLocked(key)
-			return err
+			return mutations, err
 		}
 		if candidate.Transport == DTLS || protocol != "" && candidate.Transport != protocol {
 			continue
 		}
 		host := identityName(candidate.Host)
 		if candidate.TTL <= 0 || !c.discoverer.cfg.Now().Before(candidate.ExpiresAt) {
-			c.removeHostBindingLocked(host, key)
+			c.removeHostBinding(host, key)
 			delete(selected, host)
 			failures = append(failures, ErrExpired)
 			continue
@@ -183,56 +604,550 @@ func (c *Controller) ensureLocked(ctx context.Context, request Request, key bind
 		if selected[host] {
 			continue
 		}
-		// Reuse the callback's evidence together with its TLS configuration.
-		// A refresh still validates the current naming chain and authorization.
-		var retained *tlsEvidence
-		if old := c.owned[host]; old != nil {
-			for _, binding := range old.bindings {
-				prior := binding.candidate
-				prior.ApplicationID = candidate.ApplicationID
-				if sameProof(prior, candidate) {
-					retained = binding.evidence
-					break
-				}
+		mut, installErr := c.installHost(ctx, key, host, rank, candidate, request.RequireAuthenticated)
+		if installErr != nil {
+			if errors.Is(installErr, ErrUnauthorized) {
+				c.removeHostBinding(host, key)
 			}
-		}
-		spec, evidence, prepareErr := c.policy.prepareWithEvidence(candidate, c.discoverer.cfg.Now, retained)
-		if prepareErr != nil {
-			if errors.Is(prepareErr, ErrUnauthorized) {
-				c.removeHostBindingLocked(host, key)
-			}
-			failures = append(failures, prepareErr)
+			failures = append(failures, installErr)
 			continue
 		}
-		// The discoverer has already applied RFC 3958 §2.2.4 and RFC 2782's
-		// priority/weight ordering; Manager must preserve that resulting order.
-		spec.RouteOrder = map[uint32]uint64{key.app: uint64(rank) + 1}
-		if err = c.installLocked(ctx, key, candidate, spec, evidence); err != nil {
-			if errors.Is(err, ErrUnauthorized) {
-				c.removeHostBindingLocked(host, key)
-			}
-			failures = append(failures, err)
-			continue
-		}
+		mutations = append(mutations, mut)
 		selected[host] = true
 		protocol = candidate.Transport
-		if len(selected) == 2 {
+		if len(selected) >= target {
 			break
 		}
 	}
 	if err = ctx.Err(); err != nil {
-		c.removeBindingLocked(key)
-		return err
+		return mutations, err
 	}
 	if len(selected) == 0 {
-		return errors.Join(failures...)
+		return mutations, errors.Join(failures...)
 	}
+	// Withdraw hosts that previously served key but were not selected,
+	// recording reversible withdrawals so cancellation mid-withdrawal restores
+	// still-valid prior bindings alongside rolling back newly selected hosts.
+	var staleHosts []string
+	c.mu.Lock()
+	onStaleWithdraw := c.testOnStaleWithdraw
 	for host, owned := range c.owned {
 		if _, ok := owned.bindings[key]; ok && !selected[host] {
-			c.removeHostBindingLocked(host, key)
+			staleHosts = append(staleHosts, host)
 		}
 	}
+	c.mu.Unlock()
+	sort.Strings(staleHosts)
+	for _, host := range staleHosts {
+		if err = ctx.Err(); err != nil {
+			return mutations, err
+		}
+		if prior, removed := c.removeHostBindingReturningPrior(host, key); removed {
+			mutations = append(mutations, hostMutation{
+				host:         host,
+				removedOnly:  true,
+				hadPriorKey:  true,
+				priorBinding: prior,
+			})
+			if onStaleWithdraw != nil {
+				onStaleWithdraw(host)
+			}
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return mutations, err
+	}
+	c.mu.Lock()
+	c.scheduleReapLocked()
+	c.mu.Unlock()
+	return mutations, nil
+}
+
+func cloneBindingsMap(src map[bindingKey]managedBinding) map[bindingKey]managedBinding {
+	out := make(map[bindingKey]managedBinding, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// beginInFlightHost registers hostKey in inFlightHosts while an acquisition or
+// refresh is executing under hostGates[hostKey], and returns a cleanup function
+// that restores prior nested inFlightHosts state. Any active publishingHosts
+// marker from an enclosing operation (such as a canceled Refresh whose actor
+// event is still draining on the FIFO actor queue ahead of resync) is preserved
+// until the outermost host operation completes.
+func (c *Controller) beginInFlightHost(hostKey string, bindings map[bindingKey]managedBinding) func() {
+	c.mu.Lock()
+	prevInFlight, hadPrev := c.inFlightHosts[hostKey]
+	c.inFlightHosts[hostKey] = cloneBindingsMap(bindings)
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		if hadPrev {
+			c.inFlightHosts[hostKey] = prevInFlight
+		} else {
+			delete(c.inFlightHosts, hostKey)
+			delete(c.publishingHosts, hostKey)
+		}
+		c.mu.Unlock()
+	}
+}
+
+// wrapAggregateValidate enforces current watch constraints for every
+// contributing binding inside Manager's pre-eligibility Validate gate both
+// before and after the underlying validator (including Policy.Authorize) runs.
+// When validation succeeds on an active acquisition/refresh, it marks hostKey
+// in publishingHosts under c.mu so any concurrent watch tightening waits for
+// hostGates[hostKey] before completing registration, eliminating any transient
+// publication window for incompatible sibling bindings.
+func (c *Controller) wrapAggregateValidate(hostKey string, spec peer.Discovery, bindings map[bindingKey]managedBinding) peer.Discovery {
+	snapshot := cloneBindingsMap(bindings)
+	inner := spec.Validate
+	spec.Validate = func(conn diam.Conn, meta *smpeer.Metadata) (time.Time, error) {
+		c.mu.Lock()
+		for k, b := range snapshot {
+			if !c.bindingSatisfiesWatchersLocked(k, b) {
+				c.mu.Unlock()
+				return time.Time{}, ErrConflict
+			}
+		}
+		c.mu.Unlock()
+		deadline, err := inner(conn, meta)
+		if err != nil {
+			return time.Time{}, err
+		}
+		c.mu.Lock()
+		for k, b := range snapshot {
+			if !c.bindingSatisfiesWatchersLocked(k, b) {
+				c.mu.Unlock()
+				return time.Time{}, ErrConflict
+			}
+		}
+		if _, inFlight := c.inFlightHosts[hostKey]; inFlight {
+			if existing := c.publishingHosts[hostKey]; existing != nil {
+				merged := cloneBindingsMap(existing)
+				for k, b := range snapshot {
+					merged[k] = b
+				}
+				c.publishingHosts[hostKey] = merged
+			} else {
+				c.publishingHosts[hostKey] = snapshot
+			}
+		}
+		c.mu.Unlock()
+		return deadline, nil
+	}
+	return spec
+}
+
+// installHost serializes shared-host mutations on hostGates[host] without
+// holding c.mu during peer.Manager AcquireDiscovered/Refresh/Release calls.
+func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey string, rank int, candidate Candidate, authenticated bool) (hostMutation, error) {
+	if err := c.lockHost(ctx, hostKey); err != nil {
+		return hostMutation{}, err
+	}
+	defer c.unlockHost(hostKey)
+
+	c.mu.Lock()
+	old := c.owned[hostKey]
+	var retained *tlsEvidence
+	if old != nil {
+		for _, binding := range old.bindings {
+			prior := binding.candidate
+			prior.ApplicationID = candidate.ApplicationID
+			if sameProof(prior, candidate) {
+				retained = binding.evidence
+				break
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	spec, evidence, prepareErr := c.policy.prepareWithEvidence(candidate, c.discoverer.cfg.Now, retained)
+	if prepareErr != nil {
+		return hostMutation{}, prepareErr
+	}
+	// The discoverer has already applied RFC 3958 §2.2.4 and RFC 2782's
+	// priority/weight ordering; Manager must preserve that resulting order.
+	spec.RouteOrder = map[uint32]uint64{key.app: uint64(rank) + 1}
+
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return hostMutation{}, context.Canceled
+	}
+	c.nextBindingGen++
+	newGen := c.nextBindingGen
+	newBinding := managedBinding{
+		candidate:     candidate,
+		spec:          spec,
+		evidence:      evidence,
+		authenticated: authenticated,
+		gen:           newGen,
+	}
+	if !c.bindingSatisfiesWatchersLocked(key, newBinding) {
+		c.mu.Unlock()
+		return hostMutation{}, ErrConflict
+	}
+	old = c.owned[hostKey]
+	prevBindings := make(map[bindingKey]managedBinding)
+	bindings := make(map[bindingKey]managedBinding)
+	replacement := false
+	hadPriorKey := false
+	var priorBinding managedBinding
+	if old != nil {
+		now := c.discoverer.cfg.Now()
+		for existing, binding := range old.bindings {
+			if existing.realm != key.realm {
+				c.mu.Unlock()
+				return hostMutation{}, fmt.Errorf("%w: host %s already serves a different requested realm", peer.ErrDiscoveryOwned, hostKey)
+			}
+			if now.Before(effectiveBindingExpiry(binding, old.lease)) {
+				prevBindings[existing] = binding
+				if existing == key || c.bindingSatisfiesWatchersLocked(existing, binding) {
+					bindings[existing] = binding
+				}
+			}
+		}
+		priorBinding, hadPriorKey = prevBindings[key]
+		replacement = !sameEndpoint(spec.Peer, old.spec.Peer) || hadPriorKey && !sameProof(priorBinding.candidate, candidate)
+		if !replacement {
+			// Equality concerns the address set. Retained leases keep their dial
+			// attempt order and the TLS configuration coupled to its evidence.
+			if evidence != nil && len(old.spec.Peer.Endpoints) > 0 && evidence.config != old.spec.Peer.Endpoints[0].TLSConfig {
+				replacement = true
+			} else {
+				spec.Peer.Endpoints = slices.Clone(old.spec.Peer.Endpoints)
+				newBinding.spec = spec
+			}
+		}
+	}
+	beforeAcquire := c.testBeforeAcquire
+	c.mu.Unlock()
+
+	bindings[key] = newBinding
+	if replacement && evidence != nil {
+		// A replacement uses one TLS configuration for every application. Rebind
+		// all validators to that configuration's selection evidence, preserving
+		// each application's DNS proof, expiry, authentication provenance, and
+		// routing rank.
+		for existing, binding := range bindings {
+			if binding.evidence == evidence {
+				continue
+			}
+			renewed, _, err := c.policy.prepareWithEvidence(binding.candidate, c.discoverer.cfg.Now, evidence)
+			if err != nil {
+				return hostMutation{}, err
+			}
+			renewed.RouteOrder = binding.spec.RouteOrder
+			binding.spec, binding.evidence = renewed, evidence
+			bindings[existing] = binding
+		}
+	}
+	aggregate, err := aggregateBindings(bindings)
+	if err != nil {
+		return hostMutation{}, err
+	}
+	aggregate = c.wrapAggregateValidate(hostKey, aggregate, bindings)
+
+	defer c.beginInFlightHost(hostKey, bindings)()
+
+	if old != nil && !replacement {
+		// Every contributing authorization is checked again on the retained session.
+		err = old.lease.Refresh(ctx, aggregate)
+		if err == nil {
+			// Revalidate every contributing binding against current watchers
+			// before committing updated bindings.
+			c.mu.Lock()
+			if c.closed || c.ctx.Err() != nil {
+				c.mu.Unlock()
+				return hostMutation{}, context.Canceled
+			}
+			if !c.bindingSatisfiesWatchersLocked(key, newBinding) {
+				c.mu.Unlock()
+				c.resyncLeaseLockedHost(hostKey, old, prevBindings)
+				return hostMutation{}, ErrConflict
+			}
+			filtered, dropped := c.filterCompatibleBindingsLocked(bindings)
+			if !dropped {
+				if cur := c.owned[hostKey]; cur == old {
+					cur.bindings = bindings
+					cur.spec = aggregate
+				}
+				c.mu.Unlock()
+				return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, installedGen: newGen}, nil
+			}
+			c.mu.Unlock()
+			if err := c.applyFilteredLeaseLockedHost(hostKey, old.lease, old, filtered); err != nil {
+				return hostMutation{}, err
+			}
+			return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, installedGen: newGen}, nil
+		}
+		if ctx.Err() != nil {
+			// Lease.Refresh cancellation may race with actor commit; resynchronize
+			// old.lease back to the live prior bindings unambiguously.
+			c.resyncLeaseLockedHost(hostKey, old, prevBindings)
+			return hostMutation{}, err
+		}
+		if !errors.Is(err, peer.ErrLeaseExpired) && !errors.Is(err, peer.ErrDiscoveryChanged) {
+			return hostMutation{}, err
+		}
+	}
+	if old != nil {
+		c.mu.Lock()
+		if c.owned[hostKey] == old {
+			delete(c.owned, hostKey)
+		}
+		c.mu.Unlock()
+		if err = old.lease.Release(ctx); err != nil {
+			// Ensure the old lease finishes releasing before attempting any
+			// restoration of still-valid prior bindings (such as sibling apps
+			// sharing hostKey or an unexpired binding canceled mid-replacement).
+			if c.ctx.Err() == nil && len(prevBindings) > 0 {
+				if relErr := old.lease.Release(c.ctx); relErr != nil {
+					c.retireLease(old.lease)
+					return hostMutation{}, err
+				}
+				c.restoreHostBindingsLockedHost(hostKey, prevBindings, true, key)
+			} else {
+				c.retireLease(old.lease)
+			}
+			return hostMutation{}, err
+		}
+	}
+	if beforeAcquire != nil {
+		beforeAcquire(hostKey)
+	}
+	lease, err := c.manager.AcquireDiscovered(ctx, aggregate)
+	if err != nil {
+		if old != nil && len(prevBindings) > 0 && c.ctx.Err() == nil {
+			// Restore still-valid sibling bindings and, unless the new proof
+			// failed authorization, expiry, or policy conflict, restore key's
+			// unexpired prior binding.
+			includeKey := !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrExpired) && !errors.Is(err, ErrConflict)
+			c.restoreHostBindingsLockedHost(hostKey, prevBindings, includeKey, key)
+		}
+		return hostMutation{}, err
+	}
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		c.retireLease(lease)
+		return hostMutation{}, context.Canceled
+	}
+	if !c.bindingSatisfiesWatchersLocked(key, newBinding) {
+		c.mu.Unlock()
+		c.retireLease(lease)
+		return hostMutation{}, ErrConflict
+	}
+	filtered, dropped := c.filterCompatibleBindingsLocked(bindings)
+	if !dropped {
+		c.owned[hostKey] = &managedHost{lease: lease, bindings: bindings, spec: aggregate}
+		c.mu.Unlock()
+		return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, installedGen: newGen}, nil
+	}
+	c.mu.Unlock()
+	// One or more sibling bindings became incompatible with a newly registered
+	// watch during AcquireDiscovered; synchronously strip them before publishing.
+	if err := c.applyFilteredLeaseLockedHost(hostKey, lease, nil, filtered); err != nil {
+		return hostMutation{}, err
+	}
+	return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, installedGen: newGen}, nil
+}
+
+func (c *Controller) filterCompatibleBindingsLocked(bindings map[bindingKey]managedBinding) (map[bindingKey]managedBinding, bool) {
+	filtered := make(map[bindingKey]managedBinding, len(bindings))
+	dropped := false
+	for k, b := range bindings {
+		if c.bindingSatisfiesWatchersLocked(k, b) {
+			filtered[k] = b
+		} else {
+			dropped = true
+		}
+	}
+	return filtered, dropped
+}
+
+func (c *Controller) applyFilteredLeaseLockedHost(hostKey string, lease *peer.Lease, existing *managedHost, filtered map[bindingKey]managedBinding) error {
+	if len(filtered) == 0 {
+		c.mu.Lock()
+		if existing != nil && c.owned[hostKey] == existing {
+			delete(c.owned, hostKey)
+		}
+		c.mu.Unlock()
+		c.retireLease(lease)
+		return ErrConflict
+	}
+	spec, err := aggregateBindings(filtered)
+	if err == nil {
+		spec = c.wrapAggregateValidate(hostKey, spec, filtered)
+		endInFlight := c.beginInFlightHost(hostKey, filtered)
+		err = lease.Refresh(c.ctx, spec)
+		endInFlight()
+	}
+	if err != nil {
+		c.mu.Lock()
+		if existing != nil && c.owned[hostKey] == existing {
+			delete(c.owned, hostKey)
+		}
+		c.mu.Unlock()
+		c.retireLease(lease)
+		return err
+	}
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		c.retireLease(lease)
+		return context.Canceled
+	}
+	if existing != nil && c.owned[hostKey] == existing {
+		existing.bindings = filtered
+		existing.spec = spec
+	} else {
+		c.owned[hostKey] = &managedHost{lease: lease, bindings: filtered, spec: spec}
+	}
+	c.scheduleReapLocked()
+	c.mu.Unlock()
 	return nil
+}
+
+func (c *Controller) resyncLeaseLockedHost(hostKey string, owned *managedHost, priorBindings map[bindingKey]managedBinding) {
+	if owned == nil || c.ctx.Err() != nil {
+		return
+	}
+	now := c.discoverer.cfg.Now()
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil || c.owned[hostKey] != owned {
+		c.mu.Unlock()
+		return
+	}
+	valid := make(map[bindingKey]managedBinding, len(priorBindings))
+	for k, b := range priorBindings {
+		if now.Before(b.spec.ExpiresAt) && c.bindingSatisfiesWatchersLocked(k, b) {
+			valid[k] = b
+		}
+	}
+	c.mu.Unlock()
+	if len(valid) == 0 {
+		c.mu.Lock()
+		if c.owned[hostKey] == owned {
+			delete(c.owned, hostKey)
+		}
+		c.mu.Unlock()
+		c.retireLease(owned.lease)
+		return
+	}
+	spec, err := aggregateBindings(valid)
+	if err == nil {
+		spec = c.wrapAggregateValidate(hostKey, spec, valid)
+		endInFlight := c.beginInFlightHost(hostKey, valid)
+		err = owned.lease.Refresh(c.ctx, spec)
+		endInFlight()
+	}
+	if err != nil {
+		c.mu.Lock()
+		if c.owned[hostKey] == owned {
+			delete(c.owned, hostKey)
+		}
+		c.mu.Unlock()
+		c.retireLease(owned.lease)
+		return
+	}
+	c.mu.Lock()
+	if cur := c.owned[hostKey]; cur == owned {
+		cur.bindings = valid
+		cur.spec = spec
+		c.scheduleReapLocked()
+	}
+	c.mu.Unlock()
+}
+
+// restoreHostBindingsLockedHost re-acquires a lease for the subset of
+// priorBindings that remain unexpired and compatible with current watch
+// constraints. Caller must hold hostGates[hostKey].
+func (c *Controller) restoreHostBindingsLockedHost(hostKey string, priorBindings map[bindingKey]managedBinding, includeKey bool, key bindingKey) {
+	if len(priorBindings) == 0 || c.ctx.Err() != nil {
+		return
+	}
+	now := c.discoverer.cfg.Now()
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil || c.owned[hostKey] != nil {
+		c.mu.Unlock()
+		return
+	}
+	filtered := make(map[bindingKey]managedBinding, len(priorBindings))
+	for k, b := range priorBindings {
+		if k == key && !includeKey {
+			continue
+		}
+		if !now.Before(b.spec.ExpiresAt) {
+			continue
+		}
+		if !c.bindingSatisfiesWatchersLocked(k, b) {
+			continue
+		}
+		filtered[k] = b
+	}
+	c.mu.Unlock()
+	if len(filtered) == 0 {
+		return
+	}
+	// Re-prepare TLS evidence cleanly so validators share one fresh TLSConfig.
+	var sharedEvidence *tlsEvidence
+	rebuilt := make(map[bindingKey]managedBinding, len(filtered))
+	keys := make([]bindingKey, 0, len(filtered))
+	for k := range filtered {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].realm != keys[j].realm {
+			return keys[i].realm < keys[j].realm
+		}
+		return keys[i].app < keys[j].app
+	})
+	for _, k := range keys {
+		b := filtered[k]
+		renewed, ev, err := c.policy.prepareWithEvidence(b.candidate, c.discoverer.cfg.Now, sharedEvidence)
+		if err != nil {
+			continue
+		}
+		if sharedEvidence == nil {
+			sharedEvidence = ev
+		}
+		renewed.RouteOrder = b.spec.RouteOrder
+		b.spec = renewed
+		b.evidence = ev
+		rebuilt[k] = b
+	}
+	if len(rebuilt) == 0 {
+		return
+	}
+	aggregate, err := aggregateBindings(rebuilt)
+	if err != nil {
+		return
+	}
+	aggregate = c.wrapAggregateValidate(hostKey, aggregate, rebuilt)
+	defer c.beginInFlightHost(hostKey, rebuilt)()
+	lease, err := c.manager.AcquireDiscovered(c.ctx, aggregate)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil || c.owned[hostKey] != nil {
+		c.mu.Unlock()
+		c.retireLease(lease)
+		return
+	}
+	compat, dropped := c.filterCompatibleBindingsLocked(rebuilt)
+	if !dropped {
+		c.owned[hostKey] = &managedHost{lease: lease, bindings: rebuilt, spec: aggregate}
+		c.scheduleReapLocked()
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	_ = c.applyFilteredLeaseLockedHost(hostKey, lease, nil, compat)
 }
 
 // Only an entirely definitive absence withdraws existing authorization. A joined
@@ -259,6 +1174,7 @@ func onlyNoService(err error) bool {
 		return false
 	}
 }
+
 func sameProof(a, b Candidate) bool {
 	return a.Realm == b.Realm && a.ApplicationID == b.ApplicationID && a.Host == b.Host && a.Transport == b.Transport && a.Port == b.Port && equalAddressSets(a.Addresses, b.Addresses) && slices.Equal(a.Names, b.Names)
 }
@@ -283,6 +1199,33 @@ func equalAddressSets(a, b []netip.Addr) bool {
 	return true
 }
 
+func normalizeEndpointAddress(network, address string) string {
+	if ap, err := netip.ParseAddrPort(address); err == nil {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+	}
+	if !strings.HasPrefix(network, "sctp") || !strings.Contains(address, "/") {
+		return address
+	}
+	idx := strings.LastIndexByte(address, ':')
+	if idx <= 0 || idx >= len(address)-1 {
+		return address
+	}
+	hostsPart := address[:idx]
+	portPart := address[idx+1:]
+	parts := strings.Split(hostsPart, "/")
+	normalized := make([]string, 0, len(parts))
+	for _, raw := range parts {
+		h := strings.TrimPrefix(strings.TrimSuffix(raw, "]"), "[")
+		ip, err := netip.ParseAddr(h)
+		if err != nil {
+			return address
+		}
+		normalized = append(normalized, ip.Unmap().String())
+	}
+	sort.Strings(normalized)
+	return strings.Join(normalized, "/") + ":" + portPart
+}
+
 func sameEndpoint(a, b peer.PeerConfig) bool {
 	if a.Host != b.Host || a.NoAutoReconnect != b.NoAutoReconnect {
 		return false
@@ -294,10 +1237,7 @@ func sameEndpoint(a, b peer.PeerConfig) bool {
 	set := func(endpoints []peer.Endpoint) map[endpointKey]bool {
 		result := make(map[endpointKey]bool, len(endpoints))
 		for _, endpoint := range endpoints {
-			address := endpoint.Address
-			if ap, err := netip.ParseAddrPort(address); err == nil {
-				address = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
-			}
+			address := normalizeEndpointAddress(endpoint.Network, endpoint.Address)
 			result[endpointKey{endpoint.Network, address, endpoint.TLSConfig != nil}] = true
 		}
 		return result
@@ -313,80 +1253,7 @@ func sameEndpoint(a, b peer.PeerConfig) bool {
 	}
 	return true
 }
-func (c *Controller) installLocked(ctx context.Context, key bindingKey, candidate Candidate, spec peer.Discovery, evidence *tlsEvidence) error {
-	hostKey := identityName(candidate.Host)
-	old := c.owned[hostKey]
-	bindings := make(map[bindingKey]managedBinding)
-	replacement := false
-	if old != nil {
-		for existing, binding := range old.bindings {
-			if existing.realm != key.realm {
-				return fmt.Errorf("%w: host %s already serves a different requested realm", peer.ErrDiscoveryOwned, hostKey)
-			}
-			if c.discoverer.cfg.Now().Before(binding.spec.ExpiresAt) {
-				bindings[existing] = binding
-			}
-		}
-		prior, had := bindings[key]
-		replacement = !sameEndpoint(spec.Peer, old.spec.Peer) || had && !sameProof(prior.candidate, candidate)
-		if !replacement {
-			// Equality concerns the address set. Retained leases keep their dial
-			// attempt order and the TLS configuration coupled to its evidence.
-			if evidence != nil && len(old.spec.Peer.Endpoints) > 0 && evidence.config != old.spec.Peer.Endpoints[0].TLSConfig {
-				replacement = true
-			} else {
-				spec.Peer.Endpoints = slices.Clone(old.spec.Peer.Endpoints)
-			}
-		}
-	}
-	bindings[key] = managedBinding{candidate: candidate, spec: spec, evidence: evidence}
-	if replacement && evidence != nil {
-		// A replacement uses one TLS configuration for every application. Rebind
-		// all validators to that configuration's selection evidence, preserving
-		// each application's DNS proof, expiry and routing rank.
-		for existing, binding := range bindings {
-			if binding.evidence == evidence {
-				continue
-			}
-			renewed, _, err := c.policy.prepareWithEvidence(binding.candidate, c.discoverer.cfg.Now, evidence)
-			if err != nil {
-				return err
-			}
-			renewed.RouteOrder = binding.spec.RouteOrder
-			binding.spec, binding.evidence = renewed, evidence
-			bindings[existing] = binding
-		}
-	}
-	aggregate, err := aggregateBindings(bindings)
-	if err != nil {
-		return err
-	}
-	if old != nil && !replacement {
-		// Every contributing authorization is checked again on the retained session.
-		err = old.lease.Refresh(ctx, aggregate)
-		if err == nil {
-			old.bindings = bindings
-			old.spec = aggregate
-			return nil
-		}
-		if !errors.Is(err, peer.ErrLeaseExpired) && !errors.Is(err, peer.ErrDiscoveryChanged) {
-			return err
-		}
-	}
-	if old != nil {
-		delete(c.owned, hostKey)
-		if err = old.lease.Release(ctx); err != nil {
-			c.retireLease(old.lease)
-			return err
-		}
-	}
-	lease, err := c.manager.AcquireDiscovered(ctx, aggregate)
-	if err != nil {
-		return err
-	}
-	c.owned[hostKey] = &managedHost{lease: lease, bindings: bindings, spec: aggregate}
-	return nil
-}
+
 func aggregateBindings(bindings map[bindingKey]managedBinding) (peer.Discovery, error) {
 	keys := make([]bindingKey, 0, len(bindings))
 	for key := range bindings {
@@ -430,44 +1297,242 @@ func aggregateBindings(bindings map[bindingKey]managedBinding) (peer.Discovery, 
 	return spec, nil
 }
 
+type watchCycleResult struct {
+	err       error
+	canceled  error
+	expiry    time.Time
+	nextRetry time.Time
+}
+
 // Watch refreshes owned routes before expiry with jitter. Failed refresh never
-// extends a lease. Canceling the watch releases bindings not retained by Ensure
-// or another watch; Close cancels all watches and releases every owned lease.
+// extends a lease. Concurrent watches for the same (realm, application) share
+// one binding only when the collective intersection of all active security and
+// transport constraints is non-empty (enforcing the strictest
+// RequireAuthenticated and intersected transports); incompatible concurrent
+// watches fail immediately with ErrConflict. Tightening constraints withdraws
+// incompatible controller-owned bindings synchronously before discovery starts.
+// Canceling a watch releases bindings not retained by Ensure or another watch;
+// Close cancels all watches and releases every owned lease.
 func (c *Controller) Watch(ctx context.Context, request Request) error {
-	if c == nil {
+	if c == nil || ctx == nil {
 		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	key, err := requestKey(request)
 	if err != nil {
 		return err
 	}
-	if err = c.lock(ctx); err != nil {
+	constraints, err := normalizeConstraints(request, c.policy.TLSConfig != nil, c.policy.AllowPlaintext)
+	if err != nil {
 		return err
 	}
-	c.watchers[key]++
-	c.unlock()
-	defer c.removeWatcher(key)
+	if !c.beginOp() {
+		return context.Canceled
+	}
+	defer c.endOp()
+
+	// Fast fail-closed collective conflict check without waiting for a busy key
+	// gate: rejects pairwise and multi-way transport conflicts immediately.
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return context.Canceled
+	}
+	if _, _, ok := c.collectiveConstraintsLocked(key, &constraints); !ok {
+		c.mu.Unlock()
+		return ErrConflict
+	}
+	c.mu.Unlock()
+
+	var ownerID uint64
+	registered := false
+	defer func() {
+		if registered {
+			c.removeWatcher(key, ownerID)
+		}
+	}()
+
 	first := true
 	for {
-		if err = c.lock(ctx); err != nil {
-			return err
+		res := c.runWatchCycle(ctx, key, request, first, constraints, &ownerID, &registered)
+
+		if c.refreshCh != nil {
+			eventErr := res.err
+			if res.canceled != nil {
+				eventErr = res.canceled
+			}
+			c.emitRefresh(RefreshEvent{
+				Realm:         key.realm,
+				ApplicationID: key.app,
+				Err:           eventErr,
+				ExpiresAt:     res.expiry,
+				NextRetry:     res.nextRetry,
+			})
 		}
-		op, stop := c.operationContext(ctx)
-		err = c.ensureLocked(op, request, key, true)
-		canceled := op.Err()
-		stop()
-		delay := c.refreshDelayLocked(key, err != nil)
-		c.unlock()
-		if canceled != nil {
-			return canceled
+
+		if res.canceled != nil {
+			return res.canceled
 		}
-		if err != nil && first {
-			return err
+		if res.err != nil && first {
+			return res.err
 		}
 		first = false
-		timer := time.NewTimer(delay)
+
+		if err := c.waitUntil(ctx, res.nextRetry); err != nil {
+			return err
+		}
+	}
+}
+
+// runWatchCycle executes one watch registration/reconciliation cycle with
+// deferred release of all gates and semaphore slots so panics from injected
+// resolvers or callbacks never leak locks or self-deadlock cleanup.
+func (c *Controller) runWatchCycle(ctx context.Context, key bindingKey, request Request, first bool, constraints watchConstraints, ownerID *uint64, registered *bool) watchCycleResult {
+	op, stop := c.operationContext(ctx)
+	defer stop()
+
+	if err := c.lockKey(op, key); err != nil {
+		return watchCycleResult{canceled: err}
+	}
+	defer c.unlockKey(key)
+
+	if first {
+		var incompatible []string
+		for {
+			c.mu.Lock()
+			if c.closed || c.ctx.Err() != nil {
+				c.mu.Unlock()
+				return watchCycleResult{canceled: context.Canceled}
+			}
+			effConstraints, _, ok := c.collectiveConstraintsLocked(key, &constraints)
+			if !ok {
+				c.mu.Unlock()
+				return watchCycleResult{err: ErrConflict}
+			}
+			// If any host has already passed Validate with an incompatible
+			// binding for key and is mid-publication inside peer.Manager,
+			// serialize on its hostGate and strip key BEFORE completing watch
+			// registration so no incompatible route becomes eligible after
+			// registration.
+			var publishing []string
+			for host, pub := range c.publishingHosts {
+				if b, exists := pub[key]; exists && !bindingMatchesConstraints(b, effConstraints) {
+					publishing = append(publishing, host)
+				}
+			}
+			if len(publishing) > 0 {
+				c.mu.Unlock()
+				sort.Strings(publishing)
+				for _, host := range publishing {
+					c.removeHostBinding(host, key)
+				}
+				if err := op.Err(); err != nil {
+					return watchCycleResult{canceled: err}
+				}
+				continue
+			}
+
+			c.nextWatchID++
+			id := c.nextWatchID
+			owners := c.watchOwners[key]
+			if owners == nil {
+				owners = make(map[uint64]watchConstraints)
+				c.watchOwners[key] = owners
+			}
+			owners[id] = constraints
+			*ownerID = id
+			*registered = true
+
+			// Identify existing or in-flight controller-owned bindings on key that
+			// violate the tightened effective policy so they are synchronously
+			// withdrawn (serializing on hostGates[host]) before discovery starts.
+			incompatSet := make(map[string]bool)
+			for host, owned := range c.owned {
+				if b, exists := owned.bindings[key]; exists && !bindingMatchesConstraints(b, effConstraints) {
+					incompatSet[host] = true
+				}
+			}
+			for host, pending := range c.inFlightHosts {
+				if b, exists := pending[key]; exists && !bindingMatchesConstraints(b, effConstraints) {
+					incompatSet[host] = true
+				}
+			}
+			incompatible = make([]string, 0, len(incompatSet))
+			for host := range incompatSet {
+				incompatible = append(incompatible, host)
+			}
+			c.mu.Unlock()
+			break
+		}
+
+		sort.Strings(incompatible)
+		for _, host := range incompatible {
+			c.removeHostBinding(host, key)
+		}
+		if err := op.Err(); err != nil {
+			return watchCycleResult{canceled: err}
+		}
+	}
+
+	if err := c.acquireSlot(op); err != nil {
+		return watchCycleResult{canceled: err}
+	}
+	defer c.releaseSlot()
+
+	c.reapExpiredKeys(op)
+	c.mu.Lock()
+	effReq, reqErr := c.effectiveRequestLocked(key, request)
+	wasPersistent := c.persistent[key]
+	c.mu.Unlock()
+
+	var (
+		mutations []hostMutation
+		err       error
+	)
+	if reqErr != nil {
+		err = reqErr
+	} else {
+		mutations, err = c.reconcileKey(op, effReq, key, true)
+	}
+	canceled := op.Err()
+	if canceled != nil {
+		c.rollbackMutations(key, mutations, wasPersistent)
+	}
+	expiry := c.earliestExpiry(key)
+	delay := c.refreshDelayForExpiry(expiry, err != nil)
+
+	var nextRetry time.Time
+	if canceled == nil && (err == nil || !first) {
+		nextRetry = c.discoverer.cfg.Now().Add(delay)
+	}
+	return watchCycleResult{
+		err:       err,
+		canceled:  canceled,
+		expiry:    expiry,
+		nextRetry: nextRetry,
+	}
+}
+
+func (c *Controller) waitUntil(ctx context.Context, deadline time.Time) error {
+	wait := max(deadline.Sub(c.discoverer.cfg.Now()), 0)
+	if wait == 0 {
 		select {
-		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.ctx.Done():
+			return context.Canceled
+		default:
+			return nil
+		}
+	}
+	if c.policy.Clock != nil {
+		ch := make(chan struct{})
+		timer := c.policy.Clock.AfterFunc(wait, func() { close(ch) })
+		select {
+		case <-ch:
+			return nil
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
@@ -476,14 +1541,36 @@ func (c *Controller) Watch(ctx context.Context, request Request) error {
 			return context.Canceled
 		}
 	}
+	timer := time.NewTimer(wait)
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-c.ctx.Done():
+		timer.Stop()
+		return context.Canceled
+	}
 }
-func (c *Controller) refreshDelayLocked(key bindingKey, failed bool) time.Duration {
+
+func (c *Controller) earliestExpiry(key bindingKey) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var expiry time.Time
 	for _, owned := range c.owned {
-		if _, ok := owned.bindings[key]; ok {
-			expiry = earlier(expiry, owned.lease.ExpiresAt())
+		if b, ok := owned.bindings[key]; ok {
+			expiry = earlier(expiry, effectiveBindingExpiry(b, owned.lease))
 		}
 	}
+	return expiry
+}
+
+func (c *Controller) refreshDelayLocked(key bindingKey, failed bool) time.Duration {
+	return c.refreshDelayForExpiry(c.earliestExpiry(key), failed)
+}
+
+func (c *Controller) refreshDelayForExpiry(expiry time.Time, failed bool) time.Duration {
 	if expiry.IsZero() {
 		return time.Second
 	}
@@ -491,9 +1578,7 @@ func (c *Controller) refreshDelayLocked(key bindingKey, failed bool) time.Durati
 	if remaining <= 0 {
 		return 100 * time.Millisecond
 	}
-	c.discoverer.randomMu.Lock()
-	jitter := c.discoverer.cfg.RandIntn(21)
-	c.discoverer.randomMu.Unlock()
+	jitter := c.discoverer.randIntn(21)
 	if jitter < 0 || jitter > 20 {
 		jitter = 10
 	}
@@ -507,49 +1592,446 @@ func (c *Controller) refreshDelayLocked(key bindingKey, failed bool) time.Durati
 	}
 	return delay
 }
-func (c *Controller) removeWatcher(key bindingKey) {
-	<-c.gate
-	defer c.unlock()
+
+func (c *Controller) removeWatcher(key bindingKey, ownerID uint64) {
+	c.mu.Lock()
 	if c.closed {
+		c.mu.Unlock()
 		return
 	}
-	c.watchers[key]--
-	if c.watchers[key] <= 0 {
-		delete(c.watchers, key)
-		if !c.persistent[key] {
-			c.removeBindingLocked(key)
+	if owners := c.watchOwners[key]; owners != nil {
+		delete(owners, ownerID)
+		if len(owners) == 0 {
+			delete(c.watchOwners, key)
+		}
+	}
+	remainingWatchers := len(c.watchOwners[key])
+	persistent := c.persistent[key]
+	if remainingWatchers == 0 && persistent {
+		if !c.ownsLocked(key) {
+			delete(c.persistent, key)
+			persistent = false
+		} else {
+			c.scheduleReapLocked()
+		}
+	}
+	c.mu.Unlock()
+
+	if remainingWatchers == 0 && !persistent {
+		if err := c.lockKey(context.Background(), key); err != nil {
+			return
+		}
+		defer c.unlockKey(key)
+		c.mu.Lock()
+		stillUnowned := !c.closed && len(c.watchOwners[key]) == 0 && !c.persistent[key]
+		c.mu.Unlock()
+		if stillUnowned {
+			c.removeBinding(key)
 		}
 	}
 }
-func (c *Controller) removeBindingLocked(key bindingKey) {
-	for host := range c.owned {
-		c.removeHostBindingLocked(host, key)
+
+func (c *Controller) rollbackMutations(key bindingKey, mutations []hostMutation, wasPersistent bool) {
+	if len(mutations) == 0 || c.ctx.Err() != nil {
+		return
+	}
+	// Restore withdrawn hosts first, then roll back newly installed/refreshed
+	// hosts (sorted deterministically by host within each phase) so prior live
+	// bindings and persistent Ensure ownership are never dropped transiently
+	// due to hostname ordering.
+	restores := make([]hostMutation, 0, len(mutations))
+	reverts := make([]hostMutation, 0, len(mutations))
+	for _, m := range mutations {
+		if m.removedOnly {
+			restores = append(restores, m)
+		} else {
+			reverts = append(reverts, m)
+		}
+	}
+	sort.Slice(restores, func(i, j int) bool { return restores[i].host < restores[j].host })
+	sort.Slice(reverts, func(i, j int) bool { return reverts[i].host < reverts[j].host })
+	for _, m := range restores {
+		c.rollbackHostMutation(key, m)
+	}
+	for _, m := range reverts {
+		c.rollbackHostMutation(key, m)
+	}
+	c.mu.Lock()
+	if !c.closed {
+		if wasPersistent && c.ownsLocked(key) {
+			c.persistent[key] = true
+			c.scheduleReapLocked()
+		} else if !c.ownsLocked(key) {
+			delete(c.persistent, key)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
+	if err := c.lockHost(c.ctx, m.host); err != nil {
+		return
+	}
+	defer c.unlockHost(m.host)
+
+	now := c.discoverer.cfg.Now()
+	if m.removedOnly {
+		c.mu.Lock()
+		if c.closed || c.ctx.Err() != nil {
+			c.mu.Unlock()
+			return
+		}
+		if !m.hadPriorKey || !now.Before(m.priorBinding.spec.ExpiresAt) || !c.bindingSatisfiesWatchersLocked(key, m.priorBinding) {
+			c.mu.Unlock()
+			return
+		}
+		owned := c.owned[m.host]
+		if owned == nil {
+			c.mu.Unlock()
+			c.restoreHostBindingsLockedHost(m.host, map[bindingKey]managedBinding{key: m.priorBinding}, true, key)
+			return
+		}
+		if _, already := owned.bindings[key]; already {
+			c.mu.Unlock()
+			return
+		}
+		restored := cloneBindingsMap(owned.bindings)
+		restored[key] = m.priorBinding
+		sameEp := sameEndpoint(m.priorBinding.spec.Peer, owned.spec.Peer)
+		if sameEp && m.priorBinding.evidence != nil && len(owned.spec.Peer.Endpoints) > 0 && m.priorBinding.evidence.config != owned.spec.Peer.Endpoints[0].TLSConfig {
+			sameEp = false
+		}
+		c.mu.Unlock()
+		if sameEp {
+			if spec, err := aggregateBindings(restored); err == nil {
+				spec = c.wrapAggregateValidate(m.host, spec, restored)
+				endInFlight := c.beginInFlightHost(m.host, restored)
+				err = owned.lease.Refresh(c.ctx, spec)
+				endInFlight()
+				if err == nil {
+					c.mu.Lock()
+					if curHost := c.owned[m.host]; curHost == owned {
+						curHost.bindings = restored
+						curHost.spec = spec
+						c.scheduleReapLocked()
+					}
+					c.mu.Unlock()
+					return
+				}
+			}
+		}
+		c.mu.Lock()
+		if c.owned[m.host] == owned {
+			delete(c.owned, m.host)
+		}
+		c.mu.Unlock()
+		if err := owned.lease.Release(c.ctx); err != nil {
+			c.retireLease(owned.lease)
+			return
+		}
+		c.restoreHostBindingsLockedHost(m.host, restored, true, key)
+		return
+	}
+
+	c.mu.Lock()
+	owned := c.owned[m.host]
+	if owned == nil {
+		c.mu.Unlock()
+		return
+	}
+	cur, ok := owned.bindings[key]
+	if !ok || cur.gen != m.installedGen {
+		c.mu.Unlock()
+		return
+	}
+	canRestorePrior := m.hadPriorKey &&
+		now.Before(m.priorBinding.spec.ExpiresAt) &&
+		c.bindingSatisfiesWatchersLocked(key, m.priorBinding)
+	if !canRestorePrior {
+		c.removeHostBindingWithLock(m.host, key, owned)
+		return
+	}
+	restored := make(map[bindingKey]managedBinding, len(owned.bindings))
+	for k, b := range owned.bindings {
+		if k == key {
+			restored[k] = m.priorBinding
+		} else {
+			restored[k] = b
+		}
+	}
+	sameEp := sameEndpoint(m.priorBinding.spec.Peer, owned.spec.Peer)
+	if sameEp && m.priorBinding.evidence != nil && len(owned.spec.Peer.Endpoints) > 0 && m.priorBinding.evidence.config != owned.spec.Peer.Endpoints[0].TLSConfig {
+		sameEp = false
+	}
+	c.mu.Unlock()
+
+	if sameEp {
+		if spec, err := aggregateBindings(restored); err == nil {
+			spec = c.wrapAggregateValidate(m.host, spec, restored)
+			endInFlight := c.beginInFlightHost(m.host, restored)
+			err = owned.lease.Refresh(c.ctx, spec)
+			endInFlight()
+			if err == nil {
+				c.mu.Lock()
+				if curHost := c.owned[m.host]; curHost == owned {
+					curHost.bindings = restored
+					curHost.spec = spec
+					c.scheduleReapLocked()
+				}
+				c.mu.Unlock()
+				return
+			}
+		}
+	}
+	// Endpoint or TLS config changed during replacement: release replacement
+	// lease and re-acquire prior unexpired bindings (including siblings).
+	c.mu.Lock()
+	if c.owned[m.host] == owned {
+		delete(c.owned, m.host)
+	}
+	c.mu.Unlock()
+	if err := owned.lease.Release(c.ctx); err != nil {
+		c.retireLease(owned.lease)
+		return
+	}
+	c.restoreHostBindingsLockedHost(m.host, restored, true, key)
+}
+
+func (c *Controller) removeBinding(key bindingKey) {
+	c.mu.Lock()
+	hosts := make([]string, 0, len(c.owned))
+	for host, owned := range c.owned {
+		if _, ok := owned.bindings[key]; ok {
+			hosts = append(hosts, host)
+		}
+	}
+	c.mu.Unlock()
+	sort.Strings(hosts)
+	for _, host := range hosts {
+		c.removeHostBinding(host, key)
 	}
 }
-func (c *Controller) removeHostBindingLocked(host string, key bindingKey) {
+
+func (c *Controller) removeHostBinding(host string, key bindingKey) {
+	_, _ = c.removeHostBindingReturningPrior(host, key)
+}
+
+func (c *Controller) removeHostBindingReturningPrior(host string, key bindingKey) (managedBinding, bool) {
+	if err := c.lockHost(context.Background(), host); err != nil {
+		return managedBinding{}, false
+	}
+	defer c.unlockHost(host)
+
+	c.mu.Lock()
 	owned := c.owned[host]
 	if owned == nil {
-		return
+		c.mu.Unlock()
+		return managedBinding{}, false
 	}
-	if _, ok := owned.bindings[key]; !ok {
-		return
+	prior, ok := owned.bindings[key]
+	if !ok {
+		c.mu.Unlock()
+		return managedBinding{}, false
 	}
-	delete(owned.bindings, key)
-	if len(owned.bindings) == 0 {
+	c.removeHostBindingWithLock(host, key, owned)
+	return prior, true
+}
+
+// removeHostBindingWithLock removes key from owned (caller holds hostGates[host]
+// AND c.mu; this method always unlocks c.mu before returning).
+func (c *Controller) removeHostBindingWithLock(host string, key bindingKey, owned *managedHost) {
+	remaining := make(map[bindingKey]managedBinding, len(owned.bindings)-1)
+	for k, b := range owned.bindings {
+		if k != key {
+			remaining[k] = b
+		}
+	}
+	if len(remaining) == 0 {
 		delete(c.owned, host)
+		if !c.ownsLocked(key) {
+			delete(c.persistent, key)
+		}
+		c.scheduleReapLocked()
+		c.mu.Unlock()
 		c.retireLease(owned.lease)
 		return
 	}
-	spec, err := aggregateBindings(owned.bindings)
+	c.mu.Unlock()
+
+	spec, err := aggregateBindings(remaining)
 	if err == nil {
+		spec = c.wrapAggregateValidate(host, spec, remaining)
+		endInFlight := c.beginInFlightHost(host, remaining)
 		err = owned.lease.Refresh(c.ctx, spec)
+		endInFlight()
 	}
 	if err != nil {
-		delete(c.owned, host)
+		c.mu.Lock()
+		if c.owned[host] == owned {
+			delete(c.owned, host)
+		}
+		for k := range owned.bindings {
+			if !c.ownsLocked(k) {
+				delete(c.persistent, k)
+			}
+		}
+		c.scheduleReapLocked()
+		c.mu.Unlock()
 		c.retireLease(owned.lease)
 		return
 	}
-	owned.spec = spec
+	c.mu.Lock()
+	if cur := c.owned[host]; cur == owned {
+		cur.bindings = remaining
+		cur.spec = spec
+	}
+	if !c.ownsLocked(key) {
+		delete(c.persistent, key)
+	}
+	c.scheduleReapLocked()
+	c.mu.Unlock()
+}
+
+func (c *Controller) removeExpiredHostBinding(ctx context.Context, host string, key bindingKey, gen uint64) {
+	if err := c.lockHost(ctx, host); err != nil {
+		return
+	}
+	defer c.unlockHost(host)
+
+	c.mu.Lock()
+	owned := c.owned[host]
+	if owned == nil {
+		c.mu.Unlock()
+		return
+	}
+	b, ok := owned.bindings[key]
+	if !ok || b.gen != gen || len(c.watchOwners[key]) > 0 {
+		c.mu.Unlock()
+		return
+	}
+	if c.discoverer.cfg.Now().Before(effectiveBindingExpiry(b, owned.lease)) {
+		c.mu.Unlock()
+		return
+	}
+	c.removeHostBindingWithLock(host, key, owned)
+}
+
+// scheduleReapLocked arms a single controller reaper timer for the earliest
+// Ensure-only (unwatched) effective binding deadline so expired object graphs
+// are reclaimed even when no further Ensure or Watch calls occur.
+func (c *Controller) scheduleReapLocked() {
+	if c.closed || c.ctx.Err() != nil {
+		return
+	}
+	var earliest time.Time
+	for _, owned := range c.owned {
+		for key, b := range owned.bindings {
+			if len(c.watchOwners[key]) > 0 {
+				continue
+			}
+			earliest = earlier(earliest, effectiveBindingExpiry(b, owned.lease))
+		}
+	}
+	if earliest.IsZero() {
+		if c.reapTimer != nil {
+			c.reapTimer.Stop()
+			c.reapTimer = nil
+			c.reapAt = time.Time{}
+		}
+		return
+	}
+	if c.reapTimer != nil && c.reapAt.Equal(earliest) {
+		return
+	}
+	if c.reapTimer != nil {
+		c.reapTimer.Stop()
+	}
+	delay := max(earliest.Sub(c.discoverer.cfg.Now()), time.Millisecond)
+	c.reapAt = earliest
+	onFire := func() {
+		if !c.beginOp() {
+			return
+		}
+		defer c.endOp()
+		c.reapExpired()
+	}
+	if c.policy.Clock != nil {
+		c.reapTimer = c.policy.Clock.AfterFunc(delay, onFire)
+	} else {
+		c.reapTimer = time.AfterFunc(delay, onFire)
+	}
+}
+
+func (c *Controller) reapExpiredKeys(ctx context.Context) {
+	c.reapExpiredWithContext(ctx)
+}
+
+func (c *Controller) reapExpired() {
+	c.reapExpiredWithContext(c.ctx)
+}
+
+func (c *Controller) reapExpiredWithContext(ctx context.Context) {
+	now := c.discoverer.cfg.Now()
+	type expiredItem struct {
+		host string
+		key  bindingKey
+		gen  uint64
+	}
+	var expired []expiredItem
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if ctx == c.ctx {
+		c.reapTimer = nil
+		c.reapAt = time.Time{}
+	}
+	beforeRemove := c.testReapBeforeRemove
+	for host, owned := range c.owned {
+		for key, b := range owned.bindings {
+			if len(c.watchOwners[key]) > 0 {
+				continue
+			}
+			if !now.Before(effectiveBindingExpiry(b, owned.lease)) {
+				expired = append(expired, expiredItem{host: host, key: key, gen: b.gen})
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	sort.Slice(expired, func(i, j int) bool {
+		if expired[i].host != expired[j].host {
+			return expired[i].host < expired[j].host
+		}
+		if expired[i].key.realm != expired[j].key.realm {
+			return expired[i].key.realm < expired[j].key.realm
+		}
+		return expired[i].key.app < expired[j].key.app
+	})
+	lockCtx := c.ctx
+	if ctx != nil {
+		lockCtx = ctx
+	}
+	for _, item := range expired {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if beforeRemove != nil {
+			beforeRemove(item.host, item.key)
+		}
+		c.removeExpiredHostBinding(lockCtx, item.host, item.key, item.gen)
+	}
+
+	c.mu.Lock()
+	for key := range c.persistent {
+		if len(c.watchOwners[key]) == 0 && !c.ownsLocked(key) {
+			delete(c.persistent, key)
+		}
+	}
+	c.reapAt = time.Time{}
+	c.scheduleReapLocked()
+	c.mu.Unlock()
 }
 
 // Revoke synchronously, then join bounded shutdown independently of a caller's
@@ -572,15 +2054,29 @@ func (c *Controller) Close(ctx context.Context) error {
 		return ErrInvalid
 	}
 	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		if c.reapTimer != nil {
+			c.reapTimer.Stop()
+			c.reapTimer = nil
+		}
+		c.mu.Unlock()
 		c.cancel()
 		go func() {
-			<-c.gate
-			c.closed = true
+			c.activeOps.Wait()
+			if c.refreshCh != nil {
+				close(c.refreshCh)
+			}
+			c.mu.Lock()
 			for host, owned := range c.owned {
 				delete(c.owned, host)
 				c.retireLease(owned.lease)
 			}
-			c.unlock()
+			clear(c.inFlightHosts)
+			clear(c.publishingHosts)
+			clear(c.persistent)
+			clear(c.watchOwners)
+			c.mu.Unlock()
 			c.retired.Wait()
 			close(c.done)
 		}()

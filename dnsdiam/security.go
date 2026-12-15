@@ -6,8 +6,11 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
-	"sync/atomic"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
@@ -20,10 +23,64 @@ type clientExpiryKey struct{}
 
 // tlsEvidence keeps callback selection evidence with the configuration that
 // produced it. Its owner may retain it only for compatible discovery proofs.
-// Each admitted connection also stores its deadline in its own context.
+// On Go 1.27+, real TLS connections read their presented client certificate
+// directly from tls.ConnectionState.LocalCertificate. On Go 1.26 (and for
+// synthetic test connections without an underlying net.Conn), tlsEvidence
+// tracks verified-handshake and client-selection counts conservatively so
+// overlapping or failed handshakes can never grant a longer deadline or admit
+// an uncertified connection. Each admitted connection pins its own client
+// certificate expiry in conn.Context() so subsequent rotations neither shorten
+// active connections nor carry stale caps forward once prior handshakes settle.
 type tlsEvidence struct {
-	config               *tls.Config
-	selectedClientExpiry atomic.Pointer[time.Time]
+	config         *tls.Config
+	staticFallback []tls.Certificate // non-empty only when caller provided static Certificates without GetClientCertificate
+
+	mu          sync.Mutex
+	verified    int
+	selected    int
+	cohortCount int
+	cohortMin   time.Time
+}
+
+func (e *tlsEvidence) noteVerified() {
+	e.mu.Lock()
+	e.verified++
+	e.mu.Unlock()
+}
+
+func (e *tlsEvidence) recordSelection(deadline time.Time) {
+	e.mu.Lock()
+	e.selected++
+	e.cohortCount++
+	e.cohortMin = earlier(e.cohortMin, deadline)
+	e.mu.Unlock()
+}
+
+func (e *tlsEvidence) hasVerified() bool {
+	e.mu.Lock()
+	v := e.verified > 0
+	e.mu.Unlock()
+	return v
+}
+
+func (e *tlsEvidence) consumeSelection() (time.Time, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if (e.verified > 0 && e.selected < e.verified) || e.cohortCount == 0 || e.cohortMin.IsZero() {
+		return time.Time{}, false
+	}
+	deadline := e.cohortMin
+	e.cohortCount--
+	if e.selected > 0 {
+		e.selected--
+	}
+	if e.verified > 0 {
+		e.verified--
+	}
+	if e.cohortCount == 0 {
+		e.cohortMin = time.Time{}
+	}
+	return deadline, true
 }
 
 // prepare keeps DNS policy outside peer.Manager. The same validator applies to
@@ -33,9 +90,26 @@ func (p Policy) prepare(c Candidate, now func() time.Time) (peer.Discovery, erro
 	return spec, err
 }
 
+// prepareForEndpoint prepares fresh TLS evidence and validation bound to a
+// single pre-ordered endpoint without re-invoking Policy.OrderAddresses.
+func (p Policy) prepareForEndpoint(c Candidate, endpoint peer.Endpoint, now func() time.Time) (peer.Discovery, error) {
+	clone := p
+	clone.OrderAddresses = nil
+	spec, _, err := clone.prepareWithEvidence(c, now, nil)
+	if err != nil {
+		return peer.Discovery{}, err
+	}
+	ep := endpoint
+	if len(spec.Peer.Endpoints) > 0 {
+		ep.TLSConfig = spec.Peer.Endpoints[0].TLSConfig
+	}
+	spec.Peer.Endpoints = []peer.Endpoint{ep}
+	return spec, nil
+}
+
 func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained *tlsEvidence) (peer.Discovery, *tlsEvidence, error) {
-	if now == nil || p.Authorize == nil || c.Host == "" || c.Realm == "" || len(c.Addresses) == 0 || c.ExpiresAt.IsZero() {
-		return peer.Discovery{}, nil, fmt.Errorf("%w: candidate, clock and role policy required", ErrInvalid)
+	if now == nil || p.Authorize == nil || c.Host == "" || c.Realm == "" || c.Port == 0 || len(c.Addresses) == 0 || c.ExpiresAt.IsZero() {
+		return peer.Discovery{}, nil, fmt.Errorf("%w: candidate, port, clock and role policy required", ErrInvalid)
 	}
 	c.Addresses = append(c.Addresses[:0:0], c.Addresses...)
 	c.Names = append(c.Names[:0:0], c.Names...)
@@ -53,17 +127,28 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 			config = evidence.config
 			config.ServerName = c.Host
 			config.Time = now
+			// Disable client session resumption so every connection executes a
+			// full handshake with fresh mutual certificate verification
+			// (RFC 9846 §4.4.2 forbids CertificateRequest on PSK resumption).
+			config.ClientSessionCache = nil
+			config.SessionTicketsDisabled = true
 			if config.MinVersion < tls.VersionTLS12 {
 				config.MinVersion = tls.VersionTLS12
 			}
 			prior := config.VerifyConnection
 			config.VerifyConnection = func(state tls.ConnectionState) error {
+				if state.DidResume {
+					return fmt.Errorf("%w: TLS session resumption is not permitted", ErrUnauthorized)
+				}
 				if _, err := certificateDeadline(state, c, now()); err != nil {
 					return err
 				}
 				if prior != nil {
-					return prior(state)
+					if err := prior(state); err != nil {
+						return err
+					}
 				}
+				evidence.noteVerified()
 				return nil
 			}
 			if get := config.GetClientCertificate; get != nil {
@@ -79,16 +164,29 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 					if err != nil {
 						return nil, err
 					}
-					for {
-						old := evidence.selectedClientExpiry.Load()
-						if old != nil && !deadline.Before(*old) {
-							break
-						}
-						if evidence.selectedClientExpiry.CompareAndSwap(old, &deadline) {
-							break
+					evidence.recordSelection(deadline)
+					return cert, nil
+				}
+			} else {
+				// Route static Certificates through GetClientCertificate as well
+				// so mutual TLS presentation is verified on every real handshake
+				// (RFC 6733 §13.1), rejecting servers that omit CertificateRequest.
+				staticCerts := slices.Clone(config.Certificates)
+				evidence.staticFallback = staticCerts
+				config.Certificates = nil
+				config.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					for i := range staticCerts {
+						if info == nil || info.SupportsCertificate(&staticCerts[i]) == nil {
+							deadline, err := localCertificateDeadline(staticCerts[i], now())
+							if err != nil {
+								return nil, err
+							}
+							evidence.recordSelection(deadline)
+							chosen := staticCerts[i]
+							return &chosen, nil
 						}
 					}
-					return cert, nil
+					return nil, fmt.Errorf("%w: no compatible client certificate", ErrUnauthorized)
 				}
 			}
 		}
@@ -109,10 +207,18 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 			return p.AllowRealm(identityName(string(expected)), identityName(string(actual)))
 		}
 	}
-	for _, ip := range c.Addresses {
-		if !ip.IsValid() || ip.Zone() != "" {
-			return peer.Discovery{}, nil, fmt.Errorf("%w: invalid address", ErrInvalid)
-		}
+	addrs, err := orderAndValidateAddresses(c.Addresses, p.OrderAddresses)
+	if err != nil {
+		return peer.Discovery{}, nil, err
+	}
+	if c.Transport == SCTP && p.SCTPMultihome && len(addrs) > 1 {
+		spec.Peer.Endpoints = append(spec.Peer.Endpoints, peer.Endpoint{
+			Network:   network,
+			Address:   formatSCTPBootstrapAddress(addrs, c.Port),
+			TLSConfig: config,
+		})
+	}
+	for _, ip := range addrs {
 		spec.Peer.Endpoints = append(spec.Peer.Endpoints, peer.Endpoint{Network: network, Address: net.JoinHostPort(ip.String(), strconv.Itoa(int(c.Port))), TLSConfig: config})
 	}
 	spec.Validate = func(conn diam.Conn, meta *smpeer.Metadata) (time.Time, error) {
@@ -143,32 +249,56 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 			if state == nil || !state.HandshakeComplete {
 				return time.Time{}, fmt.Errorf("%w: TLS required", ErrUnauthorized)
 			}
+			if state.DidResume {
+				return time.Time{}, fmt.Errorf("%w: TLS session resumption is not permitted", ErrUnauthorized)
+			}
 			capAt, err := certificateDeadline(*state, c, now())
 			if err != nil {
 				return time.Time{}, err
 			}
 			expires = earlier(expires, capAt)
-			for _, cert := range config.Certificates {
-				localAt, err := localCertificateDeadline(cert, now())
-				if err != nil {
-					return time.Time{}, err
-				}
-				expires = earlier(expires, localAt)
-			}
 			connectionContext := conn.Context()
 			if connectionContext == nil {
 				connectionContext = context.Background()
 			}
 			localAt, _ := connectionContext.Value(clientExpiryKey{}).(time.Time)
-			if selected := evidence.selectedClientExpiry.Load(); selected != nil {
-				localAt = earlier(localAt, *selected)
-			}
-			if config.GetClientCertificate != nil && localAt.IsZero() {
-				return time.Time{}, fmt.Errorf("%w: client certificate was not requested", ErrUnauthorized)
+			if localAt.IsZero() {
+				if localChain := tlsLocalCertificate(*state); len(localChain) > 0 {
+					localAt, err = localCertificateDERDeadline(localChain, now())
+					if err != nil {
+						return time.Time{}, err
+					}
+				} else if hasTLSLocalCertificate && isRealTLSConn(conn) {
+					// On Go 1.27+, an empty LocalCertificate on a real *tls.Conn
+					// proves no client certificate was sent (both static and
+					// callback credentials require mutual authentication).
+					return time.Time{}, fmt.Errorf("%w: client certificate was not sent", ErrUnauthorized)
+				} else if len(evidence.staticFallback) > 0 && !isRealTLSConn(conn) && !evidence.hasVerified() {
+					// Synthetic non-TLS test connections with static credentials
+					// that never ran VerifyConnection still validate all static
+					// credentials directly.
+					for _, cert := range evidence.staticFallback {
+						certAt, err := localCertificateDeadline(cert, now())
+						if err != nil {
+							return time.Time{}, err
+						}
+						localAt = earlier(localAt, certAt)
+					}
+				} else {
+					var ok bool
+					localAt, ok = evidence.consumeSelection()
+					if !ok {
+						return time.Time{}, fmt.Errorf("%w: client certificate was not requested", ErrUnauthorized)
+					}
+				}
+			} else if !now().Before(localAt) {
+				return time.Time{}, ErrExpired
 			}
 			if !localAt.IsZero() {
 				expires = earlier(expires, localAt)
-				conn.SetContext(context.WithValue(connectionContext, clientExpiryKey{}, localAt))
+				if prev, _ := connectionContext.Value(clientExpiryKey{}).(time.Time); prev.IsZero() {
+					conn.SetContext(context.WithValue(connectionContext, clientExpiryKey{}, localAt))
+				}
 			}
 		}
 		if conn.Closed() {
@@ -194,12 +324,29 @@ func (p Policy) prepareWithEvidence(c Candidate, now func() time.Time, retained 
 	return spec, evidence, nil
 }
 
+func isRealTLSConn(conn diam.Conn) (real bool) {
+	defer func() {
+		if recover() != nil {
+			real = false
+		}
+	}()
+	_, ok := conn.Connection().(*tls.Conn)
+	return ok
+}
+
 func localCertificateDeadline(cert tls.Certificate, now time.Time) (time.Time, error) {
-	var expires time.Time
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil {
 		return time.Time{}, fmt.Errorf("%w: client credential missing", ErrUnauthorized)
 	}
-	for _, raw := range cert.Certificate {
+	return localCertificateDERDeadline(cert.Certificate, now)
+}
+
+func localCertificateDERDeadline(chain [][]byte, now time.Time) (time.Time, error) {
+	if len(chain) == 0 {
+		return time.Time{}, fmt.Errorf("%w: client credential missing", ErrUnauthorized)
+	}
+	var expires time.Time
+	for _, raw := range chain {
 		parsed, err := x509.ParseCertificate(raw)
 		if err != nil || now.Before(parsed.NotBefore) || !now.Before(parsed.NotAfter) {
 			return time.Time{}, fmt.Errorf("%w: expired or invalid client certificate", ErrUnauthorized)
@@ -231,4 +378,69 @@ func certificateDeadline(state tls.ConnectionState, c Candidate, now time.Time) 
 		}
 	}
 	return expires, nil
+}
+
+func orderAndValidateAddresses(raw []netip.Addr, orderFn func([]netip.Addr) []netip.Addr) ([]netip.Addr, error) {
+	allowed := make(map[netip.Addr]bool, len(raw))
+	clean := make([]netip.Addr, 0, len(raw))
+	for _, ip := range raw {
+		if !ip.IsValid() || ip.Zone() != "" {
+			return nil, fmt.Errorf("%w: invalid address", ErrInvalid)
+		}
+		u := ip.Unmap()
+		if u.IsUnspecified() || u.IsMulticast() {
+			return nil, fmt.Errorf("%w: unusable remote address %s", ErrInvalid, u)
+		}
+		if !allowed[u] {
+			allowed[u] = true
+			clean = append(clean, u)
+		}
+	}
+	if len(clean) == 0 {
+		return nil, fmt.Errorf("%w: empty address set", ErrInvalid)
+	}
+	if orderFn == nil {
+		return clean, nil
+	}
+	ordered := orderFn(append([]netip.Addr(nil), clean...))
+	if len(ordered) == 0 {
+		return nil, fmt.Errorf("%w: OrderAddresses returned empty slice", ErrInvalid)
+	}
+	seen := make(map[netip.Addr]bool, len(ordered))
+	out := make([]netip.Addr, 0, len(ordered))
+	for _, ip := range ordered {
+		if !ip.IsValid() || ip.Zone() != "" {
+			return nil, fmt.Errorf("%w: OrderAddresses returned invalid address", ErrInvalid)
+		}
+		u := ip.Unmap()
+		if !allowed[u] {
+			return nil, fmt.Errorf("%w: OrderAddresses returned unauthorized address", ErrInvalid)
+		}
+		if !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	return out, nil
+}
+
+// formatSCTPBootstrapAddress builds the go-sctp multihomed address string
+// "host1/host2/...:port", bracketing IPv6 literals per sctp.ResolveAddr.
+func formatSCTPBootstrapAddress(addrs []netip.Addr, port uint16) string {
+	var b strings.Builder
+	for i, ip := range addrs {
+		if i > 0 {
+			b.WriteByte('/')
+		}
+		if ip.Is6() {
+			b.WriteByte('[')
+			b.WriteString(ip.String())
+			b.WriteByte(']')
+		} else {
+			b.WriteString(ip.String())
+		}
+	}
+	b.WriteByte(':')
+	b.WriteString(strconv.Itoa(int(port)))
+	return b.String()
 }

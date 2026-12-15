@@ -24,6 +24,13 @@ type Config struct {
 	RandIntn                            func(int) int
 	MaxQueries, MaxDepth, MaxCandidates int
 	AllowDelegation                     func(realm, name string) bool
+	// AllowPartialOnLimit preserves already-discovered higher-priority candidates
+	// when a later branch exhausts MaxQueries or MaxCandidates, returning those
+	// candidates alongside ErrLimit instead of discarding them. Cycles, recursion
+	// depth limits, excessive DNS responses, and resolver saturation remain
+	// fail-closed. Applies to direct Discover callers; DialContext and Controller
+	// require error-free discovery.
+	AllowPartialOnLimit bool
 }
 
 // Discoverer performs independent protocol searches (RFC 3958 §2.2.5). The
@@ -31,6 +38,12 @@ type Config struct {
 type Discoverer struct {
 	cfg      Config
 	randomMu sync.Mutex
+}
+
+func (d *Discoverer) randIntn(n int) int {
+	d.randomMu.Lock()
+	defer d.randomMu.Unlock()
+	return d.cfg.RandIntn(n)
 }
 
 // New creates a discoverer. Resolver is explicit so test and application DNS
@@ -109,6 +122,15 @@ func (d *Discoverer) Discover(ctx context.Context, request Request) ([]Candidate
 			found, err = s.walk(realm, root, transport, root.expires, root.names, make(map[string]bool), 0)
 		}
 		if errors.Is(err, ErrLimit) {
+			if d.cfg.AllowPartialOnLimit && isBudgetLimit(err) {
+				candidates = append(candidates, found...)
+				if len(candidates) > d.cfg.MaxCandidates {
+					candidates = candidates[:d.cfg.MaxCandidates]
+				}
+				if len(candidates) > 0 {
+					return candidates, err
+				}
+			}
 			return nil, err
 		}
 		if err != nil {
@@ -116,6 +138,9 @@ func (d *Discoverer) Discover(ctx context.Context, request Request) ([]Candidate
 		}
 		candidates = append(candidates, found...)
 		if len(candidates) > d.cfg.MaxCandidates {
+			if d.cfg.AllowPartialOnLimit {
+				return candidates[:d.cfg.MaxCandidates], budgetLimitError{}
+			}
 			return nil, ErrLimit
 		}
 		if err := ctx.Err(); err != nil {
@@ -204,12 +229,22 @@ type lookupResult struct {
 	names   []string
 }
 
+type budgetLimitError struct{}
+
+func (budgetLimitError) Error() string { return ErrLimit.Error() }
+func (budgetLimitError) Unwrap() error { return ErrLimit }
+
+func isBudgetLimit(err error) bool {
+	var b budgetLimitError
+	return errors.As(err, &b)
+}
+
 func (s *search) query(name string, typ RRType) (Answer, error) {
 	if err := s.ctx.Err(); err != nil {
 		return Answer{}, err
 	}
 	if s.queries >= s.d.cfg.MaxQueries {
-		return Answer{}, ErrLimit
+		return Answer{}, budgetLimitError{}
 	}
 	s.queries++
 	a, err := s.d.cfg.Resolver.Lookup(s.ctx, name, typ)
@@ -428,6 +463,13 @@ func (s *search) walk(name string, data lookupResult, transport Transport, expir
 			}
 		}
 		if errors.Is(err, ErrLimit) {
+			if s.d.cfg.AllowPartialOnLimit && isBudgetLimit(err) {
+				result = append(result, candidates...)
+				if len(result) > s.d.cfg.MaxCandidates {
+					result = result[:s.d.cfg.MaxCandidates]
+				}
+				return result, err
+			}
 			return nil, err
 		}
 		if err != nil {
@@ -435,6 +477,9 @@ func (s *search) walk(name string, data lookupResult, transport Transport, expir
 		}
 		result = append(result, candidates...)
 		if len(result) > s.d.cfg.MaxCandidates {
+			if s.d.cfg.AllowPartialOnLimit {
+				return result[:s.d.cfg.MaxCandidates], budgetLimitError{}
+			}
 			return nil, ErrLimit
 		}
 	}
@@ -482,8 +527,19 @@ func (s *search) resolveSRV(name string, transport Transport, expiry time.Time, 
 			failures = append(failures, ErrUnauthorized)
 			continue
 		}
+		if v.Port == 0 {
+			failures = append(failures, fmt.Errorf("%w: zero SRV port", ErrInvalid))
+			continue
+		}
 		candidates, err := s.resolveHost(target, transport, v.Port, expiry, appendNames(names, target), n, *v, true)
 		if errors.Is(err, ErrLimit) {
+			if s.d.cfg.AllowPartialOnLimit && isBudgetLimit(err) {
+				result = append(result, candidates...)
+				if len(result) > s.d.cfg.MaxCandidates {
+					result = result[:s.d.cfg.MaxCandidates]
+				}
+				return result, err
+			}
 			return nil, err
 		}
 		if err != nil {
@@ -491,6 +547,9 @@ func (s *search) resolveSRV(name string, transport Transport, expiry time.Time, 
 		}
 		result = append(result, candidates...)
 		if len(result) > s.d.cfg.MaxCandidates {
+			if s.d.cfg.AllowPartialOnLimit {
+				return result[:s.d.cfg.MaxCandidates], budgetLimitError{}
+			}
 			return nil, ErrLimit
 		}
 	}
@@ -530,9 +589,7 @@ func (s *search) orderSRV(records []Record) ([]Record, error) {
 				total += int(r.SRV.Weight)
 			}
 			// RFC 2782 Weight: the draw includes both zero and total.
-			s.d.randomMu.Lock()
-			draw := s.d.cfg.RandIntn(total + 1)
-			s.d.randomMu.Unlock()
+			draw := s.d.randIntn(total + 1)
 			if draw < 0 || draw > total {
 				return nil, ErrInvalid
 			}
