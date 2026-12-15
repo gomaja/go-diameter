@@ -7,6 +7,7 @@ package datatype
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 )
 
@@ -16,7 +17,7 @@ type Float64 float64
 // DecodeFloat64 decodes a Float64 data type from byte array.
 func DecodeFloat64(b []byte) (Type, error) {
 	if len(b) != 8 {
-		return Float64(0), nil
+		return Float64(0), fmt.Errorf("%w: Float64 expects 8 bytes, got %d", ErrInvalidLength, len(b))
 	}
 	return Float64(math.Float64frombits(binary.BigEndian.Uint64(b))), nil
 }
@@ -26,6 +27,15 @@ func (n Float64) Serialize() []byte {
 	b := make([]byte, 8)
 	binary.BigEndian.PutUint64(b, math.Float64bits(float64(n)))
 	return b
+}
+
+// SerializeTo implements SerializerTo.
+func (n Float64) SerializeTo(b []byte) (int, error) {
+	if len(b) < 8 {
+		return 0, io.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint64(b[:8], math.Float64bits(float64(n)))
+	return 8, nil
 }
 
 // Len implements the Type interface.

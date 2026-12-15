@@ -4,7 +4,10 @@
 
 package datatype
 
-import "fmt"
+import (
+	"fmt"
+	"io"
+)
 
 // Unknown data type.
 type Unknown []byte
@@ -19,6 +22,14 @@ func DecodeUnknown(b []byte) (Type, error) {
 // Serialize implements the Type interface.
 func (u Unknown) Serialize() []byte {
 	return []byte(u)
+}
+
+// SerializeTo implements SerializerTo.
+func (u Unknown) SerializeTo(b []byte) (int, error) {
+	if len(b) < len(u) {
+		return 0, io.ErrShortBuffer
+	}
+	return copy(b, u), nil
 }
 
 // Len implements the Type interface.

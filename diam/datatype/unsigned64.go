@@ -7,6 +7,7 @@ package datatype
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 )
 
 // Unsigned64 data type.
@@ -15,7 +16,7 @@ type Unsigned64 uint64
 // DecodeUnsigned64 decodes an Unsigned64 data type from byte array.
 func DecodeUnsigned64(b []byte) (Type, error) {
 	if len(b) != 8 {
-		return Unsigned64(0), nil
+		return Unsigned64(0), fmt.Errorf("%w: Unsigned64 expects 8 bytes, got %d", ErrInvalidLength, len(b))
 	}
 	return Unsigned64(binary.BigEndian.Uint64(b)), nil
 }
@@ -25,6 +26,15 @@ func (n Unsigned64) Serialize() []byte {
 	b := make([]byte, 8)
 	binary.BigEndian.PutUint64(b, uint64(n))
 	return b
+}
+
+// SerializeTo implements SerializerTo.
+func (n Unsigned64) SerializeTo(b []byte) (int, error) {
+	if len(b) < 8 {
+		return 0, io.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint64(b[:8], uint64(n))
+	return 8, nil
 }
 
 // Len implements the Type interface.

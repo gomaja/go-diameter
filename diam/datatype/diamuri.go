@@ -6,6 +6,8 @@ package datatype
 
 import (
 	"fmt"
+	"io"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -13,19 +15,25 @@ import (
 // DiameterURI data type.
 type DiameterURI OctetString
 
-// ParsedDiameterURI holds the components of a DiameterURI as defined in RFC 6733 §4.3.
+// ParsedDiameterURI holds the components of a DiameterURI as defined in RFC 6733 §4.3.1
+// (with Verified Erratum 3997 setting the default secure port to 5868).
 type ParsedDiameterURI struct {
 	Secure    bool   // true for "aaas://" scheme, false for "aaa://"
-	FQDN      string // hostname
+	FQDN      string // hostname (or bracketed IPv6 literal without brackets)
 	Port      uint16 // default 3868 (aaa) or 5868 (aaas)
-	Transport string // "tcp" or "sctp"; default "tcp"
-	Protocol  string // "diameter", "radius", or "tacacsplus"; default "diameter"
+	Transport string // "tcp", "sctp", or "udp"; default "tcp"
+	Protocol  string // "diameter", "radius", or "tacacs+"; default "diameter"
 }
 
-// Parse parses the DiameterURI per RFC 6733 §4.3 ABNF:
+// Parse parses the DiameterURI per RFC 6733 §4.3.1 ABNF (Verified Erratum 3997):
 //
 //	"aaa://" FQDN [ ":" port ] [ ";transport=" transport ] [ ";protocol=" protocol ]
 //	"aaas://" FQDN [ ":" port ] [ ";transport=" transport ] [ ";protocol=" protocol ]
+//
+// As an operational extension, bracketed IPv6 literals ([addr] or [addr]:port)
+// are also accepted in the host component. Parameters must appear in ABNF order
+// with valid transport ("tcp", "sctp", "udp") and protocol ("diameter", "radius",
+// "tacacs+") values, and the entire input must be consumed.
 func (s DiameterURI) Parse() (*ParsedDiameterURI, error) {
 	raw := string(s)
 	p := &ParsedDiameterURI{Transport: "tcp", Protocol: "diameter"}
@@ -40,46 +48,116 @@ func (s DiameterURI) Parse() (*ParsedDiameterURI, error) {
 	default:
 		return nil, fmt.Errorf("diamuri: invalid scheme in %q", string(s))
 	}
-	// Extract ";protocol=" (must come after ";transport=" per ABNF)
-	if i := strings.Index(raw, ";protocol="); i >= 0 {
-		p.Protocol = raw[i+10:]
-		raw = raw[:i]
-	}
-	// Extract ";transport="
-	if i := strings.Index(raw, ";transport="); i >= 0 {
-		p.Transport = raw[i+11:]
-		raw = raw[:i]
-	}
-	// Remaining is FQDN [ ":" port ]
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("diamuri: missing FQDN in %q", string(s))
-	}
-	if raw[0] == '[' {
-		// IPv6 literal: [addr]:port
-		if end := strings.Index(raw, "]"); end >= 0 {
-			p.FQDN = raw[1:end]
-			raw = raw[end+1:]
+
+	authority, params, hasParams := strings.Cut(raw, ";")
+	if hasParams {
+		if err := parseDiameterURIParams(params, string(s), p); err != nil {
+			return nil, err
 		}
-	} else if i := strings.LastIndexByte(raw, ':'); i >= 0 {
-		p.FQDN = raw[:i]
-		portStr := raw[i+1:]
-		if portStr == "" {
-			return nil, fmt.Errorf("diamuri: empty port in %q", string(s))
-		}
-		port, err := strconv.ParseUint(portStr, 10, 16)
-		if err != nil {
-			return nil, fmt.Errorf("diamuri: invalid port in %q", string(s))
-		}
-		p.Port = uint16(port)
-		raw = ""
 	}
-	if p.FQDN == "" {
-		p.FQDN = raw
+	if err := parseDiameterURIAuthority(authority, string(s), p); err != nil {
+		return nil, err
 	}
-	if p.FQDN == "" {
-		return nil, fmt.Errorf("diamuri: missing FQDN in %q", string(s))
+	// RFC 6733 §4.3.1: UDP transport applies only to RADIUS and TACACS+,
+	// never to Diameter (which requires TCP or SCTP per §2.1).
+	if p.Protocol == "diameter" && p.Transport == "udp" {
+		return nil, fmt.Errorf("diamuri: udp transport is not permitted for diameter protocol in %q", string(s))
 	}
 	return p, nil
+}
+
+func parseDiameterURIParams(params, full string, p *ParsedDiameterURI) error {
+	seenTransport := false
+	seenProtocol := false
+	for rest := params; ; {
+		part, more, hasMore := strings.Cut(rest, ";")
+		key, val, ok := strings.Cut(part, "=")
+		if !ok || val == "" {
+			return fmt.Errorf("diamuri: malformed parameter %q in %q", part, full)
+		}
+		switch {
+		case strings.EqualFold(key, "transport"):
+			if seenTransport || seenProtocol {
+				return fmt.Errorf("diamuri: unexpected transport parameter in %q", full)
+			}
+			v := strings.ToLower(val)
+			switch v {
+			case "tcp", "sctp", "udp":
+				p.Transport = v
+			default:
+				return fmt.Errorf("diamuri: unsupported transport %q in %q", val, full)
+			}
+			seenTransport = true
+		case strings.EqualFold(key, "protocol"):
+			if seenProtocol {
+				return fmt.Errorf("diamuri: duplicate protocol parameter in %q", full)
+			}
+			v := strings.ToLower(val)
+			switch v {
+			case "diameter", "radius", "tacacs+":
+				p.Protocol = v
+			default:
+				return fmt.Errorf("diamuri: unsupported protocol %q in %q", val, full)
+			}
+			seenProtocol = true
+		default:
+			return fmt.Errorf("diamuri: unsupported parameter %q in %q", key, full)
+		}
+		if !hasMore {
+			return nil
+		}
+		rest = more
+	}
+}
+
+func parseDiameterURIAuthority(authority, full string, p *ParsedDiameterURI) error {
+	if authority == "" {
+		return fmt.Errorf("diamuri: missing FQDN in %q", full)
+	}
+	var portStr string
+	var hasPort bool
+	if authority[0] == '[' {
+		end := strings.IndexByte(authority, ']')
+		if end <= 1 {
+			return fmt.Errorf("diamuri: invalid bracketed host in %q", full)
+		}
+		host := authority[1:end]
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return fmt.Errorf("diamuri: invalid IPv6 host %q in %q", host, full)
+		}
+		p.FQDN = host
+		rest := authority[end+1:]
+		if rest != "" {
+			if rest[0] != ':' {
+				return fmt.Errorf("diamuri: unexpected trailing characters %q in %q", rest, full)
+			}
+			portStr = rest[1:]
+			hasPort = true
+		}
+	} else {
+		host := authority
+		if i := strings.IndexByte(authority, ':'); i >= 0 {
+			host = authority[:i]
+			portStr = authority[i+1:]
+			hasPort = true
+		}
+		if !DiameterIdentity(host).Valid() {
+			return fmt.Errorf("diamuri: invalid FQDN %q in %q", host, full)
+		}
+		p.FQDN = host
+	}
+	if hasPort {
+		if portStr == "" || strings.ContainsFunc(portStr, func(r rune) bool { return r < '0' || r > '9' }) {
+			return fmt.Errorf("diamuri: invalid port %q in %q", portStr, full)
+		}
+		port, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil || port == 0 {
+			return fmt.Errorf("diamuri: invalid port %q in %q", portStr, full)
+		}
+		p.Port = uint16(port)
+	}
+	return nil
 }
 
 // DecodeDiameterURI decodes a DiameterURI from byte array.
@@ -92,6 +170,14 @@ func DecodeDiameterURI(b []byte) (Type, error) {
 // Serialize implements the Type interface.
 func (s DiameterURI) Serialize() []byte {
 	return OctetString(s).Serialize()
+}
+
+// SerializeTo implements SerializerTo.
+func (s DiameterURI) SerializeTo(b []byte) (int, error) {
+	if len(b) < len(s) {
+		return 0, io.ErrShortBuffer
+	}
+	return copy(b, s), nil
 }
 
 // Len implements the Type interface.

@@ -93,7 +93,7 @@ func (m *Message) LogValue() slog.Value {
 	}
 	h := m.Header
 	attrs := []slog.Attr{}
-	if cmd, err := m.Dictionary().FindCommand(h.ApplicationID, h.CommandCode); err == nil {
+	if cmd, err := m.DictionarySnapshot().FindCommand(h.ApplicationID, h.CommandCode); err == nil {
 		name := cmd.Short + "A"
 		if h.CommandFlags&RequestFlag != 0 {
 			name = cmd.Short + "R"

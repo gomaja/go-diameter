@@ -7,6 +7,7 @@ package datatype
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 )
 
 // Unsigned32 data type.
@@ -15,7 +16,7 @@ type Unsigned32 uint32
 // DecodeUnsigned32 decodes an Unsigned32 data type from byte array.
 func DecodeUnsigned32(b []byte) (Type, error) {
 	if len(b) != 4 {
-		return Unsigned32(0), nil
+		return Unsigned32(0), fmt.Errorf("%w: Unsigned32 expects 4 bytes, got %d", ErrInvalidLength, len(b))
 	}
 	return Unsigned32(binary.BigEndian.Uint32(b)), nil
 }
@@ -25,6 +26,15 @@ func (n Unsigned32) Serialize() []byte {
 	b := make([]byte, 4)
 	binary.BigEndian.PutUint32(b, uint32(n))
 	return b
+}
+
+// SerializeTo implements SerializerTo.
+func (n Unsigned32) SerializeTo(b []byte) (int, error) {
+	if len(b) < 4 {
+		return 0, io.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint32(b[:4], uint32(n))
+	return 4, nil
 }
 
 // Len implements the Type interface.

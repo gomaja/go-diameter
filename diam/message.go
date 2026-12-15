@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 
 	"github.com/gomaja/go-diameter/diam/avp"
@@ -26,6 +27,35 @@ var MessageBufferLength = 1 << 10
 // message's command is absent from the dictionary and has no rule list.
 const unknownCommandAVPCap = 32
 
+// DecodeLimits bounds memory and CPU spent decoding a single Diameter
+// message. Zero fields impose no additional limit beyond the protocol's 24-bit
+// Message Length (MaxMessageLength) and the dictionary's MaxGroupedDepth.
+type DecodeLimits struct {
+	MaxMessageBytes int // Maximum allowed message length in bytes (must be >= HeaderLength when > 0)
+	MaxAVPs         int // Maximum total AVPs (including nested Grouped members) decoded per message
+	MaxGroupedDepth int // Overrides dict.Parser.MaxGroupedDepth when > 0 and reports ErrDecodeLimit
+}
+
+// ErrDecodeLimit reports that an incoming message exceeded a configured DecodeLimits bound.
+var ErrDecodeLimit = errors.New("diam: decode limit exceeded")
+
+type decodeBudget struct {
+	maxAVPs         int
+	count           int
+	maxGroupedDepth int
+}
+
+func (b *decodeBudget) consumeAVP() error {
+	if b.maxAVPs <= 0 {
+		return nil
+	}
+	b.count++
+	if b.count > b.maxAVPs {
+		return fmt.Errorf("%w: AVP count exceeds limit %d", ErrDecodeLimit, b.maxAVPs)
+	}
+	return nil
+}
+
 // Message represents a Diameter message.
 type Message struct {
 	echoedProxyInfo map[*AVP][]byte // Peer-owned echoes required by RFC 6733 §6.2, with their bytes as echoed.
@@ -35,8 +65,9 @@ type Message struct {
 
 	DecodeErr            error // Possible decoding error on one or more AVPs (does not halt parsing)
 	unknownMandatoryAVPs []*AVP
-	dictionary           *dict.Parser // dictionary parser object used to encode and decode AVPs.
-	stream               uint         // the stream this message was received on (if any)
+	dictionary           *dict.Parser   // dictionary parser object used to encode and decode AVPs.
+	snapshot             *dict.Snapshot // immutable dictionary snapshot pinned at decode time, if any
+	stream               uint           // the stream this message was received on (if any)
 	ctx                  context.Context
 }
 
@@ -183,13 +214,28 @@ func readerBufferSlice(buf *bytes.Buffer, l int) []byte {
 // message or to none of it. A nil dictionary means the shared, initially
 // base-only dict.Default.
 func ReadMessage(reader io.Reader, dictionary *dict.Parser) (*Message, error) {
+	return ReadMessageWithLimits(reader, dictionary, DecodeLimits{})
+}
+
+// ReadMessageWithLimits is ReadMessage with explicit resource bounds applied
+// before allocating the body buffer or decoding unbounded AVP trees.
+func ReadMessageWithLimits(reader io.Reader, dictionary *dict.Parser, limits DecodeLimits) (*Message, error) {
+	return ReadMessageWithSnapshot(reader, dictionary, decodingSnapshot(dictionary), limits)
+}
+
+// ReadMessageWithSnapshot is ReadMessageWithLimits using an explicit immutable
+// dictionary snapshot instead of taking a new live snapshot of dictionary.
+// A nil snapshot falls back to dictionary's current snapshot.
+func ReadMessageWithSnapshot(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapshot, limits DecodeLimits) (*Message, error) {
 	buf := newReaderBuffer()
 	// Safe to pool: the built-in datatype decoders copy their bytes, and an
 	// AVP that fails to decode keeps a copy (fallbackData). A decoder
 	// registered with datatype.RegisterDecoder must copy as well.
 	defer putReaderBuffer(buf)
-	snapshot := decodingSnapshot(dictionary)
-	m := &Message{dictionary: dictionary}
+	if snapshot == nil {
+		snapshot = decodingSnapshot(dictionary)
+	}
+	m := &Message{dictionary: dictionary, snapshot: snapshot}
 	cmd, stream, err := m.readHeader(reader, buf, snapshot)
 	m.stream = stream
 	if err != nil {
@@ -198,7 +244,10 @@ func ReadMessage(reader io.Reader, dictionary *dict.Parser) (*Message, error) {
 		}
 		return m, err
 	}
-	if err = m.readBody(reader, buf, cmd, stream, snapshot); err != nil {
+	if limits.MaxMessageBytes > 0 && int(m.Header.MessageLength) > limits.MaxMessageBytes {
+		return m, fmt.Errorf("%w: message length %d exceeds limit %d", ErrDecodeLimit, m.Header.MessageLength, limits.MaxMessageBytes)
+	}
+	if err = m.readBody(reader, buf, cmd, stream, snapshot, limits); err != nil {
 		return m, err
 	}
 	if snapshot.Strict() && m.DecodeErr != nil {
@@ -251,7 +300,7 @@ func (m *Message) readHeader(r io.Reader, buf *bytes.Buffer, dictionary *dict.Sn
 	return cmd, stream, nil
 }
 
-func (m *Message) readBody(r io.Reader, buf *bytes.Buffer, cmd *dict.Command, stream uint, dictionary *dict.Snapshot) error {
+func (m *Message) readBody(r io.Reader, buf *bytes.Buffer, cmd *dict.Command, stream uint, dictionary *dict.Snapshot, limits DecodeLimits) error {
 	var err error
 	var n int
 	b := readerBufferSlice(buf, int(m.Header.MessageLength-HeaderLength))
@@ -271,9 +320,12 @@ func (m *Message) readBody(r io.Reader, buf *bytes.Buffer, cmd *dict.Command, st
 			"command %s (%d) has no AVPs defined in the dictionary",
 			cmd.Name, cmd.Code)
 	}
+	if limits.MaxAVPs > 0 && n > limits.MaxAVPs {
+		n = limits.MaxAVPs
+	}
 	// Pre-allocate max # of AVPs for this message.
 	m.AVP = make([]*AVP, 0, n)
-	if err = m.decodeAVPs(b, dictionary); err != nil {
+	if err = m.decodeAVPs(b, dictionary, limits); err != nil {
 		return err
 	}
 	return nil
@@ -291,13 +343,27 @@ func (m *Message) maxAVPsFor(cmd *dict.Command) int {
 	return len(cmd.Answer.Rule)
 }
 
-func (m *Message) decodeAVPs(b []byte, dictionary *dict.Snapshot) error {
+func (m *Message) decodeAVPs(b []byte, dictionary *dict.Snapshot, limits DecodeLimits) error {
 	var a *AVP
 	var decodeErrs *decodeErrors
 	var err error
+	maxDepth := dictionary.MaxGroupedDepth()
+	if limits.MaxGroupedDepth > 0 {
+		maxDepth = limits.MaxGroupedDepth
+	}
+	var budget *decodeBudget
+	if limits.MaxAVPs > 0 || limits.MaxGroupedDepth > 0 {
+		budget = &decodeBudget{
+			maxAVPs:         limits.MaxAVPs,
+			maxGroupedDepth: limits.MaxGroupedDepth,
+		}
+	}
 	for n := 0; n < len(b); {
-		a, err = decodeAVP(b[n:], m.Header.ApplicationID, dictionary, 0, false)
+		a, err = decodeAVPWithLimits(b[n:], m.Header.ApplicationID, dictionary, 0, maxDepth, false, budget)
 		if err != nil {
+			if errors.Is(err, ErrDecodeLimit) {
+				return err
+			}
 			var lengthErr *avpLengthError
 			if errors.As(err, &lengthErr) {
 				return &MessageError{
@@ -393,6 +459,26 @@ func (m *Message) Dictionary() *dict.Parser {
 	return m.dictionary
 }
 
+// DictionarySnapshot returns the immutable dictionary snapshot pinned when m
+// was decoded or rebound via RebindDictionary, or the current snapshot of
+// m.Dictionary() for locally constructed messages.
+func (m *Message) DictionarySnapshot() *dict.Snapshot {
+	if m != nil && m.snapshot != nil {
+		return m.snapshot
+	}
+	return m.Dictionary().Snapshot()
+}
+
+// RebindDictionary associates m with d and updates its pinned snapshot to d's
+// current revision. A nil d selects dict.Default.
+func (m *Message) RebindDictionary(d *dict.Parser) {
+	if m == nil {
+		return
+	}
+	m.dictionary = d
+	m.snapshot = decodingSnapshot(d)
+}
+
 // NewAVP creates and initializes a new AVP and adds it to the Message.
 // It is not safe for concurrent calls.
 func (m *Message) NewAVP(code uint32, flags uint8, vendor uint32, data datatype.Type) (*AVP, error) {
@@ -411,6 +497,9 @@ func (m *Message) NewAVP(code uint32, flags uint8, vendor uint32, data datatype.
 		}
 		data = *address
 	}
+	if isNilDatatype(data) {
+		return nil, errAVPSerializeNilData
+	}
 	a := NewAVP(code, flags, vendor, data)
 	m.AVP = append(m.AVP, a)
 	m.Header.MessageLength += uint32(a.Len())
@@ -421,7 +510,7 @@ func (m *Message) NewAVP(code uint32, flags uint8, vendor uint32, data datatype.
 // creates an AVP with the definition's code and Vendor-Id.
 // It is not safe for concurrent calls.
 func (m *Message) NewAVPByName(name string, flags uint8, data datatype.Type) (*AVP, error) {
-	definition, err := m.Dictionary().FindAVPByName(m.Header.ApplicationID, name)
+	definition, err := m.DictionarySnapshot().FindAVPByName(m.Header.ApplicationID, name)
 	if err != nil {
 		return nil, err
 	}
@@ -448,13 +537,14 @@ func (m *Message) DeleteAVP(code, vendorID uint32) int {
 	n := 0
 	filtered := m.AVP[:0]
 	for _, a := range m.AVP {
-		if a.Code == code && a.VendorID == vendorID {
+		if a != nil && a.Code == code && a.VendorID == vendorID {
 			m.Header.MessageLength -= uint32(a.Len())
 			n++
 		} else {
 			filtered = append(filtered, a)
 		}
 	}
+	clear(m.AVP[len(filtered):])
 	m.AVP = filtered
 	return n
 }
@@ -575,12 +665,31 @@ func (m *Message) Serialize() ([]byte, error) {
 }
 
 // SerializeTo writes the serialized bytes of the Message into b.
+// It validates header fields, AVPs, and destination capacity before mutating b.
 func (m *Message) SerializeTo(b []byte) (err error) {
-	l, err := m.serializedLength()
+	l, err := m.serializedLengthChecked()
 	if err != nil {
 		return err
 	}
+	if len(b) < l {
+		return io.ErrShortBuffer
+	}
 	return m.serializeTo(b, l)
+}
+
+// AppendTo appends the serialized bytes of the Message to dst and returns the
+// extended slice.
+func (m *Message) AppendTo(dst []byte) ([]byte, error) {
+	l, err := m.serializedLength()
+	if err != nil {
+		return nil, err
+	}
+	start := len(dst)
+	dst = append(dst, make([]byte, l)...)
+	if err := m.serializeTo(dst[start:start+l], l); err != nil {
+		return nil, err
+	}
+	return dst, nil
 }
 
 // serializeTo is shared by all message writers after the length check.
@@ -589,26 +698,75 @@ func (m *Message) SerializeTo(b []byte) (err error) {
 // *AVP fields). Serializing never writes to m, so one message can be
 // serialized and read by several goroutines at once.
 func (m *Message) serializeTo(b []byte, l int) (err error) {
+	if len(b) < l {
+		return io.ErrShortBuffer
+	}
 	m.Header.SerializeTo(b[0:HeaderLength])
 	// RFC 6733 §3: Message Length covers the header and the padded AVPs.
 	putUint24(b[1:4], uint32(l))
 	offset := HeaderLength
-	for _, avp := range m.AVP {
-		if err = avp.SerializeTo(b[offset:]); err != nil {
+	for _, a := range m.AVP {
+		if a == nil {
+			return errAVPSerializeNilData
+		}
+		al := a.Len()
+		if al < 0 || al > l-offset {
+			return fmt.Errorf("AVP %d length %d exceeds message length %d", a.Code, al, l)
+		}
+		if err = a.serializeToValidated(b[offset:]); err != nil {
 			return err
 		}
-		offset += avp.Len()
+		offset += al
 	}
 	return nil
 }
 
 func (m *Message) serializedLength() (int, error) {
-	l := m.Len()
+	if m == nil || m.Header == nil {
+		return 0, fmt.Errorf("nil Diameter message or header")
+	}
+	if m.Header.CommandCode > MaxCommandCode {
+		return 0, fmt.Errorf("diameter command code %d exceeds 24-bit maximum %d", m.Header.CommandCode, MaxCommandCode)
+	}
+	var stack [8]*GroupedAVP
+	l := HeaderLength
+	for _, a := range m.AVP {
+		al, err := a.checkedLen(stack[:0])
+		if err != nil {
+			return 0, err
+		}
+		if al < 0 || al > MaxMessageLength-l {
+			return 0, fmt.Errorf("diameter message length exceeds 24-bit maximum %d", MaxMessageLength)
+		}
+		l += al
+	}
 	if l < HeaderLength {
 		return 0, fmt.Errorf("invalid Diameter message length %d", l)
 	}
-	if l > MaxMessageLength {
-		return 0, fmt.Errorf("diameter message length %d exceeds 24-bit maximum %d", l, MaxMessageLength)
+	return l, nil
+}
+
+func (m *Message) serializedLengthChecked() (int, error) {
+	if m == nil || m.Header == nil {
+		return 0, fmt.Errorf("nil Diameter message or header")
+	}
+	if m.Header.CommandCode > MaxCommandCode {
+		return 0, fmt.Errorf("diameter command code %d exceeds 24-bit maximum %d", m.Header.CommandCode, MaxCommandCode)
+	}
+	var stack [8]*GroupedAVP
+	l := HeaderLength
+	for _, a := range m.AVP {
+		al, err := a.validateSerialize(stack[:0])
+		if err != nil {
+			return 0, err
+		}
+		if al < 0 || al > MaxMessageLength-l {
+			return 0, fmt.Errorf("diameter message length exceeds 24-bit maximum %d", MaxMessageLength)
+		}
+		l += al
+	}
+	if l < HeaderLength {
+		return 0, fmt.Errorf("invalid Diameter message length %d", l)
 	}
 	return l, nil
 }
@@ -730,7 +888,7 @@ func (m *Message) FindAVP(code, vendorID uint32) (*AVP, error) {
 // finds every AVP with its code and Vendor-Id. A missing definition wraps
 // dict.ErrNotFound; an absent AVP wraps ErrAVPNotFound.
 func (m *Message) FindAVPsByName(name string) ([]*AVP, error) {
-	definition, err := m.Dictionary().FindAVPByName(m.Header.ApplicationID, name)
+	definition, err := m.DictionarySnapshot().FindAVPByName(m.Header.ApplicationID, name)
 	if err != nil {
 		return nil, err
 	}
@@ -741,7 +899,7 @@ func (m *Message) FindAVPsByName(name string) ([]*AVP, error) {
 // finds the first AVP with its code and Vendor-Id. A missing definition wraps
 // dict.ErrNotFound; an absent AVP wraps ErrAVPNotFound.
 func (m *Message) FindAVPByName(name string) (*AVP, error) {
-	definition, err := m.Dictionary().FindAVPByName(m.Header.ApplicationID, name)
+	definition, err := m.DictionarySnapshot().FindAVPByName(m.Header.ApplicationID, name)
 	if err != nil {
 		return nil, err
 	}
@@ -816,18 +974,23 @@ func (m *Message) Answer(resultCode uint32) *Message {
 		}
 	}
 	nm.stream = m.stream
+	nm.snapshot = m.snapshot
 	return nm
 }
 
 func (m *Message) String() string {
 	var b bytes.Buffer
+	if m == nil || m.Header == nil {
+		return "<nil Message>"
+	}
+	snapshot := m.DictionarySnapshot()
 	var typ string
 	if m.Header.CommandFlags&RequestFlag == RequestFlag {
 		typ = "Request"
 	} else {
 		typ = "Answer"
 	}
-	if dictCMD, err := m.Dictionary().FindCommand(
+	if dictCMD, err := snapshot.FindCommand(
 		m.Header.ApplicationID,
 		m.Header.CommandCode,
 	); err != nil {
@@ -842,14 +1005,18 @@ func (m *Message) String() string {
 		)
 	}
 	for _, a := range m.AVP {
-		if dictAVP, err := m.Dictionary().FindAVP(
+		if a == nil {
+			fmt.Fprintf(&b, "\t<nil AVP>\n")
+			continue
+		}
+		if dictAVP, err := snapshot.FindAVP(
 			m.Header.ApplicationID,
 			a.Code,
 			a.VendorID,
 		); err != nil {
 			fmt.Fprintf(&b, "\tUnknown %s (%s)\n", a, err)
-		} else if a.Data.Type() == GroupedAVPType {
-			fmt.Fprintf(&b, "\t%s %s\n", dictAVP.Name, printGrouped("\t", m, a, 1))
+		} else if !isNilDatatype(a.Data) && a.Data.Type() == GroupedAVPType {
+			fmt.Fprintf(&b, "\t%s %s\n", dictAVP.Name, printGrouped("\t", m, snapshot, a, 1))
 		} else {
 			fmt.Fprintf(&b, "\t%s %s\n", dictAVP.Name, a)
 		}
@@ -857,7 +1024,7 @@ func (m *Message) String() string {
 	return b.String()
 }
 
-func printGrouped(prefix string, m *Message, a *AVP, indent int) string {
+func printGrouped(prefix string, m *Message, snapshot *dict.Snapshot, a *AVP, indent int) string {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "{Code:%d,Flags:0x%x,Length:%d,VendorId:%d,Value:Grouped{\n",
 		a.Code,
@@ -866,7 +1033,11 @@ func printGrouped(prefix string, m *Message, a *AVP, indent int) string {
 		a.VendorID,
 	)
 	for _, ga := range members(a) {
-		if dictAVP, err := m.Dictionary().FindAVP(
+		if ga == nil {
+			fmt.Fprintf(&b, "%s\t<nil AVP>,\n", prefix)
+			continue
+		}
+		if dictAVP, err := snapshot.FindAVP(
 			m.Header.ApplicationID,
 			ga.Code,
 			ga.VendorID,
@@ -877,10 +1048,10 @@ func printGrouped(prefix string, m *Message, a *AVP, indent int) string {
 				fmt.Fprintf(&b, "%s\tUnknown %s (%s),\n", prefix, ga, err)
 			}
 		} else {
-			if ga.Data.Type() == GroupedAVPType {
-				indent++
-				tabs := indentTabs(indent)
-				fmt.Fprintf(&b, "%s%s %s\n", tabs, dictAVP.Name, printGrouped(tabs, m, ga, indent))
+			if !isNilDatatype(ga.Data) && ga.Data.Type() == GroupedAVPType {
+				nextIndent := indent + 1
+				tabs := indentTabs(nextIndent)
+				fmt.Fprintf(&b, "%s%s %s\n", tabs, dictAVP.Name, printGrouped(tabs, m, snapshot, ga, nextIndent))
 			} else {
 				fmt.Fprintf(&b, "%s\t%s %s,\n", prefix, dictAVP.Name, ga)
 			}
@@ -891,11 +1062,10 @@ func printGrouped(prefix string, m *Message, a *AVP, indent int) string {
 }
 
 func indentTabs(n int) string {
-	var s string
-	for i := 0; i < n; i++ {
-		s += "\t"
+	if n <= 0 {
+		return ""
 	}
-	return s
+	return strings.Repeat("\t", n)
 }
 
 // Context returns the message's context. To change the context, use

@@ -62,17 +62,6 @@ func ValidateMessage(m *diam.Message) *diam.MessageError {
 	if err := message.Validate(); err != nil {
 		return &diam.MessageError{ResultCode: err.ResultCode, FailedAVP: err.FailedAVP, Err: err}
 	}
-	// RFC 6733 §§7.1.3, 7.2: protocol errors require E in both directions.
-	if m.Header.CommandFlags&diam.RequestFlag == 0 && m.Header.CommandFlags&diam.ErrorFlag == 0 {
-		for _, a := range m.AVP {
-			if a.Code == avp.ResultCode && a.VendorID == 0 {
-				if value, ok := a.Data.(datatype.Unsigned32); ok && value >= 3000 && value < 4000 {
-					return &diam.MessageError{ResultCode: diam.InvalidHDRBits, Err: fmt.Errorf("3xxx result requires E bit (RFC 6733 §7.1.3)")}
-				}
-				break
-			}
-		}
-	}
 	return validateTypes(m.AVP, canonical.Snapshot())
 }
 
@@ -184,7 +173,11 @@ func ValidateRequest(m *diam.Message, applications []uint32, validate, rejectUnk
 	}
 	if validate {
 		if err := m.Validate(); err != nil {
-			rejection := &RequestError{Kind: diam.ProtocolInvalidRequest, Code: err.ResultCode}
+			kind := diam.ProtocolInvalidRequest
+			if err.ResultCode == diam.CommandUnsupported {
+				kind = diam.ProtocolUnsupportedCommand
+			}
+			rejection := &RequestError{Kind: kind, Code: err.ResultCode}
 			if err.FailedAVP != nil {
 				rejection.Failed = []*diam.AVP{err.FailedAVP}
 			}

@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"reflect"
 
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
@@ -72,8 +74,90 @@ func newAVPWithFlags(code uint32, flags uint8, vendor uint32, data datatype.Type
 		}
 	}
 	a := &AVP{Code: code, Flags: flags, VendorID: vendor, Data: data}
-	a.Length = a.headerLen() + a.Data.Len() // no padding length
+	if isNilDatatype(a.Data) {
+		a.Length = a.headerLen()
+	} else {
+		a.Length = a.headerLen() + a.Data.Len() // no padding length
+	}
 	return a
+}
+
+// isNilDatatype reports whether d is nil or a typed nil pointer whose value
+// methods would panic if invoked. A nil *GroupedAVP has pointer-receiver
+// methods and represents an empty Grouped AVP for wire operations (validation
+// still rejects it explicitly).
+func isNilDatatype(d datatype.Type) bool {
+	if d == nil {
+		return true
+	}
+	switch v := d.(type) {
+	case datatype.Unsigned32, datatype.Integer32, datatype.Enumerated,
+		datatype.Unsigned64, datatype.Integer64,
+		datatype.Float32, datatype.Float64,
+		datatype.OctetString, datatype.UTF8String,
+		datatype.DiameterIdentity, datatype.DiameterURI,
+		datatype.IPFilterRule, datatype.QoSFilterRule,
+		datatype.IPv4, datatype.IPv6, datatype.Time,
+		datatype.Address, datatype.Grouped, datatype.Unknown:
+		return false
+	case *GroupedAVP:
+		return false
+	case *datatype.Address:
+		return v == nil
+	default:
+		rv := reflect.ValueOf(d)
+		return rv.Kind() == reflect.Pointer && rv.IsNil()
+	}
+}
+
+// unwrapBuiltinDatatype dereferences non-nil pointers to built-in datatype
+// values so validation and serialization checks cannot be bypassed via pointer
+// forms. The second return value reports whether a pointer was dereferenced,
+// avoiding interface equality checks that panic on non-comparable types or
+// misbehave on NaN.
+func unwrapBuiltinDatatype(d datatype.Type) (datatype.Type, bool) {
+	switch v := d.(type) {
+	case *datatype.Unsigned32:
+		return *v, true
+	case *datatype.Integer32:
+		return *v, true
+	case *datatype.Enumerated:
+		return *v, true
+	case *datatype.Unsigned64:
+		return *v, true
+	case *datatype.Integer64:
+		return *v, true
+	case *datatype.Float32:
+		return *v, true
+	case *datatype.Float64:
+		return *v, true
+	case *datatype.OctetString:
+		return *v, true
+	case *datatype.UTF8String:
+		return *v, true
+	case *datatype.DiameterIdentity:
+		return *v, true
+	case *datatype.DiameterURI:
+		return *v, true
+	case *datatype.IPFilterRule:
+		return *v, true
+	case *datatype.QoSFilterRule:
+		return *v, true
+	case *datatype.IPv4:
+		return *v, true
+	case *datatype.IPv6:
+		return *v, true
+	case *datatype.Time:
+		return *v, true
+	case *datatype.Address:
+		return *v, true
+	case *datatype.Grouped:
+		return *v, true
+	case *datatype.Unknown:
+		return *v, true
+	default:
+		return d, false
+	}
 }
 
 // DecodeAVP decodes the bytes of a Diameter AVP.
@@ -92,8 +176,20 @@ func DecodeAVP(data []byte, application uint32, dictionary *dict.Parser) (*AVP, 
 
 // decodeAVP is DecodeAVP for an AVP enclosed by depth Grouped AVPs.
 func decodeAVP(data []byte, application uint32, dictionary *dict.Snapshot, depth int, failedAVP bool) (*AVP, error) {
+	return decodeAVPWithLimits(data, application, dictionary, depth, dictionary.MaxGroupedDepth(), failedAVP, nil)
+}
+
+func decodeAVPWithLimits(data []byte, application uint32, dictionary *dict.Snapshot, depth, maxDepth int, failedAVP bool, budget *decodeBudget) (*AVP, error) {
+	if budget != nil {
+		if err := budget.consumeAVP(); err != nil {
+			return &AVP{}, err
+		}
+	}
 	a := &AVP{}
-	if err := a.decodeFromBytes(data, application, dictionary, depth, failedAVP); err != nil {
+	if err := a.decodeFromBytes(data, application, dictionary, depth, maxDepth, failedAVP, budget); err != nil {
+		if errors.Is(err, ErrDecodeLimit) {
+			return a, err
+		}
 		var lengthErr *avpLengthError
 		if errors.As(err, &lengthErr) {
 			return a, lengthErr
@@ -113,13 +209,14 @@ func decodeAVP(data []byte, application uint32, dictionary *dict.Snapshot, depth
 // Grouped AVP nesting is limited, and dictionary used, as described for
 // DecodeAVP.
 func (a *AVP) DecodeFromBytes(data []byte, application uint32, dictionary *dict.Parser) error {
-	return a.decodeFromBytes(data, application, decodingSnapshot(dictionary), 0, false)
+	snapshot := decodingSnapshot(dictionary)
+	return a.decodeFromBytes(data, application, snapshot, 0, snapshot.MaxGroupedDepth(), false, nil)
 }
 
 // decodeFromBytes is DecodeFromBytes for an AVP enclosed by depth Grouped
-// AVPs. A Grouped AVP at depth dictionary.MaxGroupedDepth() is not descended
-// into: its payload is kept as datatype.Unknown and a DecodeError is returned.
-func (a *AVP) decodeFromBytes(data []byte, application uint32, dictionary *dict.Snapshot, depth int, failedAVP bool) error {
+// AVPs. A Grouped AVP at depth maxDepth is not descended into: its payload is
+// kept as datatype.Unknown and a DecodeError is returned.
+func (a *AVP) decodeFromBytes(data []byte, application uint32, dictionary *dict.Snapshot, depth, maxDepth int, failedAVP bool, budget *decodeBudget) error {
 	if len(data) < 8 {
 		return fmt.Errorf("%w: have %d need %d", errAVPHeaderTooShort, len(data), 8)
 	}
@@ -165,16 +262,22 @@ func (a *AVP) decodeFromBytes(data []byte, application uint32, dictionary *dict.
 		// Command rules are not enforced while decoding, so a peer can nest a
 		// Grouped AVP inside itself; each level costs a walk of everything
 		// beneath it. The limit bounds that work for untrusted input.
-		if depth >= dictionary.MaxGroupedDepth() {
+		if depth >= maxDepth {
 			a.Data = fallbackData(payload[:bodyLen], depth)
+			if budget != nil && budget.maxGroupedDepth > 0 && depth >= budget.maxGroupedDepth {
+				return fmt.Errorf("%w: grouped AVP nesting exceeds limit %d", ErrDecodeLimit, budget.maxGroupedDepth)
+			}
 			return newAVPDecodeError(a, dictAVP.Data.Type, fmt.Errorf("%s(%d): %w", dictAVP.Name, dictAVP.Code, errGroupedTooDeep))
 		}
 		// RFC 6733 §7.5: Failed-AVP carries erroneous values as evidence.
 		// Its members and their Grouped descendants may retain undecodable
 		// payloads; framing and nesting limits still apply.
 		failedAVP = failedAVP || (a.Code == avp.FailedAVP && a.VendorID == 0)
-		g, groupErr := decodeGroupedFromBytes(payload[:bodyLen], application, dictionary, depth+1, failedAVP)
+		g, groupErr := decodeGroupedFromBytes(payload[:bodyLen], application, dictionary, depth+1, maxDepth, failedAVP, budget)
 		if groupErr != nil {
+			if errors.Is(groupErr, ErrDecodeLimit) {
+				return groupErr
+			}
 			var lengthErr *avpLengthError
 			if errors.As(groupErr, &lengthErr) {
 				// Preserve the complete outer AVP bytes for callers that need its
@@ -211,55 +314,407 @@ func (a *AVP) decodeFromBytes(data []byte, application uint32, dictionary *dict.
 // Serialize returns the byte sequence that represents this AVP.
 // It requires at least the Code, Flags and Data fields set.
 func (a *AVP) Serialize() ([]byte, error) {
-	if a.Data == nil {
-		return nil, errAVPSerializeNilData
-	}
-	b := make([]byte, a.Len())
-	err := a.SerializeTo(b)
+	var stack [8]*GroupedAVP
+	totalLen, err := a.checkedLen(stack[:0])
 	if err != nil {
+		return nil, err
+	}
+	b := make([]byte, totalLen)
+	if err := a.serializeToValidated(b); err != nil {
 		return nil, err
 	}
 	return b, nil
 }
 
-// SerializeTo writes the byte sequence that represents this AVP to a byte array.
+// SerializeTo writes the byte sequence that represents this AVP to b.
+// It validates capacity, structure, and value representation before mutating b.
 func (a *AVP) SerializeTo(b []byte) error {
-	if a.Data == nil {
+	var stack [8]*GroupedAVP
+	totalLen, err := a.validateSerialize(stack[:0])
+	if err != nil {
+		return err
+	}
+	if len(b) < totalLen {
+		return io.ErrShortBuffer
+	}
+	return a.serializeToValidated(b)
+}
+
+func (a *AVP) checkedLen(ancestors []*GroupedAVP) (int, error) {
+	if a == nil || a.Data == nil {
+		return 0, errAVPSerializeNilData
+	}
+	return a.checkedLenData(a.Data, ancestors)
+}
+
+func (a *AVP) checkedLenData(data datatype.Type, ancestors []*GroupedAVP) (int, error) {
+	hl := a.headerLen()
+	var payloadLen int
+	switch v := data.(type) {
+	case datatype.Unsigned32, datatype.Integer32, datatype.Enumerated, datatype.Float32, datatype.Time:
+		payloadLen = 4
+	case datatype.Unsigned64, datatype.Integer64, datatype.Float64:
+		payloadLen = 8
+	case datatype.OctetString:
+		payloadLen = len(v)
+	case datatype.UTF8String:
+		payloadLen = len(v)
+	case datatype.DiameterIdentity:
+		payloadLen = len(v)
+	case datatype.DiameterURI:
+		payloadLen = len(v)
+	case datatype.IPFilterRule:
+		payloadLen = len(v)
+	case datatype.QoSFilterRule:
+		payloadLen = len(v)
+	case datatype.IPv4:
+		payloadLen = v.Len()
+	case datatype.IPv6:
+		payloadLen = v.Len()
+	case datatype.Grouped:
+		payloadLen = len(v)
+	case datatype.Unknown:
+		payloadLen = len(v)
+	case datatype.Address:
+		payloadLen = v.Len()
+	case *datatype.Address:
+		if v == nil {
+			return 0, errors.New("nil Address")
+		}
+		payloadLen = v.Len()
+	case *GroupedAVP:
+		if v == nil {
+			return paddedAVPLength(hl), nil
+		}
+		for _, prev := range ancestors {
+			if prev == v {
+				return 0, fmt.Errorf("AVP %d: cyclic GroupedAVP", a.Code)
+			}
+		}
+		nextAncestors := append(ancestors, v)
+		consumed := 0
+		for _, child := range v.AVP {
+			childLen, err := child.checkedLen(nextAncestors)
+			if err != nil {
+				return 0, err
+			}
+			if childLen < 0 || childLen > MaxMessageLength-hl-consumed {
+				return 0, fmt.Errorf("AVP %d: grouped payload length exceeds 24-bit maximum %d", a.Code, MaxMessageLength-hl)
+			}
+			consumed += childLen
+		}
+		return paddedAVPLength(hl + consumed), nil
+	default:
+		if isNilDatatype(data) {
+			return 0, errAVPSerializeNilData
+		}
+		if unwrapped, ok := unwrapBuiltinDatatype(data); ok {
+			return a.checkedLenData(unwrapped, ancestors)
+		}
+		payloadLen = data.Len()
+	}
+	if payloadLen < 0 || payloadLen > MaxMessageLength-hl {
+		return 0, fmt.Errorf("AVP %d payload length %d exceeds 24-bit maximum %d", a.Code, payloadLen, MaxMessageLength-hl)
+	}
+	return paddedAVPLength(hl + payloadLen), nil
+}
+
+func (a *AVP) validateSerialize(ancestors []*GroupedAVP) (int, error) {
+	if a == nil || a.Data == nil {
+		return 0, errAVPSerializeNilData
+	}
+	return a.validateSerializeData(a.Data, ancestors)
+}
+
+func (a *AVP) validateSerializeData(data datatype.Type, ancestors []*GroupedAVP) (int, error) {
+	hl := a.headerLen()
+	var payloadLen int
+	switch v := data.(type) {
+	case datatype.Unsigned32, datatype.Integer32, datatype.Enumerated, datatype.Float32:
+		payloadLen = 4
+	case datatype.Unsigned64, datatype.Integer64, datatype.Float64:
+		payloadLen = 8
+	case datatype.OctetString:
+		payloadLen = len(v)
+	case datatype.UTF8String:
+		payloadLen = len(v)
+	case datatype.DiameterIdentity:
+		payloadLen = len(v)
+	case datatype.DiameterURI:
+		payloadLen = len(v)
+	case datatype.IPFilterRule:
+		payloadLen = len(v)
+	case datatype.QoSFilterRule:
+		payloadLen = len(v)
+	case datatype.Unknown:
+		payloadLen = len(v)
+	case datatype.Address:
+		if err := v.Valid(); err != nil {
+			return 0, err
+		}
+		payloadLen = v.Len()
+	case *datatype.Address:
+		if v == nil {
+			return 0, errors.New("nil Address")
+		}
+		if err := v.Valid(); err != nil {
+			return 0, err
+		}
+		payloadLen = v.Len()
+	case datatype.IPv4:
+		if err := v.Valid(); err != nil {
+			return 0, err
+		}
+		payloadLen = v.Len()
+	case datatype.IPv6:
+		if err := v.Valid(); err != nil {
+			return 0, err
+		}
+		payloadLen = v.Len()
+	case datatype.Time:
+		if err := v.Valid(); err != nil {
+			return 0, err
+		}
+		payloadLen = 4
+	case datatype.Grouped:
+		if err := v.Valid(); err != nil {
+			return 0, err
+		}
+		payloadLen = len(v)
+	case *GroupedAVP:
+		if v == nil {
+			return paddedAVPLength(hl), nil
+		}
+		for _, prev := range ancestors {
+			if prev == v {
+				return 0, fmt.Errorf("AVP %d: cyclic GroupedAVP", a.Code)
+			}
+		}
+		nextAncestors := append(ancestors, v)
+		consumed := 0
+		for _, child := range v.AVP {
+			childLen, err := child.validateSerialize(nextAncestors)
+			if err != nil {
+				return 0, err
+			}
+			if childLen < 0 || childLen > MaxMessageLength-hl-consumed {
+				return 0, fmt.Errorf("AVP %d: grouped payload length exceeds 24-bit maximum %d", a.Code, MaxMessageLength-hl)
+			}
+			consumed += childLen
+		}
+		return paddedAVPLength(hl + consumed), nil
+	default:
+		if isNilDatatype(data) {
+			return 0, errAVPSerializeNilData
+		}
+		if unwrapped, ok := unwrapBuiltinDatatype(data); ok {
+			return a.validateSerializeData(unwrapped, ancestors)
+		}
+		payloadLen = data.Len()
+		if payloadLen < 0 || payloadLen > MaxMessageLength-hl {
+			return 0, fmt.Errorf("AVP %d payload length %d exceeds 24-bit maximum %d", a.Code, payloadLen, MaxMessageLength-hl)
+		}
+		if n := len(data.Serialize()); n != payloadLen {
+			return 0, fmt.Errorf("AVP %d: serialized payload length %d disagrees with declared length %d", a.Code, n, payloadLen)
+		}
+		return paddedAVPLength(hl + payloadLen), nil
+	}
+	if payloadLen < 0 || payloadLen > MaxMessageLength-hl {
+		return 0, fmt.Errorf("AVP %d payload length %d exceeds 24-bit maximum %d", a.Code, payloadLen, MaxMessageLength-hl)
+	}
+	return paddedAVPLength(hl + payloadLen), nil
+}
+
+func (a *AVP) serializeToValidated(b []byte) error {
+	if a == nil || a.Data == nil {
 		return errAVPSerializeNilData
 	}
-	// RFC 6733 §4.3.1: validate at serialization, even for unchecked constructors.
-	switch data := a.Data.(type) {
-	case datatype.Address:
-		if err := data.Valid(); err != nil {
-			return err
+	hl := a.headerLen()
+	if g, ok := a.Data.(*GroupedAVP); ok {
+		payloadLen := g.Len()
+		if payloadLen < 0 || payloadLen > MaxMessageLength-hl {
+			return fmt.Errorf("AVP %d payload length %d exceeds 24-bit maximum %d", a.Code, payloadLen, MaxMessageLength-hl)
 		}
-	case *datatype.Address:
-		if data == nil {
-			return errors.New("nil Address")
+		totalLen := paddedAVPLength(hl + payloadLen)
+		if len(b) < totalLen {
+			return io.ErrShortBuffer
 		}
-		if err := data.Valid(); err != nil {
-			return err
-		}
-	}
-	hl := a.serializeHeaderTo(b, a.Data.Len())
-	if _, ok := a.Data.(*GroupedAVP); ok {
 		offset := hl
-		for _, child := range members(a) {
-			if err := child.SerializeTo(b[offset:]); err != nil {
-				return err
+		if g != nil {
+			for _, child := range g.AVP {
+				if child == nil {
+					return errAVPSerializeNilData
+				}
+				childLen := child.Len()
+				if childLen < 0 || childLen > totalLen-offset {
+					return fmt.Errorf("AVP %d: grouped child length %d exceeds declared group length %d", a.Code, childLen, payloadLen)
+				}
+				if err := child.serializeToValidated(b[offset:]); err != nil {
+					return err
+				}
+				offset += childLen
 			}
-			offset += child.Len()
 		}
+		if offset-hl != payloadLen {
+			return fmt.Errorf("AVP %d: grouped serialized length %d disagrees with declared length %d", a.Code, offset-hl, payloadLen)
+		}
+		a.serializeHeaderTo(b, payloadLen)
+		clear(b[offset:totalLen])
 		return nil
 	}
-	payload := a.Data.Serialize()
-	copy(b[hl:], payload)
-	// reset padding bytes
-	b = b[hl+len(payload):]
-	for i := 0; i < a.Data.Padding(); i++ {
-		b[i] = 0
+	if handled, err := a.serializeBuiltinAVP(a.Data, b, hl); handled {
+		return err
 	}
+	if isNilDatatype(a.Data) {
+		return errAVPSerializeNilData
+	}
+	if unwrapped, ok := unwrapBuiltinDatatype(a.Data); ok {
+		if handled, err := a.serializeBuiltinAVP(unwrapped, b, hl); handled {
+			return err
+		}
+	}
+	payloadLen := a.Data.Len()
+	if payloadLen < 0 || payloadLen > MaxMessageLength-hl {
+		return fmt.Errorf("AVP %d payload length %d exceeds 24-bit maximum %d", a.Code, payloadLen, MaxMessageLength-hl)
+	}
+	totalLen := paddedAVPLength(hl + payloadLen)
+	if len(b) < totalLen {
+		return io.ErrShortBuffer
+	}
+	payload := a.Data.Serialize()
+	if len(payload) != payloadLen {
+		return fmt.Errorf("AVP %d: serialized payload length %d disagrees with declared length %d", a.Code, len(payload), payloadLen)
+	}
+	a.serializeHeaderTo(b, payloadLen)
+	copy(b[hl:], payload)
+	clear(b[hl+payloadLen : totalLen])
 	return nil
+}
+
+// serializeBuiltinAVP dispatches only concrete built-in datatypes to their
+// zero-allocation SerializeTo methods in a single switch. Custom wrapper types
+// that embed a built-in datatype and override Serialize are intentionally not
+// matched here, avoiding Go method-promotion bypass.
+func (a *AVP) serializeBuiltinAVP(data datatype.Type, b []byte, hl int) (bool, error) {
+	writeString := func(src string) error {
+		payloadLen := len(src)
+		if payloadLen > MaxMessageLength-hl {
+			return fmt.Errorf("AVP %d payload length %d exceeds 24-bit maximum %d", a.Code, payloadLen, MaxMessageLength-hl)
+		}
+		totalLen := paddedAVPLength(hl + payloadLen)
+		if len(b) < totalLen {
+			return io.ErrShortBuffer
+		}
+		a.serializeHeaderTo(b, payloadLen)
+		copy(b[hl:], src)
+		clear(b[hl+payloadLen : totalLen])
+		return nil
+	}
+	writeBytes := func(src []byte) error {
+		payloadLen := len(src)
+		if payloadLen > MaxMessageLength-hl {
+			return fmt.Errorf("AVP %d payload length %d exceeds 24-bit maximum %d", a.Code, payloadLen, MaxMessageLength-hl)
+		}
+		totalLen := paddedAVPLength(hl + payloadLen)
+		if len(b) < totalLen {
+			return io.ErrShortBuffer
+		}
+		a.serializeHeaderTo(b, payloadLen)
+		copy(b[hl:], src)
+		clear(b[hl+payloadLen : totalLen])
+		return nil
+	}
+	writeWith := func(payloadLen int, fn func([]byte) (int, error)) error {
+		if payloadLen < 0 || payloadLen > MaxMessageLength-hl {
+			return fmt.Errorf("AVP %d payload length %d exceeds 24-bit maximum %d", a.Code, payloadLen, MaxMessageLength-hl)
+		}
+		totalLen := paddedAVPLength(hl + payloadLen)
+		if len(b) < totalLen {
+			return io.ErrShortBuffer
+		}
+		written, err := fn(b[hl : hl+payloadLen])
+		if err != nil {
+			return err
+		}
+		if written != payloadLen {
+			return fmt.Errorf("AVP %d: serialized payload length %d disagrees with declared length %d", a.Code, written, payloadLen)
+		}
+		a.serializeHeaderTo(b, payloadLen)
+		clear(b[hl+written : totalLen])
+		return nil
+	}
+	switch v := data.(type) {
+	case datatype.Unsigned32:
+		if len(b) < hl+4 {
+			return true, io.ErrShortBuffer
+		}
+		a.serializeHeaderTo(b, 4)
+		binary.BigEndian.PutUint32(b[hl:hl+4], uint32(v))
+		return true, nil
+	case datatype.Integer32:
+		if len(b) < hl+4 {
+			return true, io.ErrShortBuffer
+		}
+		a.serializeHeaderTo(b, 4)
+		binary.BigEndian.PutUint32(b[hl:hl+4], uint32(v))
+		return true, nil
+	case datatype.Enumerated:
+		if len(b) < hl+4 {
+			return true, io.ErrShortBuffer
+		}
+		a.serializeHeaderTo(b, 4)
+		binary.BigEndian.PutUint32(b[hl:hl+4], uint32(v))
+		return true, nil
+	case datatype.Unsigned64:
+		if len(b) < hl+8 {
+			return true, io.ErrShortBuffer
+		}
+		a.serializeHeaderTo(b, 8)
+		binary.BigEndian.PutUint64(b[hl:hl+8], uint64(v))
+		return true, nil
+	case datatype.Integer64:
+		if len(b) < hl+8 {
+			return true, io.ErrShortBuffer
+		}
+		a.serializeHeaderTo(b, 8)
+		binary.BigEndian.PutUint64(b[hl:hl+8], uint64(v))
+		return true, nil
+	case datatype.OctetString:
+		return true, writeString(string(v))
+	case datatype.UTF8String:
+		return true, writeString(string(v))
+	case datatype.DiameterIdentity:
+		return true, writeString(string(v))
+	case datatype.DiameterURI:
+		return true, writeString(string(v))
+	case datatype.IPFilterRule:
+		return true, writeString(string(v))
+	case datatype.QoSFilterRule:
+		return true, writeString(string(v))
+	case datatype.Unknown:
+		return true, writeBytes(v)
+	case datatype.Float32:
+		return true, writeWith(4, v.SerializeTo)
+	case datatype.Float64:
+		return true, writeWith(8, v.SerializeTo)
+	case datatype.Time:
+		return true, writeWith(4, v.SerializeTo)
+	case datatype.IPv4:
+		return true, writeWith(v.Len(), v.SerializeTo)
+	case datatype.IPv6:
+		return true, writeWith(v.Len(), v.SerializeTo)
+	case datatype.Grouped:
+		return true, writeWith(len(v), v.SerializeTo)
+	case datatype.Address:
+		return true, writeWith(v.Len(), v.SerializeTo)
+	case *datatype.Address:
+		if v == nil {
+			return true, errors.New("nil Address")
+		}
+		return true, writeWith(v.Len(), v.SerializeTo)
+	default:
+		return false, nil
+	}
 }
 
 func (a *AVP) serializeHeaderTo(b []byte, payloadLen int) int {
@@ -275,18 +730,51 @@ func (a *AVP) serializeHeaderTo(b []byte, payloadLen int) int {
 
 // Len returns the length of this AVP in bytes with padding.
 func (a *AVP) Len() int {
-	// A manually assigned nil Address is rejected by SerializeTo.
-	if address, ok := a.Data.(*datatype.Address); ok && address == nil {
-		return a.headerLen()
+	if a == nil {
+		return 0
 	}
-	if a.Data == nil {
+	switch d := a.Data.(type) {
+	case nil:
+		length := a.Length
+		if headerLen := a.headerLen(); length < headerLen {
+			length = headerLen
+		}
+		return paddedAVPLength(length)
+	case datatype.Unknown:
+		return paddedAVPLength(a.headerLen() + len(d))
+	case datatype.Unsigned32, datatype.Integer32, datatype.Enumerated, datatype.Float32, datatype.Time:
+		return a.headerLen() + 4
+	case datatype.Unsigned64, datatype.Integer64, datatype.Float64:
+		return a.headerLen() + 8
+	case datatype.OctetString:
+		return paddedAVPLength(a.headerLen() + len(d))
+	case datatype.UTF8String:
+		return paddedAVPLength(a.headerLen() + len(d))
+	case datatype.DiameterIdentity:
+		return paddedAVPLength(a.headerLen() + len(d))
+	case *GroupedAVP:
+		return paddedAVPLength(a.headerLen() + d.Len())
+	case datatype.Address:
+		return paddedAVPLength(a.headerLen() + d.Len())
+	case *datatype.Address:
+		if d == nil {
+			return a.headerLen()
+		}
+		return paddedAVPLength(a.headerLen() + d.Len())
+	default:
+		return a.lenSlow()
+	}
+}
+
+func (a *AVP) lenSlow() int {
+	if isNilDatatype(a.Data) {
 		length := a.Length
 		if headerLen := a.headerLen(); length < headerLen {
 			length = headerLen
 		}
 		return paddedAVPLength(length)
 	}
-	return a.headerLen() + a.Data.Len() + a.Data.Padding()
+	return paddedAVPLength(a.headerLen() + a.Data.Len())
 }
 
 // paddedAVPLength returns the bytes consumed by an AVP, including padding.
@@ -304,12 +792,19 @@ func (a *AVP) headerLen() int {
 }
 
 func (a *AVP) String() string {
+	if a == nil {
+		return "<nil>"
+	}
+	value := "<nil>"
+	if !isNilDatatype(a.Data) {
+		value = a.Data.String()
+	}
 	return fmt.Sprintf("{Code:%d,Flags:0x%x,Length:%d,VendorId:%d,Value:%s}",
 		a.Code,
 		a.Flags,
 		a.Len(),
 		a.VendorID,
-		a.Data,
+		value,
 	)
 }
 

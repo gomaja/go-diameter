@@ -87,8 +87,18 @@ func (s *acceptedHandshake) run(batch acceptedBatch) {
 			n := e.Notification
 			if n.Reply == diam.ProtocolReplyFailed && batch.input.Kind != protocol.WriteResult {
 				text := "sm: error answer failed"
-				if n.Protocol == diam.ProtocolCERRejected || n.Protocol == diam.ProtocolReplyFailure {
+				switch n.Protocol {
+				case diam.ProtocolCERRejected:
 					text = "sm: CEA failed; closing connection"
+				case diam.ProtocolReplyFailure:
+					switch {
+					case batch.input.Message != nil && batch.input.Message.Header != nil && batch.input.Message.Header.CommandCode == diam.DeviceWatchdog:
+						text = "sm: DWA failed"
+					case batch.input.Message != nil && batch.input.Message.Header != nil && batch.input.Message.Header.CommandCode == diam.DisconnectPeer:
+						text = "sm: DPA failed; closing connection"
+					default:
+						text = "sm: CEA failed; closing connection"
+					}
 				}
 				err := batch.input.Err
 				if err == nil && n.Diagnostic == "external-message-error" {

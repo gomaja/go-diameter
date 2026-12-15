@@ -4,7 +4,10 @@
 
 package datatype
 
-import "fmt"
+import (
+	"fmt"
+	"io"
+)
 
 // QoSFilterRule data type.
 type QoSFilterRule OctetString
@@ -19,6 +22,14 @@ func DecodeQoSFilterRule(b []byte) (Type, error) {
 // Serialize implements the Type interface.
 func (s QoSFilterRule) Serialize() []byte {
 	return OctetString(s).Serialize()
+}
+
+// SerializeTo implements SerializerTo.
+func (s QoSFilterRule) SerializeTo(b []byte) (int, error) {
+	if len(b) < len(s) {
+		return 0, io.ErrShortBuffer
+	}
+	return copy(b, s), nil
 }
 
 // Len implements the Type interface.

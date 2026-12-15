@@ -124,7 +124,7 @@ func TestDecodeAVPsRejectsMissingPadding(t *testing.T) {
 		'x',
 	}
 	m := NewRequest(CapabilitiesExchange, 0, testDict)
-	if err := m.decodeAVPs(body, testDict.Snapshot()); err == nil {
+	if err := m.decodeAVPs(body, testDict.Snapshot(), DecodeLimits{}); err == nil {
 		t.Fatal("decodeAVPs accepted an AVP without its required padding")
 	}
 	if len(m.AVP) != 0 {

@@ -67,7 +67,14 @@ func TestBaseWildcardMinimum(t *testing.T) {
 			rules := []*dict.Rule{{AVP: "Origin-Host", Max: 1}, {AVP: "AVP", Min: tc.min}}
 			var items []*AVP
 			for _, code := range tc.codes {
-				items = append(items, NewAVP(code, 0, 0, datatype.OctetString("x")))
+				var val datatype.Type = datatype.OctetString("x")
+				switch code {
+				case avp.OriginHost:
+					val = datatype.DiameterIdentity("x")
+				case avp.UserName:
+					val = datatype.UTF8String("x")
+				}
+				items = append(items, NewAVP(code, 0, 0, val))
 			}
 			err := validateAVPs(items, rules, 0, testDict.Snapshot())
 			if tc.valid {
@@ -270,16 +277,19 @@ func FuzzBaseWildcardMinimum(f *testing.F) {
 		count := 0
 		for _, v := range input {
 			code := uint32(999999)
+			var val datatype.Type = datatype.OctetString("x")
 			switch v % 3 {
 			case 0:
 				code = avp.OriginHost
+				val = datatype.DiameterIdentity("x")
 			case 1:
 				code = avp.UserName
+				val = datatype.UTF8String("x")
 				count++
 			default:
 				count++
 			}
-			items = append(items, NewAVP(code, 0, 0, datatype.OctetString("x")))
+			items = append(items, NewAVP(code, 0, 0, val))
 		}
 		err := validateAVPs(items, rules, 0, testDict.Snapshot())
 		if count >= int(minimum) {

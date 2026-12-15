@@ -118,7 +118,7 @@ func handleAIR(settings sm.Settings) diam.HandlerFunc {
 		SessionID               datatype.UTF8String       `avp:"Session-Id"`
 		OriginHost              datatype.DiameterIdentity `avp:"Origin-Host"`
 		OriginRealm             datatype.DiameterIdentity `avp:"Origin-Realm"`
-		AuthSessionState        datatype.UTF8String       `avp:"Auth-Session-State"`
+		AuthSessionState        datatype.Enumerated       `avp:"Auth-Session-State"`
 		UserName                string                    `avp:"User-Name"`
 		VisitedPLMNID           datatype.OctetString      `avp:"Visited-PLMN-Id"`
 		RequestedEUTRANAuthInfo RequestedEUTRANAuthInfo   `avp:"Requested-EUTRAN-Authentication-Info"`
@@ -168,8 +168,8 @@ func sendULA(settings sm.Settings, w io.Writer, m *diam.Message) (n int64, err e
 		AVP: []*diam.AVP{
 			diam.NewAVP(avp.MSISDN, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.OctetString("12345")),
 			diam.NewAVP(avp.AccessRestrictionData, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(47)),
-			diam.NewAVP(avp.SubscriberStatus, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(0)),
-			diam.NewAVP(avp.NetworkAccessMode, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(2)),
+			diam.NewAVP(avp.SubscriberStatus, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Enumerated(0)),
+			diam.NewAVP(avp.NetworkAccessMode, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Enumerated(2)),
 			diam.NewAVP(avp.AMBR, avp.Mbit|avp.Vbit, VENDOR_3GPP, &diam.GroupedAVP{
 				AVP: []*diam.AVP{
 					diam.NewAVP(avp.MaxRequestedBandwidthDL, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(500)),
@@ -179,21 +179,21 @@ func sendULA(settings sm.Settings, w io.Writer, m *diam.Message) (n int64, err e
 			diam.NewAVP(avp.APNConfigurationProfile, avp.Mbit|avp.Vbit, VENDOR_3GPP, &diam.GroupedAVP{
 				AVP: []*diam.AVP{
 					diam.NewAVP(avp.ContextIdentifier, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(0)),
-					diam.NewAVP(avp.AllAPNConfigurationsIncludedIndicator, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(0)),
-					diam.NewAVP(avp.NetworkAccessMode, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(2)),
+					diam.NewAVP(avp.AllAPNConfigurationsIncludedIndicator, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Enumerated(0)),
+					diam.NewAVP(avp.NetworkAccessMode, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Enumerated(2)),
 					diam.NewAVP(avp.APNConfiguration, avp.Mbit, VENDOR_3GPP, &diam.GroupedAVP{
 						AVP: []*diam.AVP{
 							diam.NewAVP(avp.ContextIdentifier, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(0)),
-							diam.NewAVP(avp.PDNType, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(0)),
+							diam.NewAVP(avp.PDNType, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Enumerated(0)),
 							diam.NewAVP(avp.ServiceSelection, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.UTF8String("oai.ipv4")),
 							diam.NewAVP(avp.EPSSubscribedQoSProfile, avp.Mbit|avp.Vbit, VENDOR_3GPP, &diam.GroupedAVP{
 								AVP: []*diam.AVP{
-									diam.NewAVP(avp.QoSClassIdentifier, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(9)),
+									diam.NewAVP(avp.QoSClassIdentifier, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Enumerated(9)),
 									diam.NewAVP(avp.AllocationRetentionPriority, avp.Mbit|avp.Vbit, VENDOR_3GPP, &diam.GroupedAVP{
 										AVP: []*diam.AVP{
 											diam.NewAVP(avp.PriorityLevel, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(15)),
-											diam.NewAVP(avp.PreemptionCapability, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(1)),
-											diam.NewAVP(avp.PreemptionVulnerability, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Unsigned32(0)),
+											diam.NewAVP(avp.PreemptionCapability, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Enumerated(1)),
+											diam.NewAVP(avp.PreemptionVulnerability, avp.Mbit|avp.Vbit, VENDOR_3GPP, datatype.Enumerated(0)),
 										},
 									}),
 								},
@@ -222,7 +222,7 @@ func handleULR(settings sm.Settings) diam.HandlerFunc {
 		SessionID        datatype.UTF8String       `avp:"Session-Id"`
 		OriginHost       datatype.DiameterIdentity `avp:"Origin-Host"`
 		OriginRealm      datatype.DiameterIdentity `avp:"Origin-Realm"`
-		AuthSessionState datatype.Unsigned32       `avp:"Auth-Session-State"`
+		AuthSessionState datatype.Enumerated       `avp:"Auth-Session-State"`
 		UserName         datatype.UTF8String       `avp:"User-Name"`
 		VisitedPLMNID    datatype.OctetString      `avp:"Visited-PLMN-Id"`
 		RATType          datatype.Unsigned32       `avp:"RAT-Type"`

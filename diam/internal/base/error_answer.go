@@ -2,6 +2,7 @@ package base
 
 import (
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
@@ -13,8 +14,7 @@ import (
 // 4615 and 4887 govern Failed-AVP and local Origin-Realm respectively.
 func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, failedAVPs []*diam.AVP, protocolError bool) (*diam.Message, error) {
 	answer := request.Answer(0)
-	dictionary := answer.Dictionary()
-	definitions := dictionary.Snapshot()
+	definitions := answer.DictionarySnapshot()
 	// RFC 6733 §§7 and 7.2: application errors such as 5001 clear R and T
 	// without E; protocol errors such as 3001 set E. Both copy only P.
 	answer.Header.CommandFlags = request.Header.CommandFlags & diam.ProxiableFlag
@@ -89,14 +89,15 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 		if sessionID == nil || sessionID.Code != avp.SessionID || sessionID.VendorID != 0 {
 			continue
 		}
-		if _, ok := sessionID.Data.(datatype.UTF8String); !ok {
-			break // Do not substitute a later duplicate for undecodable evidence (§7.5).
+		s, ok := sessionID.Data.(datatype.UTF8String)
+		if !ok || !utf8.ValidString(string(s)) {
+			break // Do not reuse or substitute undecodable/invalid Session-Id evidence (§7.5).
 		}
 		validationOption = validation.ErrorAnswer{}
 		if answer.Len()+sessionID.Len() > diam.MaxMessageLength {
 			break
 		}
-		copied := rebuildAnswerAVP(sessionID, answer.Header.ApplicationID, dictionary, definitions, 0)
+		copied := rebuildAnswerAVP(sessionID, answer.Header.ApplicationID, definitions, 0)
 		if copied == nil {
 			continue
 		}
@@ -107,9 +108,12 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 	// answer grammar. If the request omitted a field also required in that
 	// answer, use the dictionary's zero-filled example for that field.
 	if !protocolError {
-		for i := 0; i < 32; i++ {
+		const maxSynthesizedMissingAVPs = 32
+		synthesizedAll := false
+		for i := 0; i < maxSynthesizedMissingAVPs; i++ {
 			validationErr := answer.ValidateErrorAnswer(validationOption)
 			if validationErr == nil {
+				synthesizedAll = true
 				break
 			}
 			if validationErr.ResultCode != diam.MissingAVP || validationErr.FailedAVP == nil {
@@ -122,7 +126,7 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 			// to RFC 6733 §7.5's zero-filled missing-AVP example.
 			for _, received := range request.AVP {
 				if received != nil && received.Code == missing.Code && received.VendorID == missing.VendorID && received.Data != nil {
-					if rebuilt := rebuildAnswerAVP(received, answer.Header.ApplicationID, dictionary, definitions, 0); rebuilt != nil {
+					if rebuilt := rebuildAnswerAVP(received, answer.Header.ApplicationID, definitions, 0); rebuilt != nil {
 						missing = rebuilt
 						synthesized = false
 						break
@@ -135,7 +139,7 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 			if missing.Code == avp.VendorSpecificApplicationID && missing.VendorID == 0 {
 				if group, ok := missing.Data.(*diam.GroupedAVP); ok && group != nil {
 					if synthesized {
-						if app, err := dictionary.App(answer.Header.ApplicationID); err == nil {
+						if app, err := definitions.App(answer.Header.ApplicationID); err == nil {
 							for _, child := range group.AVP {
 								if child != nil && child.Code == avp.VendorID && child.VendorID == 0 {
 									child.Data = datatype.Unsigned32(app.ApplicationVendor())
@@ -151,7 +155,7 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 					}
 					if !choice {
 						code := uint32(avp.AuthApplicationID)
-						if app, err := dictionary.App(answer.Header.ApplicationID); err == nil && app.Type == "acct" {
+						if app, err := definitions.App(answer.Header.ApplicationID); err == nil && app.Type == "acct" {
 							code = avp.AcctApplicationID
 						}
 						group.AVP = append(group.AVP, diam.NewAVP(code, avp.Mbit, 0, datatype.Unsigned32(answer.Header.ApplicationID)))
@@ -159,12 +163,16 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 				}
 			}
 			answer.AddAVP(missing)
-			if i == 31 {
-				return nil, fmt.Errorf("too many missing AVPs in Diameter error answer")
+		}
+		if !synthesizedAll {
+			if validationErr := answer.ValidateErrorAnswer(validationOption); validationErr != nil {
+				if validationErr.ResultCode == diam.MissingAVP {
+					return nil, fmt.Errorf("too many missing AVPs in Diameter error answer")
+				}
+				return nil, fmt.Errorf("cannot form valid Diameter error answer: %w", validationErr)
 			}
 		}
-	}
-	if validationErr := answer.ValidateErrorAnswer(validationOption); validationErr != nil {
+	} else if validationErr := answer.ValidateErrorAnswer(validationOption); validationErr != nil {
 		return nil, fmt.Errorf("cannot form valid Diameter error answer: %w", validationErr)
 	}
 

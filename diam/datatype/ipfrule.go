@@ -4,7 +4,10 @@
 
 package datatype
 
-import "fmt"
+import (
+	"fmt"
+	"io"
+)
 
 // IPFilterRule data type.
 type IPFilterRule OctetString
@@ -19,6 +22,14 @@ func DecodeIPFilterRule(b []byte) (Type, error) {
 // Serialize implements the Type interface.
 func (s IPFilterRule) Serialize() []byte {
 	return OctetString(s).Serialize()
+}
+
+// SerializeTo implements SerializerTo.
+func (s IPFilterRule) SerializeTo(b []byte) (int, error) {
+	if len(b) < len(s) {
+		return 0, io.ErrShortBuffer
+	}
+	return copy(b, s), nil
 }
 
 // Len implements the Type interface.

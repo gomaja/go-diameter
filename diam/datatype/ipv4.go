@@ -5,7 +5,9 @@
 package datatype
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 )
 
@@ -15,11 +17,19 @@ type IPv4 net.IP
 // DecodeIPv4 decodes an IPv4 data type from byte array.
 func DecodeIPv4(b []byte) (Type, error) {
 	if len(b) != 4 {
-		return IPv4{0, 0, 0, 0}, nil
+		return IPv4(nil), fmt.Errorf("%w: IPv4 expects 4 bytes, got %d", ErrInvalidLength, len(b))
 	}
 	d := make([]byte, len(b))
 	copy(d, b)
 	return IPv4(d), nil
+}
+
+// Valid reports whether ip holds a valid IPv4 address.
+func (ip IPv4) Valid() error {
+	if net.IP(ip).To4() == nil {
+		return errors.New("invalid IPv4 address")
+	}
+	return nil
 }
 
 // Serialize implements the Type interface.
@@ -28,6 +38,19 @@ func (ip IPv4) Serialize() []byte {
 		return ip4
 	}
 	return ip
+}
+
+// SerializeTo validates ip and writes its 4-byte wire representation into b.
+func (ip IPv4) SerializeTo(b []byte) (int, error) {
+	ip4 := net.IP(ip).To4()
+	if ip4 == nil {
+		return 0, errors.New("invalid IPv4 address")
+	}
+	if len(b) < 4 {
+		return 0, io.ErrShortBuffer
+	}
+	copy(b[:4], ip4)
+	return 4, nil
 }
 
 // Len implements the Type interface.

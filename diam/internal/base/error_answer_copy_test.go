@@ -18,7 +18,7 @@ func TestRebuildAnswerAVPNestedValues(t *testing.T) {
 	unknown := diam.NewAVP(0xffffff, 0x3f, 99999, datatype.Unknown("extension"))
 	inner := diam.NewAVP(avp.VendorSpecificApplicationID, 0, 0, &diam.GroupedAVP{AVP: []*diam.AVP{leaf, unknown}})
 	outer := diam.NewAVP(avp.VendorSpecificApplicationID, 0x1f, 0, &diam.GroupedAVP{AVP: []*diam.AVP{inner}})
-	rebuilt := rebuildAnswerAVP(outer, diam.TGPP_CX_APP_ID, dictionary, dictionary.Snapshot(), 0)
+	rebuilt := rebuildAnswerAVP(outer, diam.TGPP_CX_APP_ID, dictionary.Snapshot(), 0)
 	if rebuilt == nil {
 		t.Fatal("could not rebuild nested values")
 	}
@@ -51,7 +51,7 @@ func TestRebuildAnswerAVPUnusableValues(t *testing.T) {
 		"cycle":        cyclic,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := rebuildAnswerAVP(received, diam.TGPP_CX_APP_ID, testDict, testDict.Snapshot(), 0); got != nil {
+			if got := rebuildAnswerAVP(received, diam.TGPP_CX_APP_ID, testDict.Snapshot(), 0); got != nil {
 				t.Fatalf("unusable value rebuilt as %v", got)
 			}
 		})
@@ -63,7 +63,7 @@ func TestRebuildAnswerAVPEvidence(t *testing.T) {
 
 	evidence := diam.NewAVP(avp.VendorID, 0x1f, 0, datatype.Unknown{1})
 	failed := diam.NewAVP(avp.FailedAVP, 0x1f, 0, &diam.GroupedAVP{AVP: []*diam.AVP{evidence}})
-	rebuilt := rebuildAnswerAVP(failed, 0, testDict, testDict.Snapshot(), 0)
+	rebuilt := rebuildAnswerAVP(failed, 0, testDict.Snapshot(), 0)
 	if rebuilt == nil || rebuilt.Flags != avp.Mbit || rebuilt.Data != failed.Data {
 		t.Fatalf("evidence changed: %v", rebuilt)
 	}
@@ -72,7 +72,7 @@ func TestRebuildAnswerAVPEvidence(t *testing.T) {
 		if group != nil && len(group.AVP) == 0 {
 			group.AVP = []*diam.AVP{bad}
 		}
-		if rebuilt := rebuildAnswerAVP(bad, 0, testDict, testDict.Snapshot(), 0); rebuilt != nil {
+		if rebuilt := rebuildAnswerAVP(bad, 0, testDict.Snapshot(), 0); rebuilt != nil {
 			t.Fatal("accepted malformed evidence tree")
 		}
 	}

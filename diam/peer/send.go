@@ -163,7 +163,7 @@ func cloneRequest(msg *diam.Message) (*diam.Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	return diam.ReadMessage(bytes.NewReader(wire), msg.Dictionary())
+	return diam.ReadMessageWithSnapshot(bytes.NewReader(wire), msg.Dictionary(), msg.DictionarySnapshot(), diam.DecodeLimits{})
 }
 
 func ensureOrigin(msg *diam.Message, code uint32, local datatype.DiameterIdentity, name string) error {

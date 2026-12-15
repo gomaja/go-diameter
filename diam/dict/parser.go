@@ -140,6 +140,48 @@ func (p *Parser) Load(readers ...io.Reader) error {
 	return p.add(files...)
 }
 
+// ReplaceFile replaces all loaded dictionary XML files atomically with the
+// given files, discarding previously loaded XML sources while retaining
+// recorded programmatic AVP registrations and parser policy (Strict,
+// MaxGroupedDepth). As documented on RegisterAVP, a registration call whose
+// definition was already identically supplied by the prior XML files was
+// ignored as a no-op and is therefore governed by the replacement XML files.
+func (p *Parser) ReplaceFile(filenames ...string) error {
+	files := make([]*File, 0, len(filenames))
+	for _, name := range filenames {
+		f, err := parseFileNamed(name)
+		if err != nil {
+			return err
+		}
+		files = append(files, f)
+	}
+	return p.replace(files...)
+}
+
+// Replace replaces all loaded dictionary XML streams atomically with the given
+// readers, discarding previously loaded XML sources while retaining recorded
+// programmatic AVP registrations and parser policy (Strict, MaxGroupedDepth).
+// As documented on RegisterAVP, a registration call whose definition was
+// already identically supplied by the prior XML files was ignored as a no-op
+// and is therefore governed by the replacement XML files.
+func (p *Parser) Replace(readers ...io.Reader) error {
+	files := make([]*File, 0, len(readers))
+	for _, r := range readers {
+		f, err := parseFile(r)
+		if err != nil {
+			return err
+		}
+		files = append(files, f)
+	}
+	return p.replace(files...)
+}
+
+func (p *Parser) replace(files ...*File) error {
+	return p.update(func(cur *Snapshot) (*Snapshot, error) {
+		return cur.replace(files)
+	})
+}
+
 func (p *Parser) add(files ...*File) error {
 	if len(files) == 0 {
 		return nil
@@ -181,21 +223,108 @@ func parseFile(r io.Reader) (*File, error) {
 			return nil, err
 		}
 	}
+	const maxCommandCode = 1<<24 - 1
 	for _, app := range f.App {
-		for _, avp := range app.AVP {
-			for _, rule := range []struct{ name, value string }{{"must", avp.Must}, {"may", avp.May}, {"must-not", avp.MustNot}} {
-				if _, err := parseFlags(rule.value); err != nil {
-					return nil, fmt.Errorf("AVP %s %s flags: %w", avp.Name, rule.name, err)
-				}
+		for _, cmd := range app.Command {
+			if cmd.Code > maxCommandCode {
+				return nil, fmt.Errorf("command %s code %d exceeds 24-bit maximum %d (RFC 6733 §3)", cmd.Name, cmd.Code, maxCommandCode)
 			}
+			if err := validateRuleList(cmd.Request.Rule); err != nil {
+				return nil, fmt.Errorf("command %s (%d) request: %w", cmd.Name, cmd.Code, err)
+			}
+			if err := validateRuleList(cmd.Answer.Rule); err != nil {
+				return nil, fmt.Errorf("command %s (%d) answer: %w", cmd.Name, cmd.Code, err)
+			}
+		}
+		for _, avp := range app.AVP {
 			// Link AVP to its Application
 			avp.App = app
 			if err := updateType(avp); err != nil {
 				return nil, err
 			}
+			if err := validateAVPDefinition(avp); err != nil {
+				return nil, fmt.Errorf("AVP %s (code %d, vendor %d) in application %d: %w", avp.Name, avp.Code, avp.VendorID, app.ID, err)
+			}
 		}
 	}
 	return f, nil
+}
+
+func validateAVPDefinition(a *AVP) error {
+	switch {
+	case !isXMLAVPName(a.Name):
+		return fmt.Errorf("name %q is not a valid AVP identifier (RFC 6733 §4.4)", a.Name)
+	case a.Name == "AVP":
+		return fmt.Errorf("name AVP stands for any AVP in rules (RFC 6733 §3.2)")
+	case a.Code == 0:
+		return fmt.Errorf("AVP code 0 is not used (RFC 6733 §11.1.1)")
+	}
+	if len(a.Data.Enum) > 0 && a.Data.Type != datatype.EnumeratedType {
+		return fmt.Errorf("enumerated items need type Enumerated")
+	}
+	if len(a.Data.Rule) > 0 && a.Data.Type != datatype.GroupedType {
+		return fmt.Errorf("member rules need type Grouped")
+	}
+	must, err := parseFlags(a.Must)
+	if err != nil {
+		return fmt.Errorf("must flags: %w", err)
+	}
+	if _, err := parseFlags(a.May); err != nil {
+		return fmt.Errorf("may flags: %w", err)
+	}
+	mustNot, err := parseFlags(a.MustNot)
+	if err != nil {
+		return fmt.Errorf("must-not flags: %w", err)
+	}
+	if must&mustNot != 0 {
+		return fmt.Errorf("a flag is both required and forbidden")
+	}
+	// RFC 6733 §4.1: V marks the presence of the Vendor-Id field.
+	if a.VendorID == 0 && must&flagV != 0 {
+		return fmt.Errorf("the V flag is required but the AVP has no vendor (RFC 6733 §4.1)")
+	}
+	if a.VendorID != 0 && mustNot&flagV != 0 {
+		return fmt.Errorf("the V flag is forbidden but the AVP has a vendor (RFC 6733 §4.1)")
+	}
+	return validateRuleList(a.Data.Rule)
+}
+
+func validateRuleList(rules []*Rule) error {
+	seen := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		switch {
+		case rule == nil:
+			return fmt.Errorf("nil member rule")
+		case rule.AVP != "AVP" && !isXMLAVPName(rule.AVP):
+			return fmt.Errorf("member %q is not an AVP name (RFC 6733 §3.2)", rule.AVP)
+		case seen[rule.AVP]:
+			return fmt.Errorf("member %s has more than one rule", rule.AVP)
+		case rule.Min < 0 || rule.Max < 0:
+			return fmt.Errorf("member %s has a negative occurrence bound", rule.AVP)
+		case (rule.MaxSet || rule.Max > 0) && rule.Max < max(rule.Min, boolInt(rule.Required)):
+			return fmt.Errorf("member %s has a maximum below its minimum", rule.AVP)
+		}
+		if _, err := parseMemberProhibitions(rule.MustNot); err != nil {
+			return fmt.Errorf("member %s must-not flags: %w", rule.AVP, err)
+		}
+		seen[rule.AVP] = true
+	}
+	return nil
+}
+
+// isXMLAVPName reports whether name is a valid XML AVP identifier:
+// (ALPHA / DIGIT) *(ALPHA / DIGIT / "-"). Standard 3GPP XML dictionaries
+// define AVP names starting with a digit (e.g., 3GPP2-BSID, 5GMM-Cause).
+func isXMLAVPName(name string) bool {
+	for i, c := range []byte(name) {
+		switch {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9':
+		case i > 0 && c == '-':
+		default:
+			return false
+		}
+	}
+	return name != ""
 }
 
 func updateType(a *AVP) error {
@@ -233,6 +362,9 @@ func (p *Parser) update(change func(cur *Snapshot) (*Snapshot, error)) error {
 	return nil
 }
 
+// Version returns the monotonic revision number of the Parser's current Snapshot.
+func (p *Parser) Version() uint64 { return p.Snapshot().Version() }
+
 // SetStrict sets whether ReadMessage returns an error when one or more AVPs
 // are invalid or empty and cannot be properly decoded. A new Parser is
 // strict. When it is not, the decoding errors found are stored in the
@@ -246,6 +378,7 @@ func (p *Parser) SetStrict(strict bool) {
 		}
 		next := *cur
 		next.strict = strict
+		next.version = cur.version + 1
 		return &next, nil
 	})
 }
@@ -272,6 +405,7 @@ func (p *Parser) SetMaxGroupedDepth(depth int) {
 		}
 		next := *cur
 		next.maxGroupedDepth = depth
+		next.version = cur.version + 1
 		return &next, nil
 	})
 }
