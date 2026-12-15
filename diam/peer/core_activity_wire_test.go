@@ -164,6 +164,23 @@ func (p *coreActivityWire) expire(t *testing.T) {
 	p.fence(t)
 }
 
+// awaitPendingProbe waits for the session writer's WrittenStage publication to
+// commit on the actor after the DWR frame has been read from the TCP socket.
+func (p *coreActivityWire) awaitPendingProbe(t *testing.T) coreActivityState {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st := p.state(t)
+		if st.pending && st.timer != nil {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("DWR WrittenStage did not commit pending watchdog timer: %+v", st)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (p *coreActivityWire) suspect(t *testing.T) *diam.Message {
 	t.Helper()
 	if got := p.state(t); got.health != WatchdogOkay || got.pending {
@@ -174,6 +191,7 @@ func (p *coreActivityWire) suspect(t *testing.T) *diam.Message {
 	if probe.Header.CommandCode != diam.DeviceWatchdog || probe.Header.CommandFlags&diam.RequestFlag == 0 {
 		t.Fatalf("want owned DWR, got %+v", probe.Header)
 	}
+	p.awaitPendingProbe(t)
 	p.expire(t)
 	if got := p.state(t); got.health != WatchdogSuspect || !got.pending || p.m.Peers()[0].Eligible {
 		t.Fatalf("unanswered probe did not reach SUSPECT: %+v", got)
@@ -350,7 +368,7 @@ func TestManagerCoreReopenActivityTCP(t *testing.T) {
 				if probe.Header.CommandCode != diam.DeviceWatchdog || probe.Header.CommandFlags&diam.RequestFlag == 0 {
 					t.Fatalf("REOPEN probe = %+v", probe.Header)
 				}
-				before := p.state(t)
+				before := p.awaitPendingProbe(t)
 				if before.health != WatchdogReopen || !before.pending || before.num != 0 || p.m.Peers()[0].Eligible {
 					t.Fatalf("reconnect bypassed REOPEN: %+v", before)
 				}
