@@ -225,3 +225,94 @@ func TestBuildErrorAnswerUsesPinnedSnapshotAcrossReplace(t *testing.T) {
 		t.Fatalf("Carry-AVP not preserved using pinned snapshot: %v, %v", carry, err)
 	}
 }
+
+func TestBuildErrorAnswerSynthesizesRequiredAddressAndGroupedAddress(t *testing.T) {
+	cfg := fixtureSettings()
+	baseBytes, err := os.ReadFile("../../dict/base.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	customXML := `<diameter><application id="778" type="auth" name="AddrTest">
+		<avp name="Required-Peer-Address" code="9781" must="M"><data type="Address"/></avp>
+		<avp name="Nested-Peer-Address" code="9782" must="M"><data type="Address"/></avp>
+		<avp name="Address-Envelope" code="9783" must="M">
+			<data type="Grouped">
+				<rule avp="Nested-Peer-Address" required="true" max="1"/>
+			</data>
+		</avp>
+		<command name="Address-Test" code="378" short="AT">
+			<request>
+				<rule avp="Session-Id" required="true" max="1" fixed="true"/>
+				<rule avp="Origin-Host" required="true" max="1"/>
+				<rule avp="Origin-Realm" required="true" max="1"/>
+				<rule avp="Required-Peer-Address" required="true" max="1"/>
+				<rule avp="Address-Envelope" required="true" max="1"/>
+			</request>
+			<answer>
+				<rule avp="Session-Id" required="true" max="1" fixed="true"/>
+				<rule avp="Result-Code" required="true" max="1"/>
+				<rule avp="Origin-Host" required="true" max="1"/>
+				<rule avp="Origin-Realm" required="true" max="1"/>
+				<rule avp="Origin-State-Id" required="false" max="1"/>
+				<rule avp="Failed-AVP" required="false"/>
+				<rule avp="Required-Peer-Address" required="true" max="1"/>
+				<rule avp="Address-Envelope" required="true" max="1"/>
+			</answer>
+		</command>
+	</application></diameter>`
+
+	p := new(dict.Parser)
+	if err := p.Load(bytes.NewReader(baseBytes), strings.NewReader(customXML)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Request omits both required Address AVP and required Grouped AVP containing Address.
+	req := diam.NewRequest(378, 778, p)
+	req.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String("s-addr")))
+	req.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("peer.example")))
+	req.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example")))
+
+	valErr := req.Validate()
+	if valErr == nil || valErr.ResultCode != diam.MissingAVP || valErr.FailedAVP == nil {
+		t.Fatalf("req.Validate() = %+v, want DIAMETER_MISSING_AVP with FailedAVP", valErr)
+	}
+	// RFC 6733 §7.5: Failed-AVP evidence for missing Address keeps minimum zero-filled family bytes.
+	if got := valErr.FailedAVP.Data.Serialize(); !bytes.Equal(got, []byte{0, 0}) {
+		t.Fatalf("Failed-AVP missing Address evidence = %x, want 0000", got)
+	}
+
+	ans, err := base.BuildErrorAnswer(req, cfg, valErr.ResultCode, []*diam.AVP{valErr.FailedAVP}, false)
+	if err != nil {
+		t.Fatalf("BuildErrorAnswer failed for required Address AVPs: %v", err)
+	}
+	if err := ans.ValidateOutgoing(); err != nil {
+		t.Fatalf("ValidateOutgoing failed: %v", err)
+	}
+	wire, err := ans.Serialize()
+	if err != nil {
+		t.Fatalf("Serialize failed: %v", err)
+	}
+	decoded, err := diam.ReadMessage(bytes.NewReader(wire), p)
+	if err != nil {
+		t.Fatalf("ReadMessage round-trip failed: %v", err)
+	}
+	topAddrs := decoded.FindAVPsWithPath(diam.AVPRef{Code: 9781})
+	if len(topAddrs) != 1 {
+		t.Fatalf("top-level synthesized Address AVPs = %d, want 1", len(topAddrs))
+	}
+	if addr, ok := topAddrs[0].Data.(datatype.Address); !ok || addr.Family != datatype.AddressFamilyIPv4 || !bytes.Equal(addr.Value, []byte{0, 0, 0, 0}) {
+		t.Fatalf("top-level synthesized Address = %#v, want IPv4 0.0.0.0", topAddrs[0].Data)
+	}
+	nestedAddrs := decoded.FindAVPsWithPath(diam.AVPRef{Code: 9783}, diam.AVPRef{Code: 9782})
+	if len(nestedAddrs) != 1 {
+		t.Fatalf("nested synthesized Address AVPs = %d, want 1", len(nestedAddrs))
+	}
+	if addr, ok := nestedAddrs[0].Data.(datatype.Address); !ok || addr.Family != datatype.AddressFamilyIPv4 || !bytes.Equal(addr.Value, []byte{0, 0, 0, 0}) {
+		t.Fatalf("nested synthesized Address = %#v, want IPv4 0.0.0.0", nestedAddrs[0].Data)
+	}
+	// Verify Failed-AVP evidence stayed untouched on the wire.
+	failedAddrs := decoded.FindAVPsWithPath(diam.AVPRef{Code: avp.FailedAVP}, diam.AVPRef{Code: 9781})
+	if len(failedAddrs) != 1 || !bytes.Equal(failedAddrs[0].Data.Serialize(), []byte{0, 0}) {
+		t.Fatalf("Failed-AVP missing Address evidence mutated: %+v", failedAddrs)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/validation"
 )
 
@@ -162,6 +163,9 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 					}
 				}
 			}
+			if synthesized {
+				normalizeSynthesizedAnswerAVP(missing, answer.Header.ApplicationID, definitions, 0)
+			}
 			answer.AddAVP(missing)
 		}
 		if !synthesizedAll {
@@ -177,4 +181,33 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 	}
 
 	return answer, nil
+}
+
+// normalizeSynthesizedAnswerAVP replaces raw zero-filled Address placeholders
+// produced for RFC 6733 §7.5 Failed-AVP reporting with a valid zero-valued
+// IPv4 Address (0.0.0.0) when synthesizing required fields of the answer body
+// itself, including inside required Grouped AVPs.
+func normalizeSynthesizedAnswerAVP(a *diam.AVP, appID uint32, definitions *dict.Snapshot, depth int) {
+	if a == nil || definitions == nil || depth > definitions.MaxGroupedDepth() {
+		return
+	}
+	if a.Code == avp.FailedAVP && a.VendorID == 0 {
+		return
+	}
+	def, err := definitions.FindAVP(appID, a.Code, a.VendorID)
+	if err != nil {
+		return
+	}
+	switch def.Data.Type {
+	case datatype.AddressType:
+		if _, raw := a.Data.(datatype.Unknown); raw {
+			a.Data = datatype.Address{Family: datatype.AddressFamilyIPv4, Value: []byte{0, 0, 0, 0}}
+		}
+	case datatype.GroupedType:
+		if group, ok := a.Data.(*diam.GroupedAVP); ok && group != nil {
+			for _, child := range group.AVP {
+				normalizeSynthesizedAnswerAVP(child, appID, definitions, depth+1)
+			}
+		}
+	}
 }
