@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
+	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
@@ -353,17 +355,15 @@ func (s *acceptedHandshake) rejectOverloadedRequest(m *diam.Message) {
 	cfg := s.sm.snapshotBaseSettings()
 	answer, err := base.BuildErrorAnswer(m, cfg, code, nil, protocolError)
 	if err != nil && !protocolError {
-		// Custom application commands registered via HandleIdx may not have an
-		// answer grammar entry in the dictionary; build a minimal RFC 6733 §7.1.5
-		// permanent-failure answer with Result-Code, Origin-Host, and Origin-Realm.
-		answer = m.Answer(code)
-		answer.Header.CommandFlags = m.Header.CommandFlags & diam.ProxiableFlag
-		if sid := findTopLevelAVP(m, avp.SessionID); sid != nil {
-			answer.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, sid.Data))
+		// Custom application commands registered via HandleIdx may lack a
+		// dictionary definition altogether. Only fall back when the command is
+		// absent from the dictionary; never bypass validation for a declared
+		// command whose answer grammar BuildErrorAnswer could not satisfy
+		// (RFC 6733 §7.1.5).
+		if _, findErr := m.DictionarySnapshot().FindCommand(m.Header.ApplicationID, m.Header.CommandCode); findErr != nil {
+			answer = buildMinimalPermanentErrorAnswer(m, cfg, code)
+			err = nil
 		}
-		answer.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, cfg.OriginHost))
-		answer.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, cfg.OriginRealm))
-		err = nil
 	}
 	if err != nil {
 		logMessage(s.conn, m, slog.LevelWarn, "sm: overloaded request error answer failed", err)
@@ -372,4 +372,26 @@ func (s *acceptedHandshake) rejectOverloadedRequest(m *diam.Message) {
 	if _, err := answer.WriteTo(s.conn); err != nil {
 		logMessage(s.conn, m, slog.LevelDebug, "sm: overloaded request error answer write failed", err)
 	}
+}
+
+// buildMinimalPermanentErrorAnswer constructs an E-clear RFC 6733 §7.1.5
+// permanent-failure answer for a command absent from the dictionary, placing a
+// valid request Session-Id first when it fits within MaxMessageLength.
+func buildMinimalPermanentErrorAnswer(m *diam.Message, cfg base.Settings, code uint32) *diam.Message {
+	answer := m.Answer(code)
+	answer.Header.CommandFlags = m.Header.CommandFlags & diam.ProxiableFlag
+	answer.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, cfg.OriginHost))
+	answer.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, cfg.OriginRealm))
+	if cfg.OriginStateID != 0 {
+		answer.AddAVP(diam.NewAVP(avp.OriginStateID, avp.Mbit, 0, cfg.OriginStateID))
+	}
+	if sid := findTopLevelAVP(m, avp.SessionID); sid != nil {
+		if s, ok := sid.Data.(datatype.UTF8String); ok && utf8.ValidString(string(s)) {
+			copied := diam.NewAVP(avp.SessionID, avp.Mbit, 0, s)
+			if answer.Len()+copied.Len() <= diam.MaxMessageLength {
+				answer.InsertAVP(copied)
+			}
+		}
+	}
+	return answer
 }

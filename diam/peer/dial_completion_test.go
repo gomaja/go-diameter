@@ -52,7 +52,7 @@ func TestDialCompletionAfterAuthorizationEnds(t *testing.T) {
 			}
 			// The transport has succeeded; end authorization before handing it to
 			// the actor. This boundary uses no sleeps or scheduler-dependent deadlines.
-			a.finishDial(ctx, s, 7)
+			a.finishDial(ctx, s, 7, 0)
 			var completion *event
 			for len(a.events) > 0 {
 				e := <-a.events
@@ -133,7 +133,7 @@ func TestRetiredDialCompletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			<-attempts
-			a.finishDial(context.Background(), s, 7)
+			a.finishDial(context.Background(), s, 7, 0)
 			completion := <-a.events
 			if completion.kind != dialDone || completion.s != s {
 				t.Fatalf("successful dial completion = %+v", completion)

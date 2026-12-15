@@ -154,6 +154,14 @@ func TestRFC3539WatchdogTable(t *testing.T) {
 			switch tc.event {
 			case "timer":
 				a.watchdogTick()
+				if tc.wantPending && len(s.writes) == 1 && tc.writes == 1 {
+					// DWR marks Pending once physically written (PublishOnWriteComplete).
+					if fixtureWatchdog(a).Pending {
+						t.Fatal("queued DWR marked Pending before write completion")
+					}
+					fixtureConsumeProbe(s)
+					tc.writes = 0
+				}
 			case "dwa":
 				a.watchdogReceive(testDWA(t, a))
 			case "other":
@@ -204,8 +212,14 @@ func TestWatchdogRecoveryCreditAndSecondExpiry(t *testing.T) {
 				if a.publishedWatchdog() != WatchdogOkay || fixtureWatchdog(a).Pending || !a.snapshot().Eligible || len(s.writes) != 0 {
 					t.Fatalf("initial admission state=%s Pending=%t writes=%d", a.publishedWatchdog(), fixtureWatchdog(a).Pending, len(s.writes))
 				}
-			} else if a.publishedWatchdog() != WatchdogReopen || !fixtureWatchdog(a).Pending || fixtureWatchdog(a).NumDWA != 0 || a.snapshot().Eligible || len(s.writes) != 1 {
-				t.Fatalf("recovery admission state=%s Pending=%t NumDWA=%d writes=%d", a.publishedWatchdog(), fixtureWatchdog(a).Pending, fixtureWatchdog(a).NumDWA, len(s.writes))
+			} else {
+				if a.publishedWatchdog() != WatchdogReopen || fixtureWatchdog(a).Pending || fixtureWatchdog(a).NumDWA != 0 || a.snapshot().Eligible || len(s.writes) != 1 {
+					t.Fatalf("recovery admission before DWR write: state=%s Pending=%t NumDWA=%d writes=%d", a.publishedWatchdog(), fixtureWatchdog(a).Pending, fixtureWatchdog(a).NumDWA, len(s.writes))
+				}
+				fixtureConsumeProbe(s)
+				if a.publishedWatchdog() != WatchdogReopen || !fixtureWatchdog(a).Pending || fixtureWatchdog(a).NumDWA != 0 || a.snapshot().Eligible {
+					t.Fatalf("recovery admission after DWR write: state=%s Pending=%t NumDWA=%d", a.publishedWatchdog(), fixtureWatchdog(a).Pending, fixtureWatchdog(a).NumDWA)
+				}
 			}
 		})
 	}
@@ -232,10 +246,13 @@ func TestWatchdogReconnectAttemptRows(t *testing.T) {
 func TestWatchdogMatchingAndRecovery(t *testing.T) {
 	a, s, _ := newWatchdogTestActor(t, WatchdogDown)
 	a.onOpen()
-	if !fixtureWatchdog(a).Pending || fixtureWatchdog(a).NumDWA != 0 || a.snapshot().Eligible {
+	if a.publishedWatchdog() != WatchdogReopen || fixtureWatchdog(a).Pending || fixtureWatchdog(a).NumDWA != 0 || a.snapshot().Eligible {
 		t.Fatal("recovery opened before validation")
 	}
 	first := fixtureConsumeProbe(s)
+	if !fixtureWatchdog(a).Pending {
+		t.Fatal("published recovery DWR did not set Pending")
+	}
 	answer := func(request *diam.Message) *diam.Message {
 		t.Helper()
 		m, err := base.BuildDWA(request, testBase("known.example.net"))

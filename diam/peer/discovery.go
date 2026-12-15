@@ -81,6 +81,11 @@ func (m *Manager) cloneDiscovery(spec Discovery) (Discovery, error) {
 	if !asciiIdentity(spec.Peer.Host) || !asciiIdentity(spec.Realm) || len(spec.Peer.Host) == 0 || identity(spec.Peer.Host) == identity(m.cfg.Settings.OriginHost) || len(spec.Realm) == 0 || strings.ContainsAny(string(spec.Realm), "* ") || len(spec.ApplicationIDs) == 0 || spec.Validate == nil {
 		return Discovery{}, fmt.Errorf("%w: ASCII host and realm, applications and validator are required", ErrDiscoveryAdmission)
 	}
+	validated, err := m.validatePeerOverrides(spec.Peer)
+	if err != nil {
+		return Discovery{}, err
+	}
+	spec.Peer = validated
 	spec.ApplicationIDs = append([]uint32(nil), spec.ApplicationIDs...)
 	spec.RouteOrder = maps.Clone(spec.RouteOrder)
 	spec.Peer.Endpoints = append([]Endpoint(nil), spec.Peer.Endpoints...)
@@ -517,8 +522,21 @@ func (m *Manager) HasRoute(realm datatype.DiameterIdentity, app uint32) bool {
 // TLS configurations are immutable once used, as required by crypto/tls.
 // Retain source identity while dialing a clone, including configurations with
 // function hooks that reflect.DeepEqual cannot compare.
+func samePeerWatchdog(a, b *PeerWatchdogConfig) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Interval == b.Interval && a.Stream == b.Stream
+}
+
 func sameDiscoveryPeer(a, b Discovery, customDial bool) bool {
-	if compareIdentity(a.Peer.Host, b.Peer.Host) != 0 || a.Peer.NoAutoReconnect != b.Peer.NoAutoReconnect || len(a.Peer.Endpoints) != len(b.Peer.Endpoints) {
+	if compareIdentity(a.Peer.Host, b.Peer.Host) != 0 || a.Peer.NoAutoReconnect != b.Peer.NoAutoReconnect ||
+		a.Peer.ConnectTimeout != b.Peer.ConnectTimeout || a.Peer.CERTimeout != b.Peer.CERTimeout || a.Peer.ClosingTimeout != b.Peer.ClosingTimeout ||
+		!samePeerWatchdog(a.Peer.Watchdog, b.Peer.Watchdog) ||
+		len(a.Peer.Endpoints) != len(b.Peer.Endpoints) {
 		return false
 	}
 	for i, e := range a.Peer.Endpoints {
@@ -552,6 +570,17 @@ func (m *Manager) forgetRetiredActor(a *actor) {
 // visible to this scan, including sessions not yet assigned to the actor's legs.
 func (a *actor) closeOwnedSessions() {
 	a.retiring.Store(true)
+	forced := a.m.forced.Load()
+	closeSession := func(s *session) {
+		if s == nil {
+			return
+		}
+		if forced || a.m.forced.Load() {
+			s.forceCloseAsync()
+			return
+		}
+		s.close()
+	}
 	a.m.mu.RLock()
 	sessions := make([]*session, 0, len(a.m.sessions))
 	for _, s := range a.m.sessions {
@@ -562,23 +591,24 @@ func (a *actor) closeOwnedSessions() {
 		owner, _ := s.binding()
 		if owner == a {
 			// A committed rejection still gets its bounded opportunity to reach
-			// the wire before this actor retires its unattached sessions.
-			if s.terminal.Load() {
-				timer := time.NewTimer(a.m.cfg.Timers.Closing)
+			// the wire before this actor retires its unattached sessions, unless
+			// shutdown has already been forced.
+			if !forced && !a.m.forced.Load() && s.terminal.Load() {
+				timer := time.NewTimer(a.closingTimeout())
 				select {
 				case <-s.closed:
 				case <-timer.C:
 				}
 				timer.Stop()
 			}
-			s.close()
+			closeSession(s)
 		}
 	}
 	for {
 		select {
 		case e := <-a.events:
 			if e.s != nil {
-				e.s.close()
+				closeSession(e.s)
 				if e.kind == coreEvent && e.input.Kind == protocol.WriteResult {
 					e.s.terminalProtocol(e.input)
 				}

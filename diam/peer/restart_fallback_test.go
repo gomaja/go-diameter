@@ -179,7 +179,7 @@ func TestManagerSecondCERPreservesPendingRequests(t *testing.T) {
 				owner := m.pending[s][request.Header.HopByHopID]
 				m.pendingMu.Unlock()
 				a.sendWatchdog()
-				probe := nextWrite(t, s)
+				probe := fixtureConsumeProbe(s)
 				// The probe publication arms the core timer.
 				before, meta, connContext := a.snapshot(), a.meta, s.c.Context()
 				second := capabilitiesExchangeRequest(t)

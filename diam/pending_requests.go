@@ -54,6 +54,7 @@ type RequestWrite struct {
 	key       requestKey
 	done      chan struct{}
 	cancelled bool
+	admitted  bool
 	sent      bool
 	control   bool
 	dpr       bool
@@ -172,6 +173,30 @@ func (r *RequestWrite) Cancel() {
 	}
 }
 
+// CancelIfUnsent atomically cancels r if it has not yet acquired the native
+// physical write gate, or if its admitted write has already settled with
+// definitive NotSent delivery without any prior sent attempt. Returning true
+// proves zero bytes were or can ever be sent by this RequestWrite. If r is
+// currently executing a physical write or has already settled as Sent or
+// DeliveryUnknown, CancelIfUnsent returns false without disturbing answer
+// ownership so late answers can still match.
+func (r *RequestWrite) CancelIfUnsent() bool {
+	if r == nil {
+		return false
+	}
+	p := r.tracker
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if r.admitted && (!r.failed || r.sent) {
+		return false
+	}
+	if !r.cancelled {
+		r.cancelled = true
+		close(r.done)
+	}
+	return true
+}
+
 // Release disposes of the selection reservation after the writer returns.
 // Answer ownership survives until Cancel or a matching answer consumes it.
 func (r *RequestWrite) Release() {
@@ -245,6 +270,7 @@ func (r *RequestWrite) admitTicket(acquire func()) (*pendingTicket, error) {
 		}
 	}
 	acquire()
+	r.admitted = true
 	if r.dpr {
 		// DPR carries separate disconnect ownership and must remain allowed
 		// during Closing without populating p.pending / HasPending(), while

@@ -1,6 +1,13 @@
 // Package transport shares native connection lifecycle signals inside diam.
 package transport
 
+import (
+	"context"
+	"time"
+
+	"github.com/gomaja/go-diameter/diam/dict"
+)
+
 // Signal exposes a read signal through an unexported method. Embedding it does
 // not add an exported method to the handler-visible connection.
 type Signal func() <-chan struct{}
@@ -176,4 +183,72 @@ func DeferWriteClose(c any) (WriteCloseGuard, bool) {
 	}
 	enter()
 	return WriteCloseGuard{exit: exit}, true
+}
+
+// Aborter exposes native transport abort without adding an exported method to
+// diam.Conn.
+type Aborter func() error
+
+func (a Aborter) abortConn() error {
+	if a == nil {
+		return nil
+	}
+	return a()
+}
+
+// Abort immediately tears down the native transport at this connection layer if
+// supported, bypassing graceful SCTP shutdown or blocking TLS close waits.
+func Abort(c any) (error, bool) {
+	a, ok := c.(interface{ abortConn() error })
+	if !ok {
+		return nil, false
+	}
+	return a.abortConn(), true
+}
+
+// TransportDeadlineWriter writes a serialized Diameter frame while applying an
+// explicit manager-owned write deadline distinct from caller context deadlines.
+// Embedding it does not add an exported method to diam.Conn.
+type TransportDeadlineWriter func(ctx context.Context, b []byte, stream uint, explicitStream bool, deadline time.Time) (int, error)
+
+func (w TransportDeadlineWriter) writeWithTransportDeadline(ctx context.Context, b []byte, stream uint, explicitStream bool, deadline time.Time) (int, error) {
+	if w == nil {
+		return 0, nil
+	}
+	return w(ctx, b, stream, explicitStream, deadline)
+}
+
+// WriteWithTransportDeadline writes b through the native manager-owned deadline
+// hook at this connection layer when supported.
+func WriteWithTransportDeadline(c any, ctx context.Context, b []byte, stream uint, explicitStream bool, deadline time.Time) (int, error, bool) {
+	w, ok := c.(interface {
+		writeWithTransportDeadline(context.Context, []byte, uint, bool, time.Time) (int, error)
+	})
+	if !ok {
+		return 0, nil, false
+	}
+	n, err := w.writeWithTransportDeadline(ctx, b, stream, explicitStream, deadline)
+	return n, err, true
+}
+
+// DictionarySnapshot exposes a handler-pinned immutable dictionary snapshot so
+// diam.Server decodes incoming messages against the exact snapshot captured at
+// handler construction.
+type DictionarySnapshot func() *dict.Snapshot
+
+func (d DictionarySnapshot) pinnedDictionarySnapshot() *dict.Snapshot {
+	if d == nil {
+		return nil
+	}
+	return d()
+}
+
+// PinnedDictionarySnapshot discovers a pinned immutable dictionary snapshot at
+// this handler layer, if any.
+func PinnedDictionarySnapshot(h any) *dict.Snapshot {
+	p, ok := h.(interface{ pinnedDictionarySnapshot() *dict.Snapshot })
+	if !ok {
+		return nil
+	}
+	return p.pinnedDictionarySnapshot()
 }

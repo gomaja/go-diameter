@@ -28,8 +28,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +42,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
 	"github.com/gomaja/go-diameter/diam/sm"
 	"github.com/gomaja/go-sctp"
@@ -63,26 +66,59 @@ func (m *Manager) now() time.Time {
 	return time.Now()
 }
 
-type Timers struct{ Tc, TwInit, Connect, CER, Closing, Request time.Duration }
-type Limits struct {
-	Events, PendingPerPeer int
-	// HandlersPerConnection bounds the request handlers running at once on one
-	// connection, whatever Server.MaxConcurrentHandlers is. Values <= 0 use 64. A
-	// request beyond the bound waits in ServeDIAM for a handler to return:
-	//   - With sequential dispatch (every dialed connection, and accepted ones
-	//     with Server.MaxConcurrentHandlers == 0), reading stops at once.
-	//   - With Server.MaxConcurrentHandlers = N > 0, each waiting request holds
-	//     one Server callback and reading stops when all N are held. Until then
-	//     later messages are still processed, including DWR, DWA and Send's answers.
-	//   - With N < 0, any number of requests can wait.
-	//
-	// While reading is stopped Manager sees no DWA, answer or peer FIN, so choose
-	// Timers.TwInit to tolerate handler latency: the watchdog closes a connection
-	// that stays saturated (RFC 3539 §3.4). A handler waiting on Send for an answer
-	// on that connection can stall until Timers.Request or the watchdog ends it. A
-	// waiting request is dropped with one Warn record if its connection closes.
-	HandlersPerConnection int
+type Timers struct {
+	Tc, TwInit, Connect, CER, Closing, Request time.Duration
+	// Write bounds physical write gate acquisition and transport I/O (including
+	// outbound queue wait for Manager.Send). Zero defaults to Closing so writes
+	// remain bounded by disconnect teardown; negative values are rejected by New.
+	Write time.Duration
 }
+
+type Limits struct {
+	// Events sizes each peer actor's event mailbox and serves as the fallback
+	// default for IngressQueue, WriteQueue, and ObserverQueue when unset.
+	// Values <= 0 default to 64.
+	Events, PendingPerPeer int
+	// HandlersPerConnection bounds the request handlers running concurrently on
+	// one connection, whatever Server.MaxConcurrentHandlers is. Values <= 0 use 64.
+	// Admitted requests beyond HandlersPerConnection are queued up to
+	// ApplicationQueue without stalling protocol reads (DWR/DWA, DPR/DPA, and
+	// matched Send answers keep progressing). Requests arriving when both
+	// HandlersPerConnection and ApplicationQueue are saturated receive an
+	// RFC 6733 §§6.5, 7.1.3/7.1.5 overload answer (3004 DIAMETER_TOO_BUSY when
+	// top-level Destination-Host is present, 5012 DIAMETER_UNABLE_TO_COMPLY
+	// otherwise). Queued requests are dropped with one Warn record if the
+	// connection closes explicitly.
+	HandlersPerConnection int
+	// MaxConcurrentHandlers sets diam.Server.MaxConcurrentHandlers for dialed
+	// connections (0 = sequential, >0 = bounded concurrent, <0 = unbounded).
+	// Accepted connections retain the bound Server.MaxConcurrentHandlers.
+	MaxConcurrentHandlers int
+	// IngressQueue sizes each session's decoded inbound message queue.
+	// Zero defaults to Events; negative values are rejected by New.
+	IngressQueue int
+	// WriteQueue sizes each session's outbound application write queue
+	// (additional capacity is reserved for base protocol control frames).
+	// Zero defaults to Events; negative values are rejected by New.
+	WriteQueue int
+	// ApplicationQueue sizes each session's bounded waiting queue for inbound
+	// application requests when HandlersPerConnection are all busy.
+	// Zero defaults to max(HandlersPerConnection*4, 64); negative values are
+	// rejected by New.
+	ApplicationQueue int
+	// ObserverQueue sizes the asynchronous OnPeerEvent notification queue.
+	// Zero defaults to Events; negative values are rejected by New.
+	ObserverQueue int
+}
+
+// PeerWatchdogConfig overrides Manager's default watchdog timing or SCTP
+// outbound stream for a single peer. Watchdog supervision remains mandatory
+// for managed peers (RFC 3539 §3.4.1). Zero Interval inherits Timers.TwInit.
+type PeerWatchdogConfig struct {
+	Interval time.Duration
+	Stream   uint
+}
+
 type DialFunc func(context.Context, Endpoint) (net.Conn, error)
 type Endpoint struct {
 	Network, Address string
@@ -97,6 +133,16 @@ type PeerConfig struct {
 	Host            datatype.DiameterIdentity
 	Endpoints       []Endpoint
 	NoAutoReconnect bool
+	// Watchdog optionally overrides Timers.TwInit and/or the SCTP outbound
+	// stream used for DWR probes to this peer. Nil inherits Manager defaults.
+	Watchdog *PeerWatchdogConfig
+	// ConnectTimeout, CERTimeout, and ClosingTimeout optionally override
+	// Manager's Timers.Connect, Timers.CER, and Timers.Closing for this peer.
+	// Zero inherits the corresponding Manager default; negative values are
+	// rejected by AddPeer and AcquireDiscovered.
+	ConnectTimeout time.Duration
+	CERTimeout     time.Duration
+	ClosingTimeout time.Duration
 }
 type Config struct {
 	// Settings supplies local capabilities and decoding policy. HostIPAddresses
@@ -119,6 +165,9 @@ type Config struct {
 	// EndToEnd optionally supplies a concurrency-safe End-to-End ID generator.
 	// It must keep (Origin-Host, End-to-End ID) unique for at least four
 	// minutes, including across restarts (RFC 6733 §3).
+	// EndToEnd MUST be non-blocking and non-reentrant: it must return promptly
+	// without calling Manager.Send, Drain, Close, or other blocking Manager
+	// operations.
 	// The default uses process-start seconds in the high 12 bits and a random
 	// low 20-bit counter. It assumes fewer than 2^20 requests per four minutes:
 	// sustained higher rates can collide across a restart (RFC 6733 §3).
@@ -133,10 +182,11 @@ type Config struct {
 	// (WaitConnAck is stored and enqueued with the new attempt's Generation
 	// before dialing begins) and delivered sequentially on a single goroutine,
 	// preserving actor order for each peer. Because the callback queue is
-	// bounded by Limits.Events (default 64), events are dropped and logged at
-	// Warn when the queue is full rather than blocking the actor; OnPeerEvent
-	// is therefore not a lossless feed under load. Peers returns the current
-	// state independently. Calling Close from OnPeerEvent is safe.
+	// bounded by Limits.ObserverQueue (default Limits.Events, 64), events are
+	// dropped and logged at Warn when the queue is full rather than blocking
+	// the actor; OnPeerEvent is therefore not a lossless feed under load.
+	// Peers returns the current state independently. Calling Close from
+	// OnPeerEvent is safe.
 	OnPeerEvent func(PeerEvent)
 	// Logger receives the records of the connections the Manager dials, as
 	// diam.Server.Logger does, and a panic recovered from OnPeerEvent or a
@@ -146,7 +196,16 @@ type Config struct {
 	// synchronous; a slow Handler slows the peer.
 	// Nil uses slog.Default. A server given
 	// to BindServer keeps its own Logger.
-	Logger         *slog.Logger
+	Logger *slog.Logger
+	// SCTPConfig optionally customizes SCTP association options on connections
+	// dialed by this Manager.
+	SCTPConfig *diam.SCTPConfig
+	// SCTPWriteTimeoutPolicy controls how dialed SCTP connections handle
+	// confirmed zero-byte transport write timeouts.
+	SCTPWriteTimeoutPolicy diam.SCTPWriteTimeoutPolicy
+	// DecodeLimits optionally bounds wire decoding on connections dialed by
+	// this Manager.
+	DecodeLimits   diam.DecodeLimits
 	watchdogTiming *watchdogTiming // test-only short Tw and deterministic jitter
 }
 
@@ -172,9 +231,13 @@ type PeerEvent struct {
 }
 
 type Manager struct {
+	transport.ProtocolControlMarker
+	transport.DictionarySnapshot
 	handlerMux       *diam.ServeMux
 	hasHandlers      atomic.Bool
 	cfg              Config
+	dictSnapshot     *dict.Snapshot
+	localBaseApps    []base.LocalApplication
 	mu               sync.RWMutex
 	peers            map[string]*actor
 	retiredActors    []*actor
@@ -183,6 +246,13 @@ type Manager struct {
 	retiredSessions  map[diam.Conn]*session
 	server           *diam.Server
 	started, closing bool
+	forced           atomic.Bool
+	draining         atomic.Bool
+	drainMu          sync.RWMutex
+	drained          chan struct{}
+	drainedClosed    bool
+	activeSends      atomic.Int64
+	activeHandlers   atomic.Int64
 	runCtx           context.Context
 	done             chan struct{}
 	closed           chan struct{}
@@ -190,6 +260,7 @@ type Manager struct {
 	callbackQ        chan PeerEvent
 	routes           atomic.Pointer[routeTable]
 	endToEnd         endToEndAllocator
+	endToEndSem      chan struct{}
 	pendingMu        sync.Mutex
 	pending          map[*session]map[uint32]*pendingRequest
 	controls         map[*session]map[uint32]struct{}
@@ -234,6 +305,10 @@ func New(cfg Config) (*Manager, error) {
 		return nil, errors.New("peer: Origin-Host and Origin-Realm are required")
 	}
 	cfg.Settings.HostIPAddresses = base.CloneAddresses(cfg.Settings.HostIPAddresses)
+	cfg.Settings.SupportedVendorID = base.CloneAVPs(cfg.Settings.SupportedVendorID)
+	cfg.Settings.AuthApplicationID = base.CloneAVPs(cfg.Settings.AuthApplicationID)
+	cfg.Settings.AcctApplicationID = base.CloneAVPs(cfg.Settings.AcctApplicationID)
+	cfg.Settings.VendorSpecificApplicationID = base.CloneAVPs(cfg.Settings.VendorSpecificApplicationID)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -265,11 +340,54 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Timers.Closing <= 0 {
 		cfg.Timers.Closing = 5 * time.Second
 	}
+	if cfg.Timers.Write < 0 {
+		return nil, errors.New("peer: Write timeout must be non-negative")
+	}
+	if cfg.Timers.Write == 0 {
+		cfg.Timers.Write = cfg.Timers.Closing
+	}
 	if cfg.Limits.HandlersPerConnection <= 0 {
 		cfg.Limits.HandlersPerConnection = 64
 	}
 	if cfg.Limits.Events <= 0 {
 		cfg.Limits.Events = 64
+	}
+	if cfg.Limits.IngressQueue < 0 || cfg.Limits.WriteQueue < 0 || cfg.Limits.ApplicationQueue < 0 || cfg.Limits.ObserverQueue < 0 {
+		return nil, errors.New("peer: queue limits must be non-negative")
+	}
+	if cfg.Limits.IngressQueue == 0 {
+		cfg.Limits.IngressQueue = cfg.Limits.Events
+	}
+	if cfg.Limits.WriteQueue == 0 {
+		cfg.Limits.WriteQueue = cfg.Limits.Events
+	}
+	if cfg.Limits.ApplicationQueue == 0 {
+		cfg.Limits.ApplicationQueue = max(cfg.Limits.HandlersPerConnection*4, 64)
+	}
+	if cfg.Limits.ObserverQueue == 0 {
+		cfg.Limits.ObserverQueue = cfg.Limits.Events
+	}
+	if cfg.SCTPWriteTimeoutPolicy > diam.SCTPWriteTimeoutKeep {
+		return nil, fmt.Errorf("peer: invalid SCTPWriteTimeoutPolicy %d", cfg.SCTPWriteTimeoutPolicy)
+	}
+	if cfg.SCTPConfig != nil {
+		if cfg.SCTPConfig.CloseTimeout < 0 {
+			return nil, errors.New("peer: SCTPConfig.CloseTimeout must be non-negative")
+		}
+		if cfg.SCTPConfig.ReadBuffer != nil && *cfg.SCTPConfig.ReadBuffer < 0 {
+			return nil, errors.New("peer: SCTPConfig.ReadBuffer must be non-negative")
+		}
+		if cfg.SCTPConfig.WriteBuffer != nil && *cfg.SCTPConfig.WriteBuffer < 0 {
+			return nil, errors.New("peer: SCTPConfig.WriteBuffer must be non-negative")
+		}
+		cfg.SCTPConfig = cloneSCTPConfig(cfg.SCTPConfig)
+	}
+	if cfg.DecodeLimits.MaxMessageBytes < 0 || cfg.DecodeLimits.MaxAVPs < 0 || cfg.DecodeLimits.MaxGroupedDepth < 0 ||
+		cfg.DecodeLimits.MaxBufferedStreamBytes < 0 || cfg.DecodeLimits.MaxBufferedStreams < 0 {
+		return nil, errors.New("peer: DecodeLimits must be non-negative")
+	}
+	if cfg.DecodeLimits.MaxMessageBytes > 0 && cfg.DecodeLimits.MaxMessageBytes < diam.HeaderLength {
+		return nil, fmt.Errorf("peer: DecodeLimits.MaxMessageBytes %d below header length %d", cfg.DecodeLimits.MaxMessageBytes, diam.HeaderLength)
 	}
 	if cfg.Timers.Request <= 0 {
 		cfg.Timers.Request = 30 * time.Second
@@ -277,7 +395,33 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Limits.PendingPerPeer <= 0 {
 		cfg.Limits.PendingPerPeer = 1024
 	}
-	m := &Manager{handlerMux: diam.NewServeMux(), cfg: cfg, dynamicRoutes: make(map[routeKey][]dynamicRoute), peers: make(map[string]*actor), sessions: make(map[diam.Conn]*session), retiredSessions: make(map[diam.Conn]*session), done: make(chan struct{}), closed: make(chan struct{}), callbackQ: make(chan PeerEvent, cfg.Limits.Events), pending: make(map[*session]map[uint32]*pendingRequest), controls: make(map[*session]map[uint32]struct{}), localApps: make(map[uint32]struct{})}
+	m := &Manager{handlerMux: diam.NewServeMux(), cfg: cfg, dynamicRoutes: make(map[routeKey][]dynamicRoute), peers: make(map[string]*actor), sessions: make(map[diam.Conn]*session), retiredSessions: make(map[diam.Conn]*session), done: make(chan struct{}), closed: make(chan struct{}), callbackQ: make(chan PeerEvent, cfg.Limits.ObserverQueue), pending: make(map[*session]map[uint32]*pendingRequest), controls: make(map[*session]map[uint32]struct{}), localApps: make(map[uint32]struct{})}
+	if cfg.EndToEnd != nil {
+		m.endToEndSem = make(chan struct{}, max(cfg.Limits.Events, 64))
+	}
+	// Pin the dictionary snapshot and local application table from one atomic
+	// snapshot so advertised CER/CEA capabilities, wire decoding, and routing
+	// eligibility cannot diverge if the dictionary parser is mutated later.
+	dictionary := m.dictionary()
+	m.dictSnapshot = dictionary.Snapshot()
+	m.DictionarySnapshot = transport.DictionarySnapshot(func() *dict.Snapshot { return m.dictSnapshot })
+	apps := m.dictSnapshot.Apps()
+	m.localBaseApps = make([]base.LocalApplication, 0, len(apps))
+	for _, app := range apps {
+		if app.ID == 0 {
+			continue
+		}
+		vendors := make([]uint32, 0, len(app.Vendor))
+		for _, v := range app.Vendor {
+			vendors = append(vendors, v.ID)
+		}
+		m.localBaseApps = append(m.localBaseApps, base.LocalApplication{
+			ID:               app.ID,
+			AppType:          app.Type,
+			Vendor:           app.ApplicationVendor(),
+			SupportedVendors: vendors,
+		})
+	}
 	localCapabilities := m.baseSettings(nil)
 	for _, id := range base.AdvertisedApplicationIDs(localCapabilities) {
 		m.localApps[id] = struct{}{}
@@ -288,6 +432,180 @@ func New(cfg Config) (*Manager, error) {
 	m.routes.Store(&routeTable{entries: make(map[routeKey][]string)})
 	go m.deliverEvents()
 	return m, nil
+}
+
+func cloneSCTPConfig(cfg *diam.SCTPConfig) *diam.SCTPConfig {
+	if cfg == nil {
+		return nil
+	}
+	cp := *cfg
+	if cfg.NoDelay != nil {
+		v := *cfg.NoDelay
+		cp.NoDelay = &v
+	}
+	if cfg.DelayedSACK != nil {
+		v := *cfg.DelayedSACK
+		cp.DelayedSACK = &v
+	}
+	if cfg.ReadBuffer != nil {
+		v := *cfg.ReadBuffer
+		cp.ReadBuffer = &v
+	}
+	if cfg.WriteBuffer != nil {
+		v := *cfg.WriteBuffer
+		cp.WriteBuffer = &v
+	}
+	if cfg.PartialReliability != nil {
+		v := *cfg.PartialReliability
+		cp.PartialReliability = &v
+	}
+	return &cp
+}
+
+func (m *Manager) watchdogFloor() time.Duration {
+	if m.cfg.watchdogTiming != nil {
+		return m.cfg.watchdogTiming.floor
+	}
+	return watchdog.MinimumTw
+}
+
+func (m *Manager) ingressQueueCap() int {
+	if m.cfg.Limits.IngressQueue > 0 {
+		return m.cfg.Limits.IngressQueue
+	}
+	if m.cfg.Limits.Events > 0 {
+		return m.cfg.Limits.Events
+	}
+	return 64
+}
+
+func (m *Manager) writeQueueCap() int {
+	if m.cfg.Limits.WriteQueue > 0 {
+		return m.cfg.Limits.WriteQueue
+	}
+	if m.cfg.Limits.Events > 0 {
+		return m.cfg.Limits.Events
+	}
+	return 64
+}
+
+func (m *Manager) applicationQueueCap() int {
+	if m.cfg.Limits.ApplicationQueue > 0 {
+		return m.cfg.Limits.ApplicationQueue
+	}
+	return max(m.handlersPerConnection()*4, 64)
+}
+
+func (m *Manager) handlersPerConnection() int {
+	if m.cfg.Limits.HandlersPerConnection > 0 {
+		return m.cfg.Limits.HandlersPerConnection
+	}
+	return 64
+}
+
+func (m *Manager) nextEndToEndID(ctx context.Context, timeout time.Duration, stopCh, actorStop <-chan struct{}) (uint32, error) {
+	if m.cfg.EndToEnd == nil {
+		return m.endToEnd.allocate(), nil
+	}
+	return m.callEndToEnd(ctx, timeout, stopCh, actorStop, m.cfg.EndToEnd)
+}
+
+// callEndToEnd isolates a custom End-to-End generator so a panic,
+// runtime.Goexit, or blocking call cannot strand a protocol actor, synchronous
+// Send caller, or leak unbounded goroutines.
+func (m *Manager) callEndToEnd(ctx context.Context, timeout time.Duration, stopCh, actorStop <-chan struct{}, fn func() (uint32, error)) (uint32, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	if m.endToEndSem != nil {
+		select {
+		case m.endToEndSem <- struct{}{}:
+		case <-ctx.Done():
+			return 0, fmt.Errorf("peer: End-to-End generator: %w", ctx.Err())
+		case <-m.done:
+			return 0, fmt.Errorf("peer: End-to-End generator: %w", ErrFailover)
+		case <-stopCh:
+			return 0, fmt.Errorf("peer: End-to-End generator: %w", net.ErrClosed)
+		case <-actorStop:
+			return 0, fmt.Errorf("peer: End-to-End generator: %w", net.ErrClosed)
+		}
+	}
+	type result struct {
+		id  uint32
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		if m.endToEndSem != nil {
+			defer func() { <-m.endToEndSem }()
+		}
+		var (
+			id        uint32
+			err       error
+			completed bool
+		)
+		defer func() {
+			if r := recover(); r != nil {
+				ch <- result{err: fmt.Errorf("peer: End-to-End generator panicked: %v", r)}
+				return
+			}
+			if !completed {
+				ch <- result{err: errors.New("peer: End-to-End generator exited abnormally")}
+			}
+		}()
+		id, err = fn()
+		completed = true
+		ch <- result{id: id, err: err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return 0, fmt.Errorf("peer: End-to-End generator: %w", r.err)
+		}
+		return r.id, nil
+	case <-ctx.Done():
+		return 0, fmt.Errorf("peer: End-to-End generator: %w", ctx.Err())
+	case <-m.done:
+		return 0, fmt.Errorf("peer: End-to-End generator: %w", ErrFailover)
+	case <-stopCh:
+		return 0, fmt.Errorf("peer: End-to-End generator: %w", net.ErrClosed)
+	case <-actorStop:
+		return 0, fmt.Errorf("peer: End-to-End generator: %w", net.ErrClosed)
+	}
+}
+
+func (m *Manager) validatePeerOverrides(cfg PeerConfig) (PeerConfig, error) {
+	if cfg.ConnectTimeout < 0 {
+		return PeerConfig{}, errors.New("peer: ConnectTimeout must be non-negative")
+	}
+	if cfg.CERTimeout < 0 {
+		return PeerConfig{}, errors.New("peer: CERTimeout must be non-negative")
+	}
+	if cfg.ClosingTimeout < 0 {
+		return PeerConfig{}, errors.New("peer: ClosingTimeout must be non-negative")
+	}
+	if cfg.Watchdog != nil {
+		wd := *cfg.Watchdog
+		if wd.Interval < 0 {
+			return PeerConfig{}, errors.New("peer: Watchdog.Interval must be non-negative")
+		}
+		if wd.Interval > 0 {
+			floor := m.watchdogFloor()
+			if wd.Interval < floor {
+				return PeerConfig{}, fmt.Errorf("peer: Watchdog.Interval %s below RFC 3539 §3.4.1 minimum %s", wd.Interval, floor)
+			}
+		}
+		if wd.Stream > math.MaxUint16 {
+			return PeerConfig{}, fmt.Errorf("peer: Watchdog.Stream %d exceeds uint16 range: %w", wd.Stream, diam.ErrInvalidStream)
+		}
+		cfg.Watchdog = &wd
+	}
+	return cfg, nil
 }
 
 func identity(s datatype.DiameterIdentity) string {
@@ -307,8 +625,20 @@ func (m *Manager) AddPeer(cfg PeerConfig) error {
 	if len(cfg.Host) == 0 {
 		return errors.New("peer: empty peer Host")
 	}
-	copyCfg := PeerConfig{Host: cfg.Host, Endpoints: make([]Endpoint, len(cfg.Endpoints)), NoAutoReconnect: cfg.NoAutoReconnect}
-	for i, e := range cfg.Endpoints {
+	validated, err := m.validatePeerOverrides(cfg)
+	if err != nil {
+		return err
+	}
+	copyCfg := PeerConfig{
+		Host:            validated.Host,
+		Endpoints:       make([]Endpoint, len(validated.Endpoints)),
+		NoAutoReconnect: validated.NoAutoReconnect,
+		Watchdog:        validated.Watchdog,
+		ConnectTimeout:  validated.ConnectTimeout,
+		CERTimeout:      validated.CERTimeout,
+		ClosingTimeout:  validated.ClosingTimeout,
+	}
+	for i, e := range validated.Endpoints {
 		if e.Address == "" {
 			return fmt.Errorf("peer: empty endpoint address for %s", cfg.Host)
 		}
@@ -378,8 +708,8 @@ func (m *Manager) BindServer(s *diam.Server) error {
 	if err := s.ConfigureHandlerBeforeServe(m, nil, m.shutdownConnection); err != nil {
 		return err
 	}
-	if s.WriteTimeout <= 0 || s.WriteTimeout > m.cfg.Timers.Closing {
-		s.WriteTimeout = m.cfg.Timers.Closing
+	if s.WriteTimeout <= 0 || s.WriteTimeout > m.cfg.Timers.Write {
+		s.WriteTimeout = m.cfg.Timers.Write
 	}
 	m.server = s
 	return nil
@@ -410,21 +740,101 @@ func (m *Manager) Start(ctx context.Context) error {
 }
 func (m *Manager) Peers() []PeerSnapshot {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	out := make([]PeerSnapshot, 0, len(m.peers))
 	for _, a := range m.peers {
 		out = append(out, a.snapshot())
 	}
+	m.mu.RUnlock()
 	// A stable order keeps health and test snapshots deterministic.
-	sortSnapshots(out)
+	slices.SortFunc(out, func(a, b PeerSnapshot) int {
+		return compareIdentity(a.Host, b.Host)
+	})
 	return out
 }
-func sortSnapshots(p []PeerSnapshot) {
-	for i := 1; i < len(p); i++ {
-		for j := i; j > 0 && identity(p[j].Host) < identity(p[j-1].Host); j-- {
-			p[j], p[j-1] = p[j-1], p[j]
-		}
+
+func (m *Manager) isDraining() bool { return m.draining.Load() }
+
+func (m *Manager) tryAdmitAppWork(counter *atomic.Int64) bool {
+	if m.draining.Load() || m.isClosing() {
+		return false
 	}
+	m.drainMu.RLock()
+	if m.draining.Load() || m.isClosing() {
+		m.drainMu.RUnlock()
+		return false
+	}
+	counter.Add(1)
+	m.drainMu.RUnlock()
+	return true
+}
+
+func (m *Manager) finishAppWork(counter *atomic.Int64) {
+	counter.Add(-1)
+	if !m.draining.Load() {
+		return
+	}
+	if m.activeSends.Load() == 0 && m.activeHandlers.Load() == 0 {
+		m.signalDrainedIfIdle()
+	}
+}
+
+func (m *Manager) signalDrainedIfIdle() {
+	m.drainMu.Lock()
+	if m.drained != nil && !m.drainedClosed && (m.activeSends.Load() == 0 && m.activeHandlers.Load() == 0 || m.isClosing()) {
+		m.drainedClosed = true
+		close(m.drained)
+	}
+	m.drainMu.Unlock()
+}
+
+// Drain stops admitting new outbound Send calls (which fail with ErrDraining)
+// and rejects newly arriving inbound application requests with an RFC 6733
+// §§6.5, 7.1.3/7.1.5 overload answer (3004 when top-level Destination-Host is
+// present, 5012 otherwise), while allowing matched answers to in-flight Sends,
+// running application handlers, watchdogs, and disconnect exchanges to finish.
+// Drain returns once all admitted application work has finished, the Manager
+// has closed, or ctx expires.
+func (m *Manager) Drain(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("peer: nil context")
+	}
+	m.drainMu.Lock()
+	m.draining.Store(true)
+	if m.activeSends.Load() == 0 && m.activeHandlers.Load() == 0 {
+		m.drainMu.Unlock()
+		return nil
+	}
+	if m.drained == nil {
+		m.drained = make(chan struct{})
+	}
+	ch := m.drained
+	m.drainMu.Unlock()
+	select {
+	case <-ch:
+		return nil
+	case <-m.closed:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Shutdown drains in-flight outbound Send calls and admitted inbound request
+// handlers before disconnecting peers with DPR and closing the Manager.
+// It validates cause before changing Manager state. If ctx expires during
+// Drain, Shutdown still initiates forceful peer closure before returning ctx.Err().
+func (m *Manager) Shutdown(ctx context.Context, cause sm.DisconnectCause) error {
+	if ctx == nil {
+		return errors.New("peer: nil context")
+	}
+	if cause > sm.DisconnectDoNotWantToTalkToYou {
+		return fmt.Errorf("invalid Disconnect-Cause %d", cause)
+	}
+	if err := m.Drain(ctx); err != nil {
+		_ = m.Close(ctx, cause)
+		return err
+	}
+	return m.Close(ctx, cause)
 }
 
 // Close disconnects every peer and waits for shutdown, including running request
@@ -434,6 +844,9 @@ func sortSnapshots(p []PeerSnapshot) {
 // A cause outside the values defined by RFC 6733 §5.4.3 returns an
 // "invalid Disconnect-Cause" error before changing shutdown or peer state.
 func (m *Manager) Close(ctx context.Context, cause sm.DisconnectCause) error {
+	if ctx == nil {
+		return errors.New("peer: nil context")
+	}
 	if cause > sm.DisconnectDoNotWantToTalkToYou {
 		return fmt.Errorf("invalid Disconnect-Cause %d", cause)
 	}
@@ -448,13 +861,14 @@ func (m *Manager) Close(ctx context.Context, cause sm.DisconnectCause) error {
 		}
 	}
 	m.closing = true
-	actors := make([]*actor, 0, len(m.peers))
+	actors := make([]*actor, 0, len(m.peers)+len(m.retiredActors))
+	actors = append(actors, m.retiredActors...)
 	for _, a := range m.peers {
 		actors = append(actors, a)
 	}
 	m.mu.Unlock()
 	for _, a := range actors {
-		a.post(event{kind: stop, cause: cause})
+		a.requestStop(cause)
 	}
 	finished := make(chan struct{})
 	go func() {
@@ -462,9 +876,11 @@ func (m *Manager) Close(ctx context.Context, cause sm.DisconnectCause) error {
 			<-a.done
 		}
 		m.closeSessions()
+		m.failoverAllPending()
 		close(m.done)
 		m.wg.Wait()
 		close(m.closed)
+		m.signalDrainedIfIdle()
 		close(finished)
 	}()
 	select {
@@ -497,7 +913,23 @@ func (m *Manager) hasStarted() bool {
 	defer m.mu.RUnlock()
 	return m.started
 }
+
+// tryAddWork acquires a Manager.wg count behind m.mu/m.closing so asynchronous
+// workers started outside existing tracked workers cannot race Manager.Close's
+// WaitGroup.Wait.
+func (m *Manager) tryAddWork() bool {
+	m.mu.RLock()
+	if m.closing {
+		m.mu.RUnlock()
+		return false
+	}
+	m.wg.Add(1)
+	m.mu.RUnlock()
+	return true
+}
+
 func (m *Manager) closeSessions() {
+	forced := m.forced.Load()
 	m.mu.RLock()
 	ss := make([]*session, 0, len(m.sessions))
 	for _, s := range m.sessions {
@@ -505,13 +937,33 @@ func (m *Manager) closeSessions() {
 	}
 	m.mu.RUnlock()
 	for _, s := range ss {
-		s.close()
+		if forced || m.forced.Load() {
+			s.forceCloseAsync()
+		} else {
+			s.close()
+		}
 	}
 }
 func (m *Manager) forceClose() {
-	m.closeSessions()
+	m.forced.Store(true)
 	for _, a := range m.allActors() {
-		a.post(event{kind: timeout})
+		a.requestForceClose()
+	}
+	m.mu.RLock()
+	ss := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		ss = append(ss, s)
+	}
+	m.mu.RUnlock()
+	// Seal all session state and settle pending requests synchronously without
+	// blocking on potentially slow physical transport Close calls or configured
+	// slog.Handlers, then abort every transport asynchronously.
+	for _, s := range ss {
+		s.sealClose(true, true)
+	}
+	m.failoverAllPending()
+	for _, s := range ss {
+		go s.closeTransport(true)
 	}
 }
 func (m *Manager) report(s *session, msg *diam.Message, err error) {
@@ -643,9 +1095,10 @@ func (m *Manager) shutdownConnection(ctx context.Context, c diam.Conn) {
 	}
 	a, _ := s.binding()
 	if a == nil {
+		s.close()
 		return
 	}
-	a.post(event{kind: stop, cause: sm.DisconnectRebooting})
+	a.requestStopSession(s)
 	select {
 	case <-s.closed:
 	case <-ctx.Done():
@@ -677,6 +1130,8 @@ func (m *Manager) ServeDIAM(c diam.Conn, msg *diam.Message) {
 	d.deliver(m)
 	if d.request {
 		s.dispatchRequest(msg)
+	} else if d.drainReject {
+		s.enqueueOverloadRejection(msg)
 	}
 }
 func (m *Manager) processDIAM(s *session, msg *diam.Message, delivery ...*protocolDelivery) {
@@ -705,7 +1160,7 @@ func (m *Manager) processDIAMAt(s *session, msg *diam.Message, receivedAt time.T
 }
 
 func (m *Manager) baseSettings(c diam.Conn) base.Settings {
-	cfg := base.Settings{OriginHost: m.cfg.Settings.OriginHost, OriginRealm: m.cfg.Settings.OriginRealm, VendorID: m.cfg.Settings.VendorID, ProductName: m.cfg.Settings.ProductName, OriginStateID: m.cfg.Settings.OriginStateID, FirmwareRevision: m.cfg.Settings.FirmwareRevision, HostIPAddresses: base.CloneAddresses(m.cfg.Settings.HostIPAddresses), SupportedVendorID: m.cfg.Settings.SupportedVendorID, AuthApplicationID: m.cfg.Settings.AuthApplicationID, AcctApplicationID: m.cfg.Settings.AcctApplicationID, VendorSpecificApplicationID: m.cfg.Settings.VendorSpecificApplicationID}
+	cfg := base.Settings{OriginHost: m.cfg.Settings.OriginHost, OriginRealm: m.cfg.Settings.OriginRealm, VendorID: m.cfg.Settings.VendorID, ProductName: m.cfg.Settings.ProductName, OriginStateID: m.cfg.Settings.OriginStateID, FirmwareRevision: m.cfg.Settings.FirmwareRevision, HostIPAddresses: base.CloneAddresses(m.cfg.Settings.HostIPAddresses), SupportedVendorID: base.CloneAVPs(m.cfg.Settings.SupportedVendorID), AuthApplicationID: base.CloneAVPs(m.cfg.Settings.AuthApplicationID), AcctApplicationID: base.CloneAVPs(m.cfg.Settings.AcctApplicationID), VendorSpecificApplicationID: base.CloneAVPs(m.cfg.Settings.VendorSpecificApplicationID)}
 	// RFC 6733 §5.3.5: only advertise actual possible source addresses.
 	// Custom transports can supply their addresses through Settings instead.
 	if len(cfg.HostIPAddresses) == 0 && c != nil {
@@ -733,12 +1188,13 @@ func (m *Manager) baseSettings(c diam.Conn) base.Settings {
 			return nil, errors.New("peer: no usable local Host-IP-Address; configure Settings.HostIPAddresses explicitly for custom transports")
 		}
 	}
-	dictionary := m.cfg.Settings.Dict
-	if dictionary == nil {
-		dictionary = dict.Default
-	}
-	for _, app := range sm.PrepareSupportedApps(dictionary) {
-		cfg.Applications = append(cfg.Applications, base.LocalApplication{ID: app.ID, AppType: app.AppType, Vendor: app.Vendor, SupportedVendors: app.SupportedVendors})
+	if m.localBaseApps != nil {
+		cfg.Applications = append(cfg.Applications, m.localBaseApps...)
+	} else {
+		dictionary := m.dictionary()
+		for _, app := range sm.PrepareSupportedApps(dictionary) {
+			cfg.Applications = append(cfg.Applications, base.LocalApplication{ID: app.ID, AppType: app.AppType, Vendor: app.Vendor, SupportedVendors: app.SupportedVendors})
+		}
 	}
 	return cfg
 }

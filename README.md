@@ -705,7 +705,9 @@ RFC 6733 grammar validation.
 After peer FIN, `DispatchDone` waits for in-flight concurrent handlers; until
 they finish, the watchdog may run and report events for that departing peer.
 The state machine does not reconnect; `peer.Manager` manages peer reconnection
-and has its own watchdog configuration (`Timers.TwInit`, `OnPeerEvent`).
+and has its own watchdog configuration (`Timers.TwInit`, `PeerConfig.Watchdog`,
+and `OnPeerEvent`), including per-peer watchdog intervals and SCTP outbound
+streams validated against negotiated SCTP stream counts before opening.
 `Server.WriteTimeout` (and optional `WatchdogConfig.WriteTimeout`) bounds socket
 writes, including DWR; it does not bound callbacks or custom `Conn` wrappers. A
 blocked DWR write delays that probe's publication without holding the observer
@@ -860,42 +862,76 @@ finds, except that:
 - writing a request fails with `peer.ErrInvalidRequest` and writes nothing; use
   `Manager.Send`;
 - writing after a discovered peer's lease expires fails with `peer.ErrLeaseExpired`;
-- a failed write closes the connection, unless it is already closed or retired;
+- a connection-fatal write failure closes the connection (unless already closed or
+  retired), while message-local `*diam.WriteError{Delivery: diam.NotSent}` rejections
+  (such as `EMSGSIZE`, `diam.ErrInvalidStream`, or caller cancellation with zero
+  bytes handed to the transport) leave a healthy connection open;
 - `Close` ends the session at once and fails its pending requests over.
 
 An answer from a replaced connection generation fails with
 `diam.ErrConnectionRetired`, so it cannot reach a renewed connection.
 
-### Handler concurrency
+### Handler concurrency and backpressure
 
-Handlers run on Manager's goroutines, whatever `Server.MaxConcurrentHandlers` is.
-`Limits.HandlersPerConnection` (default 64) bounds how many run at once on one
-connection. A request beyond the bound waits for a handler to return:
+Handlers run on Manager's per-connection bounded application executor,
+independently of protocol reads and whatever `Server.MaxConcurrentHandlers` is
+(dialed connections can also configure `Limits.MaxConcurrentHandlers`).
+`Limits.HandlersPerConnection` (default 64) bounds how many application request
+handlers run concurrently on one connection, and `Limits.ApplicationQueue`
+(default `max(HandlersPerConnection*4, 64)`) bounds queued waiting requests:
 
-- With sequential dispatch (every dialed connection, and accepted ones with
-  `Server.MaxConcurrentHandlers == 0`), reading stops at once.
-- With `Server.MaxConcurrentHandlers` = N > 0, each waiting request holds one Server
-  callback and reading stops when all N are held. Until then later messages are
-  still processed, including DWR, DWA and answers to `Manager.Send`.
-- With N < 0, any number of requests can wait, as the Server documents.
+- Protocol control frames (`CER`/`CEA`, `DWR`/`DWA`, `DPR`/`DPA`) and matched
+  answers to `Manager.Send` keep progressing even while all application handlers
+  are saturated, so a handler calling `Manager.Send` on the same connection does
+  not deadlock against its own answer.
+- Requests arriving when both `HandlersPerConnection` and `ApplicationQueue` are
+  full receive a best-effort non-blocking overload answer: `3004 DIAMETER_TOO_BUSY`
+  (E-bit set) when top-level `Destination-Host` is present ([RFC 6733 §7.1.3](https://www.rfc-editor.org/rfc/rfc6733.html#section-7.1.3)),
+  or `5012 DIAMETER_UNABLE_TO_COMPLY` (E-bit clear) otherwise. An overload answer
+  is dropped with a `Warn` record if the bounded overload writer queue is itself
+  saturated or if a dictionary-defined command's answer grammar cannot produce a
+  valid error answer (minimal grammar-free `5012` fallback applies only to custom
+  commands absent from the dictionary).
+- Queued requests are dropped with one Warn record if the connection closes
+  explicitly; peer half-close (`CloseWrite`/FIN) lets already-queued requests
+  finish before the session closes.
 
-While reading is stopped, Manager sees no DWA, answer or peer FIN. Choose
-`Timers.TwInit` to tolerate handler latency: the watchdog closes a connection that
-stays saturated. A handler waiting on `Manager.Send` for an answer on that connection
-can stall until `Timers.Request` or the watchdog ends it. A waiting request is dropped
-with one Warn record if its connection closes first.
+Independent queue and timer controls are exposed on `peer.Config` and
+`peer.PeerConfig`: `Timers.Write` (defaulting to `Timers.Closing`),
+`Limits.IngressQueue`, `Limits.WriteQueue` (reserving headroom for control
+frames; local write-queue saturation returns `peer.ErrQueueFull` and fails over
+unsent requests with `T=0` without closing healthy sessions),
+`Limits.ApplicationQueue`, `Limits.ObserverQueue`, `Config.SCTPConfig`,
+`Config.SCTPWriteTimeoutPolicy`, `Config.DecodeLimits`, and per-peer
+`PeerConfig.Watchdog`, `ConnectTimeout`, `CERTimeout`, and `ClosingTimeout`.
+Responder peers defer `R-Open`/eligibility publication until `CEA` physically
+finishes writing, holding any pipelined pre-CEA messages up to `IngressQueue`
+and replaying them in arrival order once `CEA` completes. Multi-endpoint peers
+assign each endpoint its own connect budget and rotate across both transport
+and pre-open `CER`/`CEA` failures.
 
-### Handlers and disconnection
+### Handlers, draining, and disconnection
 
 A DPR received while a handler is running gets DPA 5012, as described under
 [Closing](#closing). A running handler can still answer during Closing while the
 transport is open.
-`Manager.Close` sends DPR at once and waits for running handlers, bounded by its
-context; a handler must not call it synchronously. An answer written after the session
-closes fails.
+
+- `Manager.Drain(ctx)` enters a protocol-aware draining phase: new `Manager.Send`
+  calls fail immediately with `peer.ErrDraining`, new inbound application requests
+  receive best-effort overload rejections (`3004`/`5012`, subject to the bounded
+  overload writer queue and answer-grammar rules above), and matched answers,
+  running handlers, and watchdogs continue until all admitted application work
+  finishes or `ctx` expires.
+- `Manager.Shutdown(ctx, cause)` validates `cause`, drains in-flight application
+  work with `Drain`, and then disconnects every peer with `DPR`.
+- `Manager.Close(ctx, cause)` sends `DPR` immediately via a non-blocking shutdown
+  channel (unblockable even when actor event queues are full) and waits for
+  running handlers, bounded by `ctx`; a handler must not call `Close` or
+  `Shutdown` synchronously. An answer written after the session closes fails.
 
 A handler panic produces one Error record with its stack and leaves the connection
-open. The request gets no answer.
+open. The request gets no answer. If a handler exits via `runtime.Goexit`, the
+executor releases its slot and spawns a replacement worker for any queued work.
 
 ## DNS peer discovery
 

@@ -53,6 +53,24 @@ func (c *Core) activate(es []Effect, in Input) []Effect {
 		c.cfg.Watchdog = in.Watchdog
 		c.cfg.WatchdogInterval = in.WatchdogInterval
 	}
+	handshakeTimeoutChanged := false
+	if in.SetHandshakeTimeout {
+		if in.HandshakeTimeout < 0 {
+			in.Message = cerMsg
+			in.Err = errors.New("protocol: negative handshake timeout")
+			return c.fail(es, in, diam.ProtocolCERRejected, diam.UnableToComply)
+		}
+		handshakeTimeoutChanged = in.HandshakeTimeout != c.cfg.HandshakeTimeout
+		c.cfg.HandshakeTimeout = in.HandshakeTimeout
+	}
+	if in.SetClosingTimeout {
+		if in.ClosingTimeout < 0 {
+			in.Message = cerMsg
+			in.Err = errors.New("protocol: negative closing timeout")
+			return c.fail(es, in, diam.ProtocolCERRejected, diam.UnableToComply)
+		}
+		c.cfg.ClosingTimeout = in.ClosingTimeout
+	}
 	if in.Recovery {
 		c.wd.State = watchdog.Down
 	}
@@ -63,10 +81,10 @@ func (c *Core) activate(es []Effect, in Input) []Effect {
 		return c.fail(es, in, diam.ProtocolReplyFailure, diam.Success)
 	}
 	c.handshakePending = true
-	if c.cfg.QueueWrites {
-		// Queued frontends (such as peer.Manager) commit Open/Publish ahead of
-		// asynchronous queue delivery; synchronous (!QueueWrites) frontends
-		// use SendingCEA below so Publish waits for physical CEA completion.
+	if c.cfg.QueueWrites && !c.cfg.PublishOnWriteComplete {
+		// Queued frontends without staged publication commit Open/Publish ahead
+		// of asynchronous queue delivery; synchronous and staged-publication
+		// frontends use SendingCEA below so Publish waits for physical CEA completion.
 		c.phase = Open
 		c.admission = c.token()
 		es = c.stop(es, HandshakeTimer)
@@ -78,6 +96,15 @@ func (c *Core) activate(es []Effect, in Input) []Effect {
 		return c.send(es, answer, nil, true, false, true, nil, cerMsg)
 	}
 	c.phase = SendingCEA
+	// Ensure SendingCEA has an active handshake bound even if an earlier
+	// election stopped HandshakeTimer under CandidateDeadlineOwnedByPeer, and
+	// re-arm when Activate changes HandshakeTimeout to a peer-specific value.
+	if handshakeTimeoutChanged {
+		es = c.stop(es, HandshakeTimer)
+	}
+	if c.timers[HandshakeTimer].Token == 0 && c.cfg.HandshakeTimeout > 0 {
+		es = c.arm(es, HandshakeTimer, in.At, c.cfg.HandshakeTimeout)
+	}
 	return c.send(es, answer, nil, true, false, true, nil, cerMsg)
 }
 func (c *Core) handshakeReady() Effect {

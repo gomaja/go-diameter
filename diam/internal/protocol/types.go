@@ -78,6 +78,13 @@ type Config struct {
 	// QueueWrites selects Manager's queue-acceptance boundary; StateMachine and
 	// Client report completed native writes. Later failures still terminate.
 	QueueWrites bool
+	// PublishOnWriteComplete decouples observational ProtocolReplyQueued
+	// reporting (still emitted on QueueStage when QueueWrites is true) from
+	// protocol publication milestones: responder CEA stays in SendingCEA until
+	// WrittenStage completes (deferring Publish and HandshakeReady), and
+	// control timers (DWR watchdogPublished and CER RetryTimer) wait for
+	// WrittenStage while preserving early DWA/CEA settlement.
+	PublishOnWriteComplete bool
 	// Hooks selects StateMachine/Client continuations. The adapter invokes each
 	// hook outside serialization; Core validates its result before proceeding.
 	Hooks                                         bool
@@ -201,6 +208,14 @@ type Input struct {
 	SetWatchdog      bool
 	Watchdog         bool
 	WatchdogInterval time.Duration
+	// SetHandshakeTimeout overrides Config.HandshakeTimeout for this connection
+	// generation during Activate (so per-peer CERTimeout governs SendingCEA).
+	SetHandshakeTimeout bool
+	HandshakeTimeout    time.Duration
+	// SetClosingTimeout overrides Config.ClosingTimeout for this connection
+	// generation during Activate (for per-peer responder disconnect timers).
+	SetClosingTimeout bool
+	ClosingTimeout    time.Duration
 	// Resolved outside the core mutex before the first CER is built.
 	RefreshLocalAddresses        bool
 	LocalAddresses               []datatype.Address

@@ -244,6 +244,10 @@ type conn struct {
 	deferWriteClose   int
 	writeClosePending bool
 	writeAbortPending bool
+
+	// Single-goroutine reader cache for handler-pinned immutable dictionary snapshots.
+	pinnedSnapshotChecked bool
+	pinnedSnapshot        *dict.Snapshot
 }
 
 func (c *conn) closeNotify() <-chan struct{} {
@@ -355,14 +359,29 @@ func (c *conn) readMessage() (m *Message, err error) {
 			return nil, err
 		}
 	}
+	snap := c.decodeSnapshot()
 	if msc, isMulti := c.rwc.(MultistreamConn); isMulti {
 		// If it's a multi-stream association - reset the stream to "undefined" prior to reading next message
 		msc.ResetCurrentStream()
-		m, err = ReadMessageWithLimits(msc, c.dictionary(), c.server.DecodeLimits) // MultistreamConn has its own buffering
+		m, err = ReadMessageWithSnapshot(msc, c.dictionary(), snap, c.server.DecodeLimits) // MultistreamConn has its own buffering
 	} else {
-		m, err = ReadMessageWithLimits(c.buf.Reader, c.dictionary(), c.server.DecodeLimits)
+		m, err = ReadMessageWithSnapshot(c.buf.Reader, c.dictionary(), snap, c.server.DecodeLimits)
 	}
 	return m, err
+}
+
+func (c *conn) decodeSnapshot() *dict.Snapshot {
+	if !c.pinnedSnapshotChecked {
+		c.pinnedSnapshotChecked = true
+		if c.server != nil {
+			if c.server.pinnedDictSnapshot != nil {
+				c.pinnedSnapshot = c.server.pinnedDictSnapshot
+			} else if c.server.Handler != nil {
+				c.pinnedSnapshot = transport.PinnedDictionarySnapshot(c.server.Handler)
+			}
+		}
+	}
+	return c.pinnedSnapshot
 }
 
 // Serve a new connection.
@@ -952,6 +971,8 @@ type response struct {
 	transport.WorkTracker
 	transport.DispatchLimits
 	transport.WriteCloseDefer
+	transport.Aborter
+	transport.TransportDeadlineWriter
 	conn     *conn           // socket, reader and writer
 	xmu      sync.Mutex      // guards ctx
 	ctx      context.Context // context for this Conn
@@ -992,6 +1013,15 @@ func (w *response) OutboundStreams() uint16 {
 }
 
 func (w *response) writeContext(ctx context.Context, b []byte, stream uint, explicitStream bool) (int, error) {
+	return w.writeContextWithTimeoutDeadline(ctx, b, stream, explicitStream, time.Time{})
+}
+
+// writeContextWithTimeoutDeadline enforces caller ctx alongside both
+// Server.WriteTimeout and an optional manager-owned absolute write deadline
+// (managerDeadline). When a manager-owned or Server.WriteTimeout deadline is
+// tighter than ctx.Deadline(), fromTimeout remains true so SCTPWriteTimeoutPolicy
+// applies consistently regardless of outbound queue residence time.
+func (w *response) writeContextWithTimeoutDeadline(ctx context.Context, b []byte, stream uint, explicitStream bool, managerDeadline time.Time) (int, error) {
 	if ctx == nil {
 		return 0, &WriteError{Stage: WriteGate, Delivery: NotSent, Err: errors.New("diam: nil write context")}
 	}
@@ -1000,12 +1030,16 @@ func (w *response) writeContext(ctx context.Context, b []byte, stream uint, expl
 	if d, ok := ctx.Deadline(); ok {
 		deadline = d
 	}
+	var wtDeadline time.Time
 	if wt := w.conn.server.WriteTimeout; wt > 0 {
-		wtDeadline := time.Now().Add(wt)
-		if deadline.IsZero() || wtDeadline.Before(deadline) {
-			deadline = wtDeadline
-			fromTimeout = true
-		}
+		wtDeadline = time.Now().Add(wt)
+	}
+	if !managerDeadline.IsZero() && (wtDeadline.IsZero() || managerDeadline.Before(wtDeadline)) {
+		wtDeadline = managerDeadline
+	}
+	if !wtDeadline.IsZero() && (deadline.IsZero() || wtDeadline.Before(deadline)) {
+		deadline = wtDeadline
+		fromTimeout = true
 	}
 	ticket, err := w.lockWriteRequestContext(ctx, deadline, fromTimeout, b)
 	if err != nil {
@@ -1735,9 +1769,10 @@ type Server struct {
 	// Handler invokes message handlers; nil uses DefaultServeMux. Set it before
 	// serving or dialing starts and do not replace it while Server is in use.
 	// Each connection captures one root for dispatch and protocol notification.
-	Handler     Handler
-	Dict        *dict.Parser  // Selected parser; nil uses the shared, initially base-only dict.Default
-	ReadTimeout time.Duration // maximum duration before timing out read of the request
+	Handler            Handler
+	Dict               *dict.Parser // Selected parser; nil uses the shared, initially base-only dict.Default
+	pinnedDictSnapshot *dict.Snapshot
+	ReadTimeout        time.Duration // maximum duration before timing out read of the request
 	// WriteTimeout is the maximum duration for a complete write operation,
 	// covering both waiting on the connection's write gate and transport I/O.
 	// On byte-stream transports (TCP and TLS), a failed transport write fences
@@ -1958,6 +1993,7 @@ func (srv *Server) ConfigureHandlerBeforeServe(handler Handler, onNew func(Conn)
 	}
 	previousNew, previousShutdown := srv.OnNewConnection, srv.OnShutdownConnection
 	srv.Handler = handler
+	srv.pinnedDictSnapshot = transport.PinnedDictionarySnapshot(handler)
 	srv.OnNewConnection = func(c Conn) {
 		if previousNew != nil {
 			previousNew(c)

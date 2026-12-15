@@ -37,7 +37,7 @@ func (a *actor) watchdogInterval() time.Duration {
 	if a.m.cfg.watchdogTiming != nil {
 		jitter = a.m.cfg.watchdogTiming.jitter
 	}
-	return watchdog.Tw(a.m.cfg.Timers.TwInit, jitter, rand.Int63n)
+	return watchdog.Tw(a.watchdogTwInit(), jitter, rand.Int63n)
 }
 
 func (a *actor) stopReconnect() {

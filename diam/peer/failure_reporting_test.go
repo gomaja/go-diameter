@@ -267,15 +267,24 @@ func TestManagerSendAdmissionFailureRecord(t *testing.T) {
 		s.writes <- writeRequest{}
 	}
 	p := &pendingRequest{msg: outboundRequest("a.example.net", "example.net"), attempted: make(map[*actor]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
-	if err := m.reserveAndSend(p, a, s, false); err != nil {
-		t.Fatal(err)
+	if err := m.reserveAndSend(p, a, s, false, false); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("reserveAndSend err = %v, want ErrQueueFull", err)
+	}
+	if s.c.Closed() {
+		t.Fatal("outbound queue saturation closed healthy connection")
+	}
+	m.pendingMu.Lock()
+	pendingCount := a.pendingCount
+	m.pendingMu.Unlock()
+	if pendingCount != 0 {
+		t.Fatalf("pendingCount = %d after unsent queue rejection, want 0", pendingCount)
 	}
 	got := records.Records()
 	if len(got) != 1 {
 		t.Fatalf("records=%v", got)
 	}
 	r := got[0]
-	if r.Level != slog.LevelError || r.Message != "peer: send admission failed; closing connection" || !errors.Is(logtest.Attr(r, "error").Any().(error), errQueueFull) {
+	if r.Level != slog.LevelWarn || r.Message != "peer: outbound write queue full; failing over request" || !errors.Is(logtest.Attr(r, "error").Any().(error), ErrQueueFull) {
 		t.Fatalf("record=%v", r)
 	}
 	if logtest.Attr(r, "peer_host").String() != "a.example.net" || logtest.Attr(r, "remote_addr").String() != s.c.RemoteAddr().String() {

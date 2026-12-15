@@ -778,11 +778,16 @@ func TestManagerRenewalStaleTimerTokens(t *testing.T) {
 			t.Fatal("stale watchdog timer sent current-generation probe")
 		}
 		s.applyProtocol(protocol.Input{Kind: protocol.TimerExpired, Timer: protocol.WatchdogTimer, Token: timer.Token, At: timer.Deadline}, nil)
-		if len(s.writes) != 1 || !fixtureWatchdog(a).Pending {
-			t.Fatal("current watchdog timer did not send probe")
+		if len(s.writes) != 1 || fixtureWatchdog(a).Pending {
+			t.Fatal("current watchdog timer did not queue probe or marked Pending before write completion")
 		}
-		if w := <-s.writes; w.msg.Header.CommandCode != diam.DeviceWatchdog {
+		w := <-s.writes
+		if w.msg.Header.CommandCode != diam.DeviceWatchdog {
 			t.Fatal("current watchdog timer sent wrong command")
+		}
+		fixtureCompleteWrite(s, w)
+		if !fixtureWatchdog(a).Pending {
+			t.Fatal("completed watchdog probe did not mark Pending")
 		}
 	})
 	t.Run("reconnect", func(t *testing.T) {

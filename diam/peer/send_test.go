@@ -34,6 +34,15 @@ func (c *blockedWriteConn) Write(b []byte) (int, error) {
 }
 
 func (c *blockedWriteConn) WriteStream(b []byte, _ uint) (int, error) { return c.Write(b) }
+func (c *blockedWriteConn) WriteContext(ctx context.Context, b []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.Write(b)
+}
+func (c *blockedWriteConn) WriteStreamContext(ctx context.Context, b []byte, _ uint) (int, error) {
+	return c.WriteContext(ctx, b)
+}
 
 func outboundTestManager(t *testing.T) (*Manager, []*actor, []*session) {
 	t.Helper()
@@ -316,9 +325,28 @@ func nextWrite(t *testing.T, s *session) *diam.Message {
 	t.Helper()
 	select {
 	case w := <-s.writes:
+		if w.pending != nil {
+			s.m.pendingMu.Lock()
+			if attempt, ok := w.pending.entries[s]; ok {
+				attempt.writing = true
+				w.pending.entries[s] = attempt
+			}
+			s.m.pendingMu.Unlock()
+		}
 		return w.msg
 	case <-time.After(time.Second):
 		t.Fatal("missing outbound write")
+		return nil
+	}
+}
+
+func nextQueuedWrite(t *testing.T, s *session) *diam.Message {
+	t.Helper()
+	select {
+	case w := <-s.writes:
+		return w.msg
+	case <-time.After(time.Second):
+		t.Fatal("missing queued outbound write")
 		return nil
 	}
 }
@@ -694,6 +722,12 @@ func (c *failingWriteConn) Write([]byte) (int, error) { return 0, errors.New("wr
 func (c *failingWriteConn) WriteStream([]byte, uint) (int, error) {
 	return 0, errors.New("write failed")
 }
+func (c *failingWriteConn) WriteContext(context.Context, []byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+func (c *failingWriteConn) WriteStreamContext(context.Context, []byte, uint) (int, error) {
+	return 0, errors.New("write failed")
+}
 
 func TestWriteErrorRetiresConnectionAndFailsOver(t *testing.T) {
 	m, actors, sessions := outboundTestManager(t)
@@ -849,11 +883,14 @@ func TestManagerClosingUnsentReservationFailsOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := sendAsync(m, context.Background(), outboundRequest("", "example.net"))
-	unsent := nextWrite(t, sessions[0])
+	unsent := nextQueuedWrite(t, sessions[0])
 	actors[0].stop(sm.DisconnectRebooting)
 	alternate := nextWrite(t, sessions[1])
-	if alternate.Header.EndToEndID != unsent.Header.EndToEndID || alternate.Header.HopByHopID == unsent.Header.HopByHopID || alternate.Header.CommandFlags&diam.RetransmittedFlag == 0 {
-		t.Fatalf("unsent failover changed retry semantics: %+v", alternate.Header)
+	// RFC 6733 §3: an unsent reservation removed at Closing was never
+	// transmitted on the original peer, so its first transmission on the
+	// alternate keeps End-to-End ID and new Hop-by-Hop ID with T clear.
+	if alternate.Header.EndToEndID != unsent.Header.EndToEndID || alternate.Header.HopByHopID == unsent.Header.HopByHopID || alternate.Header.CommandFlags&diam.RetransmittedFlag != 0 {
+		t.Fatalf("unsent failover changed first-transmission semantics: %+v", alternate.Header)
 	}
 	m.pendingMu.Lock()
 	remaining := len(m.pending[sessions[0]])
@@ -882,6 +919,19 @@ type closingRejectedWriteConn struct {
 	applications     atomic.Int32
 }
 
+func (c *closingRejectedWriteConn) Write(b []byte) (int, error) { return c.WriteStream(b, 0) }
+func (c *closingRejectedWriteConn) WriteContext(ctx context.Context, b []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.WriteStream(b, 0)
+}
+func (c *closingRejectedWriteConn) WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.WriteStream(b, stream)
+}
 func (c *closingRejectedWriteConn) WriteStream(b []byte, _ uint) (int, error) {
 	var header diam.Header
 	if err := header.DecodeFromBytes(b); err != nil {
