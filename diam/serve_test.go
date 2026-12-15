@@ -113,12 +113,8 @@ func TestDialTLSRejectsUntrustedCertificateByDefault(t *testing.T) {
 	defer srv.Close()
 
 	cli, err := diam.DialTLS(srv.Addr, certFile, keyFile, diam.NewServeMux(), nil)
-	if err != nil {
-		t.Fatalf("DialTLS returned connection setup error before TLS verification: %v", err)
-	}
-	defer cli.Close()
-
-	if _, err := sendCER(cli); err == nil {
+	if err == nil {
+		cli.Close()
 		t.Fatal("DialTLS with default TLS config accepted an untrusted server certificate")
 	}
 }

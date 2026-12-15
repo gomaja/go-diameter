@@ -216,9 +216,13 @@ type expiryConn struct {
 
 type unadmittedConn struct{ diam.Conn }
 
-func (c unadmittedConn) Unwrap() diam.Conn                     { return c.Conn }
-func (c unadmittedConn) Write([]byte) (int, error)             { return 0, ErrUnauthorized }
-func (c unadmittedConn) WriteStream([]byte, uint) (int, error) { return 0, ErrUnauthorized }
+func (c unadmittedConn) Unwrap() diam.Conn                                 { return c.Conn }
+func (c unadmittedConn) Write([]byte) (int, error)                         { return 0, ErrUnauthorized }
+func (c unadmittedConn) WriteStream([]byte, uint) (int, error)             { return 0, ErrUnauthorized }
+func (c unadmittedConn) WriteContext(context.Context, []byte) (int, error) { return 0, ErrUnauthorized }
+func (c unadmittedConn) WriteStreamContext(context.Context, []byte, uint) (int, error) {
+	return 0, ErrUnauthorized
+}
 
 func (c *expiryConn) Unwrap() diam.Conn { return c.Conn }
 func (c *expiryConn) arm(clock peer.Clock) {
@@ -277,6 +281,34 @@ func (c *expiryConn) WriteStream(p []byte, stream uint) (int, error) {
 		return 0, ErrExpired
 	}
 	return c.Conn.WriteStream(p, stream)
+}
+func (c *expiryConn) WriteContext(ctx context.Context, p []byte) (int, error) {
+	if c.Closed() {
+		c.Close()
+		return 0, ErrExpired
+	}
+	if err := c.scopeWrite(p); err != nil {
+		return 0, err
+	}
+	if c.Closed() {
+		c.Close()
+		return 0, ErrExpired
+	}
+	return c.Conn.WriteContext(ctx, p)
+}
+func (c *expiryConn) WriteStreamContext(ctx context.Context, p []byte, stream uint) (int, error) {
+	if c.Closed() {
+		c.Close()
+		return 0, ErrExpired
+	}
+	if err := c.scopeWrite(p); err != nil {
+		return 0, err
+	}
+	if c.Closed() {
+		c.Close()
+		return 0, ErrExpired
+	}
+	return c.Conn.WriteStreamContext(ctx, p, stream)
 }
 
 // Whole frames (as emitted by Message.WriteTo) permit application/realm scope

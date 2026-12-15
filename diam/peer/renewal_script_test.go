@@ -32,13 +32,15 @@ import (
 // Input events are read boundaries; output is the actual serialized frame.
 // Channel-backed I/O keeps every worker inside the synctest bubble.
 type renewalScriptTransport struct {
-	reads      chan restartEvent
-	writes     chan []byte
-	pending    []byte
-	closed     chan struct{}
-	once       sync.Once
-	deadlineMu sync.Mutex
-	deadlines  []time.Time
+	reads          chan restartEvent
+	writes         chan []byte
+	pending        []byte
+	closed         chan struct{}
+	once           sync.Once
+	deadlineMu     sync.Mutex
+	curDeadline    time.Time
+	deadlines      []time.Time
+	writeDeadlines []time.Time
 }
 
 func (c *renewalScriptTransport) Read(b []byte) (int, error) {
@@ -63,6 +65,9 @@ func (c *renewalScriptTransport) Write(b []byte) (int, error) {
 		return 0, net.ErrClosed
 	default:
 	}
+	c.deadlineMu.Lock()
+	c.writeDeadlines = append(c.writeDeadlines, c.curDeadline)
+	c.deadlineMu.Unlock()
 	c.writes <- append([]byte(nil), b...)
 	return len(b), nil
 }
@@ -77,6 +82,7 @@ func (*renewalScriptTransport) SetDeadline(time.Time) error     { return nil }
 func (*renewalScriptTransport) SetReadDeadline(time.Time) error { return nil }
 func (c *renewalScriptTransport) SetWriteDeadline(deadline time.Time) error {
 	c.deadlineMu.Lock()
+	c.curDeadline = deadline
 	c.deadlines = append(c.deadlines, deadline)
 	c.deadlineMu.Unlock()
 	return nil
@@ -793,14 +799,21 @@ func TestManagerRenewalScriptWriteTimeoutOwnership(t *testing.T) {
 				h.open(t)
 				h.transport.deadlineMu.Lock()
 				deadlines := append([]time.Time(nil), h.transport.deadlines...)
+				writeDeadlines := append([]time.Time(nil), h.transport.writeDeadlines...)
 				h.transport.deadlineMu.Unlock()
-				if len(deadlines) == 0 {
-					t.Fatal("CEA write did not apply Server write timeout")
+				if len(writeDeadlines) == 0 {
+					t.Fatal("CEA write did not reach transport")
 				}
-				for _, deadline := range deadlines {
-					if got := time.Until(deadline); got != want {
-						t.Fatalf("CEA write deadline=%s want%s; session must not replace or clear Server deadline", got, want)
+				for _, deadline := range writeDeadlines {
+					if deadline.IsZero() {
+						t.Fatal("CEA write ran without Server write deadline")
 					}
+					if got := time.Until(deadline); got != want {
+						t.Fatalf("CEA write active deadline=%s want %s; session must not replace or clear Server deadline", got, want)
+					}
+				}
+				if len(deadlines) < 2 || !deadlines[len(deadlines)-1].IsZero() {
+					t.Fatalf("Server did not clear installed write deadline after CEA write: %v", deadlines)
 				}
 			})
 		})

@@ -1,6 +1,7 @@
 package diam
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -68,7 +69,7 @@ func TestRequestWriteCompletionAfterGateAcquisition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.writer.lockWriteRequest(frame); err != nil {
+	if _, err := c.writer.lockWriteRequestContext(context.Background(), time.Time{}, false, frame); err != nil {
 		t.Fatal(err)
 	}
 	if !p.HasPending() {

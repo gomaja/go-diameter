@@ -150,17 +150,18 @@ func TestSCTPRestartUnrelatedNotifications(t *testing.T) {
 	}
 }
 
-func TestSCTPRestartDialedNotificationsUnchanged(t *testing.T) {
+func TestSCTPRestartDialedNotificationsEnabled(t *testing.T) {
 	r := restartReceiver(notificationRead(restartNotification(sctp.AssocRestart, 20), true), sctpRestartRead{data: "dialed"})
-	msc := newSCTPConn(nil)
+	msc := newRestartSCTPConn(nil)
 	msc.receiver = r
 	b := make([]byte, 64)
 	n, _, err := msc.ReadAny(b)
-	if err != nil || string(b[:n]) != "dialed" || r.index != 2 {
-		t.Fatalf("dialed read %q,%v consumed%d", b[:n], err, r.index)
+	var restart *TransportRestartError
+	if n != 0 || !errors.As(err, &restart) || r.index != 1 {
+		t.Fatalf("dialed restart read = %d, %v consumed %d; want TransportRestartError", n, err, r.index)
 	}
-	if len(diameterSCTPConfig().Notifications) != 0 {
-		t.Fatal("dial config subscribes notifications")
+	if !reflect.DeepEqual(diameterSCTPConfig().Notifications, []sctp.EventType{sctp.EventAssocChange}) {
+		t.Fatal("dial config omits association restart subscription")
 	}
 	if !reflect.DeepEqual(diameterSCTPListenConfig().Notifications, []sctp.EventType{sctp.EventAssocChange}) {
 		t.Fatal("listen config omits association subscription")
@@ -282,7 +283,9 @@ func FuzzSCTPRestartNotification(f *testing.F) {
 
 func TestSCTPRestartBufferedDataCannotMaskMarker(t *testing.T) {
 	msc := newRestartSCTPConn(nil)
-	msc.bufferStreamData([]byte("retired"), 0)
+	if err := msc.bufferStreamDataLocked([]byte("retired"), 0); err != nil {
+		t.Fatal(err)
+	}
 	marker := &TransportRestartError{AssociationID: 123}
 	n, err := msc.verifyStreamBuff(make([]byte, 64), 0, 0, marker)
 	var restart *TransportRestartError

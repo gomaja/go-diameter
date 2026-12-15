@@ -28,12 +28,15 @@ var MessageBufferLength = 1 << 10
 const unknownCommandAVPCap = 32
 
 // DecodeLimits bounds memory and CPU spent decoding a single Diameter
-// message. Zero fields impose no additional limit beyond the protocol's 24-bit
-// Message Length (MaxMessageLength) and the dictionary's MaxGroupedDepth.
+// message and buffering unread non-active SCTP streams. Zero fields impose no
+// additional limit beyond the protocol's 24-bit Message Length
+// (MaxMessageLength) and the dictionary's MaxGroupedDepth.
 type DecodeLimits struct {
-	MaxMessageBytes int // Maximum allowed message length in bytes (must be >= HeaderLength when > 0)
-	MaxAVPs         int // Maximum total AVPs (including nested Grouped members) decoded per message
-	MaxGroupedDepth int // Overrides dict.Parser.MaxGroupedDepth when > 0 and reports ErrDecodeLimit
+	MaxMessageBytes        int // Maximum allowed message length in bytes (must be >= HeaderLength when > 0)
+	MaxAVPs                int // Maximum total AVPs (including nested Grouped members) decoded per message
+	MaxGroupedDepth        int // Overrides dict.Parser.MaxGroupedDepth when > 0 and reports ErrDecodeLimit
+	MaxBufferedStreamBytes int // Maximum total unread bytes buffered across non-active SCTP streams when > 0
+	MaxBufferedStreams     int // Maximum number of simultaneously buffered non-active SCTP streams when > 0
 }
 
 // ErrDecodeLimit reports that an incoming message exceeded a configured DecodeLimits bound.
@@ -227,6 +230,11 @@ func ReadMessageWithLimits(reader io.Reader, dictionary *dict.Parser, limits Dec
 // dictionary snapshot instead of taking a new live snapshot of dictionary.
 // A nil snapshot falls back to dictionary's current snapshot.
 func ReadMessageWithSnapshot(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapshot, limits DecodeLimits) (*Message, error) {
+	if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
+		if sctpConn, ok := reader.(*SCTPConn); ok {
+			sctpConn.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
+		}
+	}
 	buf := newReaderBuffer()
 	// Safe to pool: the built-in datatype decoders copy their bytes, and an
 	// AVP that fails to decode keeps a copy (fallbackData). A decoder
@@ -569,28 +577,95 @@ func putWriterBuffer(b *bytes.Buffer) {
 }
 
 // WriteTo serializes the Message and writes into the writer.
+// When m was created via Answer and inherited an inbound SCTP stream that
+// exceeds the transport's negotiated outbound stream count, WriteTo remaps it
+// onto a valid outbound stream per RFC 6733 §2.1.1.
 func (m *Message) WriteTo(writer io.Writer) (int64, error) {
-	n, err := m.WriteToStream(writer, m.stream)
+	stream := m.resolvedWriteStream(writer)
+	n, err := m.WriteToStream(writer, stream)
 	return int64(n), err
 }
 
-// WriteToStream serializes the Message and writes into the writer with given retries if needed
+// WriteToContext serializes the Message and writes it to c while honoring ctx
+// across gate acquisition and transport I/O.
+func (m *Message) WriteToContext(ctx context.Context, c Conn) (int64, error) {
+	stream := m.resolvedWriteStream(c)
+	n, err := m.WriteToStreamContext(ctx, c, stream)
+	return int64(n), err
+}
+
+// WriteToStreamContext serializes the Message and writes it to the specified
+// stream of c while honoring ctx across gate acquisition and transport I/O.
+func (m *Message) WriteToStreamContext(ctx context.Context, c Conn, stream uint) (int, error) {
+	if c == nil {
+		return 0, errors.New("diam: nil Conn")
+	}
+	l, err := m.serializedLength()
+	if err != nil {
+		return 0, err
+	}
+	buf := newWriterBuffer(l)
+	defer putWriterBuffer(buf)
+	b := buf.Bytes()[0:l]
+	if err := m.serializeTo(b, l); err != nil {
+		return 0, err
+	}
+	n, err := c.WriteStreamContext(ctx, b, stream)
+	if err == nil && n != len(b) {
+		return n, io.ErrShortWrite
+	}
+	return n, err
+}
+
+func (m *Message) resolvedWriteStream(writer io.Writer) uint {
+	stream := m.stream
+	if stream == 0 || m.Header == nil || m.Header.CommandFlags&RequestFlag != 0 {
+		return stream
+	}
+	if out := outboundStreamsFor(writer); out > 0 && stream >= uint(out) {
+		return stream % uint(out)
+	}
+	return stream
+}
+
+func outboundStreamsFor(writer io.Writer) uint16 {
+	if writer == nil {
+		return 0
+	}
+	if s, ok := writer.(interface{ OutboundStreams() uint16 }); ok {
+		return s.OutboundStreams()
+	}
+	if c, ok := writer.(Conn); ok {
+		if s, ok := ConnAs[interface{ OutboundStreams() uint16 }](c); ok {
+			return s.OutboundStreams()
+		}
+	}
+	return 0
+}
+
+// WriteToWithRetry serializes the Message and writes into the writer, retrying
+// whole-message timeout failures when zero bytes were delivered.
+//
+// Deprecated: Prefer WriteToContext on Conn and handle protocol-level
+// retransmission (with RFC 6733 §3 T-bit semantics) at the caller.
 func (m *Message) WriteToWithRetry(writer io.Writer, retries uint) (int64, error) {
-	n, err := m.WriteToStreamWithRetry(writer, m.stream, retries)
+	stream := m.resolvedWriteStream(writer)
+	n, err := m.WriteToStreamWithRetry(writer, stream, retries)
 	return int64(n), err
 }
 
-// WriteToStream serializes the Message and writes into the writer
+// WriteToStream serializes the Message and writes into the writer.
 // If writer implements MultistreamWriter, writes the message into specified stream.
 // A Conn is written with its own WriteStream, so a wrapper sees the message.
 func (m *Message) WriteToStream(writer io.Writer, stream uint) (n int, err error) {
 	return m.WriteToStreamWithRetry(writer, stream, 0)
 }
 
-// WriteToStreamWithRetry serializes the Message and writes into the writer with specified number of retries
-// if needed
-// If writer implements MultistreamWriter, writes the message into specified stream.
-// A Conn is written with its own WriteStream, so a wrapper sees the message.
+// WriteToStreamWithRetry serializes the Message and writes into the writer with
+// specified whole-message timeout retries when zero delivery is established.
+//
+// Deprecated: Prefer WriteToStreamContext on Conn and handle protocol-level
+// retransmission at the caller.
 func (m *Message) WriteToStreamWithRetry(writer io.Writer, stream, retries uint) (n int, err error) {
 	l, err := m.serializedLength()
 	if err != nil {
@@ -613,19 +688,31 @@ func (m *Message) WriteToStreamWithRetry(writer io.Writer, stream, retries uint)
 	return writeRetry(writer, b, retries)
 }
 
+func canRetryWholeWrite(wn int, err error) bool {
+	if wn != 0 || err == nil {
+		return false
+	}
+	var we *WriteError
+	if errors.As(err, &we) && we.Delivery != NotSent {
+		return false
+	}
+	var nerr net.Error
+	return errors.As(err, &nerr) && nerr.Timeout()
+}
+
 func writeRetry(w io.Writer, b []byte, retries uint) (n int, err error) {
 	var wn int
 	for {
 		wn, err = w.Write(b)
 		n += wn
-		if err == nil || retries == 0 {
-			return
+		if err == nil {
+			if wn < len(b) {
+				return n, io.ErrShortWrite
+			}
+			return n, nil
 		}
-		if nerr, isNetErr := err.(net.Error); !isNetErr || !nerr.Timeout() {
-			return
-		}
-		if wn > 0 {
-			b = b[wn:]
+		if retries == 0 || !canRetryWholeWrite(wn, err) {
+			return n, err
 		}
 		retries--
 	}
@@ -638,14 +725,14 @@ func writeStreamRetry(w interface {
 	for {
 		wn, err = w.WriteStream(b, stream)
 		n += wn
-		if err == nil || retries == 0 {
-			return
+		if err == nil {
+			if wn < len(b) {
+				return n, io.ErrShortWrite
+			}
+			return n, nil
 		}
-		if nerr, isNetErr := err.(net.Error); !isNetErr || !nerr.Timeout() {
-			return
-		}
-		if wn > 0 {
-			b = b[wn:]
+		if retries == 0 || !canRetryWholeWrite(wn, err) {
+			return n, err
 		}
 		retries--
 	}

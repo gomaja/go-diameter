@@ -46,8 +46,12 @@ func newFakeConn(dictionaries ...*dict.Parser) *fakeConn {
 	a, b := net.Pipe()
 	return &fakeConn{dictionary: parser, done: make(chan struct{}), underlying: a, other: b, ctx: context.Background()}
 }
-func (c *fakeConn) Write(b []byte) (int, error)               { return len(b), nil }
-func (c *fakeConn) WriteStream(b []byte, _ uint) (int, error) { return c.Write(b) }
+func (c *fakeConn) Write(b []byte) (int, error)                           { return len(b), nil }
+func (c *fakeConn) WriteStream(b []byte, _ uint) (int, error)             { return c.Write(b) }
+func (c *fakeConn) WriteContext(_ context.Context, b []byte) (int, error) { return c.Write(b) }
+func (c *fakeConn) WriteStreamContext(_ context.Context, b []byte, s uint) (int, error) {
+	return c.WriteStream(b, s)
+}
 func (c *fakeConn) Close() {
 	c.once.Do(func() { close(c.done); _ = c.underlying.Close(); _ = c.other.Close() })
 }

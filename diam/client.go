@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"time"
@@ -104,7 +105,10 @@ func (srv *Server) dialContext(ctx context.Context, laddr net.Addr, timeout time
 	addr := defaultTransportAddress(srv.Addr, false)
 	var rw net.Conn
 	var err error
-	dialer := getMultistreamDialer(network, timeout, laddr, srv.SCTPPartialReliability)
+	dialer, err := getMultistreamDialer(network, timeout, laddr, srv.SCTPPartialReliability, srv.SCTPConfig)
+	if err != nil {
+		return nil, err
+	}
 	rw, err = dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, dialContextError(ctx, err)
@@ -160,18 +164,25 @@ func DialTLSConfig(addr, certFile, keyFile string, handler Handler, dp *dict.Par
 	return dialTLS(srv, certFile, keyFile, 0)
 }
 
-// dialTLS net TCP wrapper
+// dialTLS completes transport establishment and the TLS handshake within one
+// unified timeout budget before returning a Conn.
 func dialTLS(srv *Server, certFile, keyFile string, timeout time.Duration) (Conn, error) {
-	return srv.dialTLSContext(context.Background(), certFile, keyFile, timeout, false)
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return srv.dialTLSContext(ctx, certFile, keyFile, 0)
 }
 
 // DialTLSContext is DialContext with TLS. The context also bounds the TLS
 // handshake and has no effect on the connection after a successful return.
 func (srv *Server) DialTLSContext(ctx context.Context, certFile, keyFile string) (Conn, error) {
-	return srv.dialTLSContext(ctx, certFile, keyFile, 0, true)
+	return srv.dialTLSContext(ctx, certFile, keyFile, 0)
 }
 
-func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string, timeout time.Duration, handshake bool) (Conn, error) {
+func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string, timeout time.Duration) (Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -191,41 +202,81 @@ func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string,
 	}
 
 	var rw net.Conn
-	dialer := getDialer(network, timeout, srv.LocalAddr, srv.SCTPPartialReliability)
+	dialer, err := getDialer(network, timeout, srv.LocalAddr, srv.SCTPPartialReliability, srv.SCTPConfig)
+	if err != nil {
+		return nil, err
+	}
 	rw, err = dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, dialContextError(ctx, err)
 	}
-	conn := tls.Client(rw, config)
-	// Legacy dials perform TLS on first I/O. Context dials complete it here,
-	// while ctx still owns the transport (RFC 6733 §2.1).
-	if handshake {
-		if err := handshakeTLSContext(ctx, conn); err != nil {
-			_ = rw.Close()
-			return nil, dialContextError(ctx, err)
+	// Apply configured SCTP stream-buffer limits before TLS negotiation so
+	// cross-stream buffering is bounded during the handshake as well.
+	if sctpConn := unwrapSCTPConn(rw); sctpConn != nil {
+		limits := srv.DecodeLimits
+		if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
+			sctpConn.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
 		}
+	}
+	conn := tls.Client(rw, config)
+	// Complete the TLS handshake synchronously before exposing the connection
+	// so handshake failures surface directly and Conn.TLS() is populated
+	// without racing Serve (RFC 6733 §2.1).
+	if err, canceled := handshakeTLSContext(ctx, conn); err != nil {
+		// Preserve genuine TLS negotiation/verification errors even if ctx
+		// expires right after HandshakeContext returns; only coerce to
+		// ctx.Err() when cancellation or timeout actually interrupted it.
+		retErr := err
+		if canceled || isTimeoutError(err) {
+			retErr = dialContextError(ctx, err)
+		}
+		_ = abortUnderlying(rw)
+		return nil, retErr
 	}
 	return srv.serveConn(conn), nil
 }
 
 // TLS closes its underlying connection when ctx expires. SCTP Close waits for
 // graceful shutdown, so abort it concurrently instead (RFC 9260 §9.1).
-func handshakeTLSContext(ctx context.Context, conn *tls.Conn) error {
-	aborter, ok := conn.NetConn().(interface{ Abort() error })
+// The bool reports whether cancellation/abort interrupted the handshake.
+func handshakeTLSContext(ctx context.Context, conn *tls.Conn) (error, bool) {
+	return handshakeTLSContextWith(ctx, conn.NetConn(), conn.HandshakeContext)
+}
+
+func handshakeTLSContextWith(ctx context.Context, raw net.Conn, handshake func(context.Context) error) (error, bool) {
+	aborter, ok := raw.(interface{ Abort() error })
 	if !ok {
-		return conn.HandshakeContext(ctx)
+		err := handshake(ctx)
+		return err, err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 	}
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { _ = aborter.Abort(); close(done) })
-	err := conn.HandshakeContext(ctx)
-	if !stop() {
+	err := handshake(ctx)
+	aborted := !stop()
+	if aborted {
 		<-done
+		// If the handshake already failed with a genuine TLS negotiation or
+		// certificate verification error (not a close/timeout/cancellation
+		// caused by our abort), preserve that error even though ctx expired
+		// concurrently before stop() executed.
+		if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) &&
+			!errors.Is(err, context.Canceled) && !isTimeoutError(err) && !isFatalSCTPWriteError(err) {
+			return err, false
+		}
+		// The abort callback already tore down the underlying association:
+		// never return a successful handshake on an aborted connection.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr, true
+		}
+		if err != nil {
+			return err, true
+		}
+		return net.ErrClosed, true
 	}
-	if ctx.Err() != nil {
-		_ = aborter.Abort()
-		return ctx.Err()
+	if err == nil {
+		return nil, false
 	}
-	return err
+	return err, errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // A socket deadline can expire before the context timer publishes ctx.Err().

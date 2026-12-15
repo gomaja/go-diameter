@@ -81,8 +81,8 @@ func TestSCTPRestartSubscriptionInheritance(t *testing.T) {
 				t.Fatalf("accepted subscription=%v,%v", subscribed, err)
 			}
 			d := dialed.(*SCTPConn)
-			if subscribed, err := d.Subscribed(sctp.EventAssocChange); err != nil || subscribed || d.restartAware {
-				t.Fatalf("dialed subscription=%v,%v restart-aware=%v", subscribed, err, d.restartAware)
+			if subscribed, err := d.Subscribed(sctp.EventAssocChange); err != nil || !subscribed || !d.restartAware {
+				t.Fatalf("dialed subscription=%v,%v restart-aware=%v; want true", subscribed, err, d.restartAware)
 			}
 		})
 	}

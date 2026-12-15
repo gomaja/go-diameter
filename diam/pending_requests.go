@@ -36,9 +36,16 @@ type RequestWrite struct {
 	key       requestKey
 	done      chan struct{}
 	cancelled bool
-	// BeginWrite's compatibility tickets can overlap logical retransmissions.
+	sent      bool
+	// Overlapping retransmissions keep rollback links to restore prior live owners.
 	previous *RequestWrite
 	failed   bool
+}
+
+type pendingTicket struct {
+	tracker *PendingRequests
+	req     *RequestWrite
+	settled bool
 }
 
 type requestKey struct{ hop, end, command, application uint32 }
@@ -125,24 +132,70 @@ func (p *PendingRequests) closedLocked() <-chan struct{} {
 	return p.closed
 }
 
-// admit holds the Closing lock while the physical gate becomes owned. Neither
-// gate acquisition nor ownership can straddle Closing (RFC 6733 §§5.4, 5.6).
-func (r *RequestWrite) admit(acquire func()) error {
+// admitTicket holds the Closing lock while the physical gate becomes owned.
+// Neither gate acquisition nor ownership can straddle Closing (RFC 6733 §§5.4, 5.6).
+// The returned ticket MUST be settled with finish(delivery) once the write
+// outcome is known so definitely-unsent writes release ownership cleanly.
+func (r *RequestWrite) admitTicket(acquire func()) (*pendingTicket, error) {
 	p := r.tracker
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if r.cancelled {
-		return ErrRequestCompleted
+		return nil, ErrRequestCompleted
 	}
 	if p.closing {
-		return ErrConnectionClosing
+		return nil, ErrConnectionClosing
 	}
 	acquire()
 	if p.pending == nil {
 		p.pending = make(map[requestKey]*RequestWrite)
 	}
+	if existing := p.pending[r.key]; existing != r {
+		r.previous = existing
+	}
+	r.failed = false
 	p.pending[r.key] = r
-	return nil
+	return &pendingTicket{tracker: p, req: r}, nil
+}
+
+func (t *pendingTicket) finish(delivery DeliveryState) {
+	if t == nil {
+		return
+	}
+	p := t.tracker
+	r := t.req
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t.settled {
+		return
+	}
+	t.settled = true
+	switch delivery {
+	case Sent, DeliveryUnknown:
+		// A sent or uncertain transmission owns this key regardless of prior
+		// retransmission outcomes (RFC 6733 §5.4).
+		r.sent = true
+		r.failed = false
+		r.previous = nil
+	case NotSent:
+		if r.sent {
+			// A prior attempt with the same RequestWrite was already sent or
+			// uncertain; do not revoke its answer ownership.
+			return
+		}
+		r.failed = true
+		if p.pending[r.key] == r {
+			previous := r.previous
+			for previous != nil && (previous.failed || previous.cancelled) {
+				previous = previous.previous
+			}
+			if previous == nil {
+				delete(p.pending, r.key)
+			} else {
+				p.pending[r.key] = previous
+			}
+		}
+	}
 }
 
 func (r *RequestWrite) closingDone() <-chan struct{} {

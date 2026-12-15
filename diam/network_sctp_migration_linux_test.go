@@ -15,12 +15,20 @@ import (
 
 func TestSCTPDialTimeout(t *testing.T) {
 	requireSCTP(t)
+	multiDialer, err := getMultistreamDialer("sctp", 120*time.Millisecond, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleDialer, err := getDialer("sctp", 120*time.Millisecond, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name   string
 		dialer Dialer
 	}{
-		{"multistream", getMultistreamDialer("sctp", 120*time.Millisecond, nil, false)},
-		{"single stream", getDialer("sctp", 120*time.Millisecond, nil, false)},
+		{"multistream", multiDialer},
+		{"single stream", singleDialer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Now()
@@ -72,7 +80,11 @@ func TestResponseWriteStreamDeadline(t *testing.T) {
 			accepted <- peer
 		}
 	}()
-	client, err := getMultistreamDialer("sctp", testutil.SCTPTimeout, nil, false).Dial("sctp", listener.Addr().String())
+	dialer, err := getMultistreamDialer("sctp", testutil.SCTPTimeout, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := dialer.Dial("sctp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

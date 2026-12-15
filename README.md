@@ -108,8 +108,12 @@ its next CER (RFC 9260 §5.2.4; RFC 6458 §6.1.1; RFC 6733 §§5.6–5.6.1).
 Both `sm.StateMachine` and `peer.Manager` implement `diam.RetireHandler`.
 Manager retires only the accepted responder session; an outbound election
 candidate remains available (RFC 6733 §§5.6, 5.6.4). A handler without this
-interface causes the physical connection to close. Dialed connections retain
-their existing behavior.
+interface causes the physical connection to close. Dialed SCTP associations also
+subscribe to restart notifications: on peer restart, `diam.Server` immediately
+fences writes, discards buffered pre-restart fragments, and aborts the stale
+connection so `peer.Manager` fails over pending requests and reconnects on a
+fresh association, while `sm.StateMachine` surfaces connection loss via
+`CloseNotify` and `DispatchDone` for the application to handle.
 
 If a restart notification reaches the Server through TLS, the physical connection
 closes without sending records from the old TLS session. Go's TLS reader retains
@@ -488,23 +492,24 @@ if err != nil {
 defer conn.Close()
 ```
 
-The existing `DialTimeout`, `DialExt`, `DialTLSTimeout`, and `DialTLSExt`
-timeouts bound DNS resolution and connection establishment for TCP, including
-TCP used by TLS. For SCTP, those timeouts start after name resolution and bound
-only association setup. Neither transport applies the legacy timeout to TLS
-negotiation or CER/CEA. `NewConn` retains its existing handshake behavior for
-connections the caller has already opened. Applications needing to cancel establishment
-should use the context dial methods. Handshake callbacks must return when their
-connection closes; cancellation cannot forcibly stop application code. If the
-CEA handler claims the handshake state before the cancellation path marks it
-cancelled, peer metadata can be stored and `OnHandshake` can run even though
-the dial returns `ctx.Err()`. A CEA that loses that state transition cannot
-publish metadata or invoke the callback.
+The `DialTimeout`, `DialExt`, `DialTLSTimeout`, and `DialTLSExt`
+timeouts bound transport connection establishment, and for TLS dials also bound
+the synchronous TLS handshake within the same budget (returning the original TLS
+handshake error if verification or negotiation fails). None of the transport
+dial timeouts apply to CER/CEA. `NewConn` retains its existing handshake
+behavior for connections the caller has already opened. Applications needing
+to cancel establishment should use the context dial methods. Handshake callbacks
+must return when their connection closes; cancellation cannot forcibly stop
+application code. If the CEA handler claims the handshake state before the
+cancellation path marks it cancelled, peer metadata can be stored and
+`OnHandshake` can run even though the dial returns `ctx.Err()`. A CEA that loses
+that state transition cannot publish metadata or invoke the callback.
 
 At the transport layer, `diam.Server.DialContext(ctx)` and
 `DialTLSContext(ctx, certFile, keyFile)` use the server's network, local address,
-handler, dictionary and I/O settings. The context TLS method completes TLS
-negotiation before returning; legacy transport TLS dials negotiate on first I/O.
+handler, dictionary, SCTP, and I/O settings. All `DialTLS*` entry points
+complete TLS negotiation synchronously before returning so `Conn.TLS()` is
+immediately populated and handshake failures surface directly.
 
 ### SCTP cancellation with an unreachable peer
 

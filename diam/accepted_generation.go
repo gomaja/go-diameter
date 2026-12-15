@@ -2,6 +2,7 @@ package diam
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -13,9 +14,23 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam/internal/transport"
+	"github.com/gomaja/go-sctp"
 )
 
-const retirementTimeout = time.Second
+const defaultRetirementTimeout = time.Second
+
+// byteCountWriter tracks bytes accepted by the underlying transport during one
+// byte-stream write frame so failed writes report known progress accurately.
+type byteCountWriter struct {
+	w io.Writer
+	n int
+}
+
+func (b *byteCountWriter) Write(p []byte) (int, error) {
+	n, err := b.w.Write(p)
+	b.n += n
+	return n, err
+}
 
 // physicalConn owns transport operations across handler-visible generations.
 // Its single reader retains TCP read-ahead during an opt-in CER renewal.
@@ -27,6 +42,7 @@ type physicalConn struct {
 	writeGate          writeGate
 	writeFailed        atomic.Bool
 	tlsRestart         atomic.Bool
+	aborted            atomic.Bool
 	mu                 sync.Mutex
 	current, retired   *conn
 	closed, draining   bool
@@ -34,6 +50,7 @@ type physicalConn struct {
 	monitorOnce        sync.Once
 	done, shutdownDone chan struct{}
 	shutdownOnce       sync.Once
+	shutdownErr        error
 }
 
 func (srv *Server) handler() Handler {
@@ -43,18 +60,57 @@ func (srv *Server) handler() Handler {
 	return DefaultServeMux
 }
 
+func (srv *Server) retirementTimeout() time.Duration {
+	if srv != nil && srv.RetirementTimeout > 0 {
+		return srv.RetirementTimeout
+	}
+	return defaultRetirementTimeout
+}
+
+func unwrapSCTPConn(c net.Conn) *SCTPConn {
+	for c != nil {
+		if s, ok := c.(*SCTPConn); ok {
+			return s
+		}
+		u, ok := c.(interface{ NetConn() net.Conn })
+		if !ok {
+			return nil
+		}
+		c = u.NetConn()
+	}
+	return nil
+}
+
 func (p *physicalConn) newGeneration(old *conn) *conn {
-	c := &conn{owner: p, server: p.server, rwc: p.rwc, generation: 1,
-		idle: make(chan struct{}, 1), done: make(chan struct{}), clientGone: p.readGone}
+	c := &conn{
+		owner:       p,
+		server:      p.server,
+		rwc:         p.rwc,
+		generation:  1,
+		idle:        make(chan struct{}, 1),
+		done:        make(chan struct{}),
+		drainCh:     make(chan struct{}),
+		writeClosed: make(chan struct{}),
+		initDone:    make(chan struct{}),
+		clientGone:  p.readGone,
+	}
 	if old != nil {
 		c.generation = old.generation + 1
 		c.accepted = old.accepted
-		c.tlsState = old.tlsState
+		if st := old.tlsState.Load(); st != nil {
+			c.tlsState.Store(st)
+		}
 	}
 	c.writer = &response{
 		conn:            c,
 		Signal:          transport.Signal(c.readDone),
 		WriteCloseDefer: transport.NewWriteCloseDefer(c.enterDeferWriteClose, c.exitDeferWriteClose),
+	}
+	if sctpConn := unwrapSCTPConn(p.rwc); sctpConn != nil && old == nil && p.server != nil {
+		limits := p.server.DecodeLimits
+		if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
+			sctpConn.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
+		}
 	}
 	if _, multi := p.rwc.(MultistreamConn); !multi {
 		if p.reader == nil {
@@ -63,12 +119,30 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 			p.sr.accepted = &c.accepted
 			p.reader = bufio.NewReader(p.sr)
 		}
-		c.buf = bufio.NewReadWriter(p.reader, bufio.NewWriter(p.rwc))
+		c.writeCounter = byteCountWriter{w: p.rwc}
+		c.buf = bufio.NewReadWriter(p.reader, bufio.NewWriter(&c.writeCounter))
 	}
 	if n := p.server.MaxConcurrentHandlers; n > 0 {
 		c.sem = make(chan struct{}, n)
+		c.drainSem = make(chan struct{}, n)
+	} else if n < 0 {
+		c.drainSem = make(chan struct{}, shutdownWorkerLimit)
 	}
 	return c
+}
+
+func (c *conn) fenceWrites() {
+	c.writeFenced.Store(true)
+	c.writeCloseOnce.Do(func() { close(c.writeClosed) })
+}
+
+func (c *conn) finishInit(ok bool) {
+	c.initOnce.Do(func() {
+		if ok {
+			c.initOK.Store(true)
+		}
+		close(c.initDone)
+	})
 }
 
 func (p *physicalConn) close() error {
@@ -87,18 +161,50 @@ func (c *conn) exitDeferWriteClose() {
 	p.mu.Lock()
 	c.deferWriteClose--
 	closeNow := c.deferWriteClose == 0 && c.writeClosePending
+	abortNow := closeNow && c.writeAbortPending
 	if closeNow {
 		c.writeClosePending = false
+		c.writeAbortPending = false
 	}
+	if !closeNow || p.current != c || c.retirement.Load() != 0 {
+		p.mu.Unlock()
+		return
+	}
+	// Claim the terminal physical close decision atomically under p.mu so a
+	// concurrent Close() cannot slip in and start graceful SCTP shutdown
+	// before the deferred abort executes.
+	c.closed.Store(true)
+	c.fenceWrites()
+	alreadyClosed := p.closed
+	p.closed = true
 	p.mu.Unlock()
-	if closeNow {
-		c.writer.Close()
+	c.notifyClientGone()
+	if abortNow {
+		if !p.aborted.CompareAndSwap(false, true) {
+			return
+		}
+		if err := p.abortTransport(); err != nil && !errors.Is(err, net.ErrClosed) {
+			c.log(slog.LevelDebug, "diam: abort connection", slog.Any(logKeyError, err))
+		}
+		return
+	}
+	if alreadyClosed {
+		return
+	}
+	if err := p.closeTransport(); err != nil && !errors.Is(err, net.ErrClosed) {
+		c.log(slog.LevelDebug, "diam: close connection", slog.Any(logKeyError, err))
 	}
 }
 
-func (c *conn) recordByteStreamWriteFailure() (closeNow bool) {
+// recordTerminalWriteFailure fences subsequent writers on this generation
+// immediately (while the caller still holds writeGate) and reports whether the
+// transport should be closed now or deferred until active write-close scopes end.
+func (c *conn) recordTerminalWriteFailure(byteStream bool) (closeNow bool) {
 	p := c.owner
-	p.writeFailed.Store(true)
+	if byteStream {
+		p.writeFailed.Store(true)
+	}
+	c.fenceWrites()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.current != c || c.retirement.Load() != 0 || p.closed {
@@ -106,6 +212,9 @@ func (c *conn) recordByteStreamWriteFailure() (closeNow bool) {
 	}
 	if c.deferWriteClose > 0 {
 		c.writeClosePending = true
+		if !byteStream {
+			c.writeAbortPending = true
+		}
 		return false
 	}
 	return true
@@ -123,6 +232,10 @@ func (p *physicalConn) closePhysical(closeGeneration bool) error {
 	if closeGeneration {
 		c.closed.Store(true)
 	}
+	c.fenceWrites()
+	abort := c.writeAbortPending
+	c.writeClosePending = false
+	c.writeAbortPending = false
 	if p.closed {
 		p.mu.Unlock()
 		return net.ErrClosed
@@ -130,16 +243,77 @@ func (p *physicalConn) closePhysical(closeGeneration bool) error {
 	p.closed = true
 	p.mu.Unlock()
 	c.notifyClientGone()
+	if abort {
+		if !p.aborted.CompareAndSwap(false, true) {
+			return net.ErrClosed
+		}
+		return p.abortTransport()
+	}
 	return p.closeTransport()
+}
+
+// abort tears down the physical transport only while c is still the active
+// unretired generation, preventing an old generation from aborting a renewed
+// replacement.
+func (c *conn) abort() error {
+	p := c.owner
+	p.mu.Lock()
+	if p.current != c || c.retirement.Load() != 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	c.closed.Store(true)
+	c.fenceWrites()
+	p.closed = true
+	p.mu.Unlock()
+	c.notifyClientGone()
+	if !p.aborted.CompareAndSwap(false, true) {
+		return net.ErrClosed
+	}
+	return p.abortTransport()
+}
+
+// abort immediately tears down the transport, overtaking any graceful SCTP
+// shutdown wait or blocking TLS close_notify write when Shutdown expires.
+func (p *physicalConn) abort() error {
+	p.mu.Lock()
+	c := p.current
+	c.closed.Store(true)
+	c.fenceWrites()
+	p.closed = true
+	p.mu.Unlock()
+	c.notifyClientGone()
+	if !p.aborted.CompareAndSwap(false, true) {
+		return net.ErrClosed
+	}
+	return p.abortTransport()
 }
 
 func (p *physicalConn) closeTransport() error {
 	if secure, ok := p.rwc.(*tls.Conn); ok && p.tlsRestart.Load() {
 		// Abort the failed TLS session (RFC 9846 §6.2); the restarted
 		// peer cannot consume its old close_notify record.
-		return secure.NetConn().Close()
+		return abortUnderlying(secure.NetConn())
 	}
 	return p.rwc.Close()
+}
+
+func (p *physicalConn) abortTransport() error {
+	if secure, ok := p.rwc.(*tls.Conn); ok {
+		return abortUnderlying(secure.NetConn())
+	}
+	return abortUnderlying(p.rwc)
+}
+
+func abortUnderlying(c net.Conn) error {
+	if c == nil {
+		return nil
+	}
+	if aborter, ok := c.(interface{ Abort() error }); ok {
+		return aborter.Abort()
+	}
+	_ = c.SetDeadline(time.Now())
+	return c.Close()
 }
 
 func (c *conn) accept() {
@@ -171,6 +345,19 @@ func (w *response) RetirementReason() RetirementReason {
 	return RetirementReason(w.conn.retirement.Load())
 }
 
+// fenceError performs a lock-free check used inside writeGate to avoid any
+// lock-order coupling between writeGate.mu and physicalConn.mu.
+func (w *response) fenceError() error {
+	c := w.conn
+	if c.retirement.Load() != 0 {
+		return errors.Join(net.ErrClosed, ErrConnectionRetired)
+	}
+	if c.closed.Load() || c.writeFenced.Load() {
+		return net.ErrClosed
+	}
+	return nil
+}
+
 func (w *response) writeError() error {
 	c, p := w.conn, w.conn.owner
 	p.mu.Lock()
@@ -178,28 +365,42 @@ func (w *response) writeError() error {
 	if c.retirement.Load() != 0 || p.current != c {
 		return errors.Join(net.ErrClosed, ErrConnectionRetired)
 	}
-	if p.closed || c.closed.Load() {
+	if p.closed || c.closed.Load() || c.writeFenced.Load() {
 		return net.ErrClosed
 	}
 	return nil
 }
-func (w *response) lockWrite() error { return w.lockWriteRequest(nil) }
 
-func (w *response) lockWriteRequest(b []byte) error {
-	// Check ownership again after acquiring the common lock: a writer queued
-	// before retirement cannot publish into a new generation.
-	if err := w.writeError(); err != nil {
-		return err
-	}
-	if err := w.conn.owner.writeGate.lock(w.requestPublication(b)); err != nil {
-		return err
-	}
-	if err := w.writeError(); err != nil {
-		w.unlockWrite()
-		return err
-	}
-	return nil
+func (w *response) lockWrite() error {
+	_, err := w.lockWriteRequestContext(context.Background(), time.Time{}, false, nil)
+	return err
 }
+
+func (w *response) lockWriteRequestContext(ctx context.Context, deadline time.Time, fromTimeout bool, b []byte) (*pendingTicket, error) {
+	// Check ownership before acquiring the common gate.
+	if err := w.writeError(); err != nil {
+		return nil, err
+	}
+	var req *RequestWrite
+	if len(b) > 0 {
+		req = w.requestPublication(b)
+	}
+	ticket, err := w.conn.owner.writeGate.lockContext(ctx, deadline, fromTimeout, w.conn.writeClosed, req, w.fenceError)
+	if err != nil {
+		return nil, err
+	}
+	// Check ownership again after acquiring the gate: a writer queued before
+	// retirement cannot publish into a new generation.
+	if err := w.writeError(); err != nil {
+		if ticket != nil {
+			ticket.finish(NotSent)
+		}
+		w.unlockWrite()
+		return nil, err
+	}
+	return ticket, nil
+}
+
 func (w *response) unlockWrite() { w.conn.owner.writeGate.unlock() }
 
 func (c *conn) waitAdmission(until time.Time) bool {
@@ -212,7 +413,11 @@ func (c *conn) waitAdmission(until time.Time) bool {
 		}
 		done := head.done
 		c.dispatchOrder.mu.Unlock()
-		timer := time.NewTimer(time.Until(until))
+		wait := time.Until(until)
+		if wait <= 0 {
+			return false
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-done:
 			timer.Stop()
@@ -231,18 +436,20 @@ func isAcceptedCER(m *Message) bool {
 
 func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *conn {
 	p := c.owner
-	if reason == SCTPAssociationRestart && c.tlsState != nil {
+	if reason == SCTPAssociationRestart && c.tlsState.Load() != nil {
 		// Record this before fallback paths: the old TLS session cannot
 		// send close_notify even when the handler cannot retire.
 		p.tlsRestart.Store(true)
 	}
-	h, ok := HandlerAs[RetireHandler](c.server.handler())
-	if !ok {
+	root := c.server.handler()
+	retireCtxHandler, hasCtxRetire := HandlerAs[RetireContextHandler](root)
+	retireHandler, hasRetire := HandlerAs[RetireHandler](root)
+	if !hasCtxRetire && !hasRetire {
 		c.log(slog.LevelWarn, "diam: transport restart without retirement handler; closing connection", slog.Any("reason", reason), slog.Any("restart", restart))
 		_ = p.close()
 		return nil
 	}
-	until := time.Now().Add(retirementTimeout)
+	until := time.Now().Add(c.server.retirementTimeout())
 	p.mu.Lock()
 	if p.closed || p.draining || c.closed.Load() || p.current != c {
 		p.mu.Unlock()
@@ -264,6 +471,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	// this Diameter generation and fresh admission (RFC 6733 §§5.6–5.6.1).
 	c.retirement.Store(uint32(reason))
 	c.closed.Store(true)
+	c.fenceWrites()
 	p.mu.Unlock()
 	c.notifyClientGone()
 	fail := func(err error) *conn {
@@ -273,7 +481,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	}
 	// Quiesce previously started writes. Deadlines are internal transport
 	// operations; no optional ConnWriteDeadline API is needed by this owner.
-	if acquired, _, _ := p.writeGate.attempt(nil); !acquired {
+	if acquired, _, _ := p.writeGate.tryAcquire(nil, nil); !acquired {
 		if err := p.rwc.SetWriteDeadline(time.Now()); err != nil {
 			return fail(err)
 		}
@@ -296,6 +504,20 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	if !c.waitAdmission(until) {
 		return fail(fmt.Errorf("protocol admission timeout"))
 	}
+	retireCtx, cancelRetire := context.WithDeadline(context.Background(), until)
+	defer cancelRetire()
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	if c.server != nil {
+		serverStop := c.server.stopSignal()
+		go func() {
+			select {
+			case <-serverStop:
+				cancelRetire()
+			case <-stopWatch:
+			}
+		}()
+	}
 	retired := make(chan error, 1)
 	go func() {
 		defer func() {
@@ -304,23 +526,26 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 				retired <- fmt.Errorf("retirement handler panicked: %v", v)
 			}
 		}()
-		err := h.HandleRetire(c.writer, reason)
+		var err error
+		if hasCtxRetire {
+			err = retireCtxHandler.HandleRetireContext(retireCtx, c.writer, reason)
+		} else {
+			err = retireHandler.HandleRetire(c.writer, reason)
+		}
 		if err == nil {
 			err = c.cleanup()
 		}
 		retired <- err
 	}()
-	timer := time.NewTimer(time.Until(until))
 	select {
 	case err := <-retired:
-		timer.Stop()
 		if err != nil {
 			return fail(err)
 		}
-	case <-timer.C:
+	case <-retireCtx.Done():
 		return fail(fmt.Errorf("protocol retirement timeout"))
 	}
-	if reason == SCTPAssociationRestart && c.tlsState != nil {
+	if reason == SCTPAssociationRestart && c.tlsState.Load() != nil {
 		// Go 1.27.4 crypto/tls/conn.go, readRecordOrCCS, latches a
 		// non-temporary transport error. This TLS reader cannot resume.
 		return fail(fmt.Errorf("TLS reader cannot resume after SCTP restart"))
@@ -349,6 +574,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	p.writeGate.unlock()
 	locked = false
 	next.accept()
+	next.finishInit(true)
 	if hook := c.server.OnConnectionRestart; hook != nil {
 		hook(c.writer, next.writer, reason)
 	}
@@ -380,7 +606,15 @@ func (p *physicalConn) monitor(c *conn) {
 				if errors.As(err, &restart) {
 					return
 				}
-				if closeErr := p.closeAfterReadError(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				var closeErr error
+				if errors.Is(err, sctp.ErrMessageInterrupted) {
+					// RFC 6733 §2.1 / RFC 6458 §6.1.7: unrecoverable SCTP
+					// partial-delivery abort terminates the association abortively.
+					closeErr = p.abort()
+				} else {
+					closeErr = p.closeAfterReadError()
+				}
+				if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 					p.mu.Lock()
 					current := p.current
 					p.mu.Unlock()
@@ -403,12 +637,13 @@ func (p *physicalConn) monitor(c *conn) {
 			}
 			bridge.copy(source, p.notifyReadGone)
 		}
+		// Latch terminal read loss for both accepted and dialed byte streams
+		// even if the read finishes before read-ahead starts.
+		p.sr.onReadGone = p.notifyReadGone
+		readGone := p.sr.readGone
 		// Dialed byte streams start read-ahead when the direct reader is
 		// available. Accepted byte streams switch on their next reader call.
-		readGone := false
 		if !c.accepted {
-			p.sr.onReadGone = p.notifyReadGone
-			readGone = p.sr.readGone
 			p.sr.switchPending.Store(true)
 			if !p.sr.reading.Load() {
 				p.sr.startPending()
@@ -440,13 +675,23 @@ type orderedReader struct {
 	events                 chan restartReadEvent
 	closed                 <-chan struct{}
 	pending                restartReadEvent
+	terminalErr            error
 	testHookBufferReleased func(*[32 << 10]byte)
 }
 
 func (r *orderedReader) Read(b []byte) (int, error) {
 	if len(r.pending.data) == 0 && r.pending.err == nil {
+		if r.terminalErr != nil {
+			return 0, r.terminalErr
+		}
 		select {
 		case r.pending = <-r.events:
+			if r.pending.err != nil {
+				var restart *TransportRestartError
+				if !errors.As(r.pending.err, &restart) {
+					r.terminalErr = r.pending.err
+				}
+			}
 		case <-r.closed:
 			return 0, net.ErrClosed
 		}
@@ -464,6 +709,7 @@ func (r *orderedReader) Read(b []byte) (int, error) {
 	r.pending = restartReadEvent{}
 	return n, err
 }
+
 func (r *orderedReader) copy(source io.Reader, gone func()) {
 	for {
 		buffer := restartReadBuffers.Get().(*[32 << 10]byte)
