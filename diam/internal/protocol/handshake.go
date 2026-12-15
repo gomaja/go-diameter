@@ -53,12 +53,14 @@ func (c *Core) activate(es []Effect, in Input) []Effect {
 		c.cfg.Watchdog = in.Watchdog
 		c.cfg.WatchdogInterval = in.WatchdogInterval
 	}
+	handshakeTimeoutChanged := false
 	if in.SetHandshakeTimeout {
 		if in.HandshakeTimeout < 0 {
 			in.Message = cerMsg
 			in.Err = errors.New("protocol: negative handshake timeout")
 			return c.fail(es, in, diam.ProtocolCERRejected, diam.UnableToComply)
 		}
+		handshakeTimeoutChanged = in.HandshakeTimeout != c.cfg.HandshakeTimeout
 		c.cfg.HandshakeTimeout = in.HandshakeTimeout
 	}
 	if in.SetClosingTimeout {
@@ -96,8 +98,8 @@ func (c *Core) activate(es []Effect, in Input) []Effect {
 	c.phase = SendingCEA
 	// Ensure SendingCEA has an active handshake bound even if an earlier
 	// election stopped HandshakeTimer under CandidateDeadlineOwnedByPeer, and
-	// re-arm whenever Activate explicitly overrides HandshakeTimeout.
-	if in.SetHandshakeTimeout {
+	// re-arm when Activate changes HandshakeTimeout to a peer-specific value.
+	if handshakeTimeoutChanged {
 		es = c.stop(es, HandshakeTimer)
 	}
 	if c.timers[HandshakeTimer].Token == 0 && c.cfg.HandshakeTimeout > 0 {
