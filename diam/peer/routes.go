@@ -3,6 +3,7 @@ package peer
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gomaja/go-diameter/diam/datatype"
@@ -59,8 +60,10 @@ func (m *Manager) SetRoutes(routes []Route) error {
 			if name == "" || seen[name] {
 				return fmt.Errorf("peer: empty or duplicate route peer %q", host)
 			}
-			if _, ok := m.peers[name]; !ok {
-				return fmt.Errorf("peer: unknown route peer %q", host)
+			if a := m.peers[name]; a == nil {
+				return fmt.Errorf("peer: unknown route peer %q: %w", host, ErrPeerNotFound)
+			} else if a.retiring.Load() {
+				return fmt.Errorf("%w: %s", ErrPeerRemoving, host)
 			}
 			seen[name] = true
 			peers = append(peers, name)
@@ -69,4 +72,19 @@ func (m *Manager) SetRoutes(routes []Route) error {
 	}
 	m.routes.Store(next)
 	return nil
+}
+
+// without preserves the published snapshot and the order of the surviving
+// peers (RFC 6733 §2.7, Verified Erratum 3806).
+func (t *routeTable) without(host string) *routeTable {
+	next := &routeTable{entries: make(map[routeKey][]string, len(t.entries))}
+	for key, peers := range t.entries {
+		if i := slices.Index(peers, host); i >= 0 {
+			peers = slices.Delete(slices.Clone(peers), i, i+1)
+		}
+		if len(peers) > 0 {
+			next.entries[key] = peers
+		}
+	}
+	return next
 }

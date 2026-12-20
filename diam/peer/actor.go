@@ -63,6 +63,8 @@ type actorRoutingState struct {
 type actor struct {
 	discovery         atomic.Pointer[discoveryState]
 	retiring          atomic.Bool
+	removal           atomic.Pointer[peerRemoval]
+	removalWake       chan struct{}
 	ready             *discoveryReady
 	leaseTimer        Timer
 	leaseStop         chan struct{}
@@ -93,6 +95,7 @@ type actor struct {
 	closeCause        sm.DisconnectCause
 	snapshotValue     atomic.Value
 	activeSession     atomic.Pointer[session]
+	handlersInFlight  atomic.Int64
 	routing           atomic.Pointer[actorRoutingState]
 	pendingCount      int // guarded by Manager.pendingMu
 
@@ -250,6 +253,7 @@ func (a *actor) advanceFailedDialEndpoint() {
 
 func (a *actor) snapshot() PeerSnapshot {
 	v := a.snapshotValue.Load().(PeerSnapshot)
+	v.Eligible = v.Eligible && !a.retiring.Load()
 	if d := a.discovery.Load(); d != nil {
 		v.Dynamic = true
 		v.ExpiresAt = d.expires
@@ -282,7 +286,7 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 	p := PeerSnapshot{Host: a.cfg.Host, State: a.state, Generation: gen, Watchdog: health}
 	publishedActive := a.active != nil && (!a.active.inbound || (a.active.ceaWritten.Load() && !a.deferRoutingPublish))
 	readyActive := publishedActive && !a.active.terminal.Load()
-	p.Eligible = (a.state == IOpen || a.state == ROpen) && readyActive && health == WatchdogOkay && a.leaseLive() && !a.ownStop
+	p.Eligible = (a.state == IOpen || a.state == ROpen) && readyActive && health == WatchdogOkay && !a.retiring.Load() && a.leaseLive() && !a.ownStop
 	if d := a.discovery.Load(); d != nil {
 		p.Dynamic = true
 		p.ExpiresAt = d.expires
@@ -336,6 +340,7 @@ func (a *actor) run() {
 	stopSessionNotify := a.stopSessionNotify
 	leaseStop := a.leaseStop
 	defer a.m.wg.Done()
+	defer a.finishRemoval()
 	defer close(a.done)
 	defer a.m.forgetRetiredActor(a)
 	defer a.closeOwnedSessions()
@@ -367,6 +372,8 @@ func (a *actor) run() {
 				for _, s := range a.drainStopSessions() {
 					a.handleStopSession(s, sm.DisconnectRebooting)
 				}
+			case <-a.removalWake:
+				a.progressRemoval()
 			case <-leaseStop:
 				a.handleEvent(event{kind: discoveryStop})
 				leaseStop = nil
@@ -374,7 +381,7 @@ func (a *actor) run() {
 				a.handleEvent(e)
 			}
 		}
-		if (a.m.isClosing() || a.discovery.Load() != nil && a.ownStop) && a.state == Closed {
+		if a.state == Closed && (a.m.isClosing() || a.removal.Load() != nil || a.discovery.Load() != nil && a.ownStop) {
 			if a.dialCancel != nil {
 				a.dialCancel()
 			}
@@ -384,27 +391,15 @@ func (a *actor) run() {
 			a.signalReady(ErrLeaseExpired)
 			a.stopTimer()
 			a.stopReconnect()
-			forced := a.m.forced.Load()
-			if a.i != nil {
-				if forced {
-					a.i.forceCloseAsync()
-				} else {
-					a.i.close()
-				}
-			}
-			if a.r != nil {
-				if forced {
-					a.r.forceCloseAsync()
-				} else {
-					a.r.close()
-				}
-			}
 			return
 		}
 	}
 }
 
 func (a *actor) forceShutdown() {
+	if r := a.removal.Load(); r != nil && r.err == nil {
+		r.err = net.ErrClosed
+	}
 	a.ownStop = true
 	a.pendingStop = false
 	a.pendingStopSession = nil
@@ -429,6 +424,17 @@ func (a *actor) forceShutdown() {
 	}
 }
 
+func (a *actor) closeSession(s *session) {
+	if s == nil {
+		return
+	}
+	if a.removal.Load() != nil || s.forceClosed.Load() {
+		s.forceCloseAsync()
+		return
+	}
+	s.close()
+}
+
 // handleStopSession gracefully disconnects only the targeted bound responder
 // session without retiring the actor or disrupting an unrelated initiator or
 // replacement session on that peer.
@@ -436,8 +442,11 @@ func (a *actor) handleStopSession(s *session, cause sm.DisconnectCause) {
 	if s == nil {
 		return
 	}
+	if r := a.removal.Load(); r != nil {
+		cause = r.cause
+	}
 	if s != a.r && s != a.active {
-		s.close()
+		a.closeSession(s)
 		return
 	}
 	if s == a.active && a.state == Closing {
@@ -458,7 +467,7 @@ func (a *actor) handleStopSession(s *session, cause sm.DisconnectCause) {
 				a.pendingStopSessionCause = cause
 				return
 			}
-			s.close()
+			a.closeSession(s)
 			a.r = nil
 			a.active = nil
 			a.meta = nil
@@ -470,11 +479,11 @@ func (a *actor) handleStopSession(s *session, cause sm.DisconnectCause) {
 			a.step(stop, s, nil)
 		}
 	case s == a.r:
-		s.close()
+		a.closeSession(s)
 		a.r = nil
 		a.step(rDisc, s, nil)
 	default:
-		s.close()
+		a.closeSession(s)
 	}
 	a.delivery = nil
 	d.finish()
@@ -543,6 +552,9 @@ func (a *actor) failWithLog(level slog.Level, text string, err error) {
 		s = a.r
 	}
 	a.m.logFailure(s, nil, string(a.cfg.Host), level, text, fmt.Errorf("peer: closing connection: %w", err))
+	if r := a.removal.Load(); r != nil && (a.state == Closing || a.pendingStop) && r.err == nil {
+		r.err = err
+	}
 	if a.state == WaitConnAck || a.state == WaitConnAckElect || a.state == WaitICEA || a.state == WaitReturns {
 		a.advanceFailedDialEndpoint()
 	}
@@ -550,11 +562,11 @@ func (a *actor) failWithLog(level slog.Level, text string, err error) {
 	a.pendingStop = false
 	a.pendingStopSession = nil
 	if a.i != nil {
-		a.i.close()
+		a.closeSession(a.i)
 		a.i = nil
 	}
 	if a.r != nil {
-		a.r.close()
+		a.closeSession(a.r)
 		a.r = nil
 	}
 	a.active = nil
@@ -605,6 +617,11 @@ func (a *actor) handle(e event) {
 		if a.state == Closed || (a.active != nil && a.active.isRetired()) {
 			return
 		}
+		if r := a.removal.Load(); r != nil && a.pendingStop {
+			r.err = context.DeadlineExceeded
+			a.forceShutdown()
+			return
+		}
 		a.step(timeout, nil, nil)
 		return
 	}
@@ -638,7 +655,7 @@ func (a *actor) handle(e event) {
 	}
 }
 func (a *actor) startDial() {
-	if a.dialing || !a.leaseLive() || a.ownStop || len(a.cfg.Endpoints) == 0 {
+	if a.retiring.Load() || a.dialing || !a.leaseLive() || a.ownStop || len(a.cfg.Endpoints) == 0 {
 		return
 	}
 	a.dialing = true
@@ -693,7 +710,9 @@ func (a *actor) startDial() {
 // authorization ended before delivery.
 func (a *actor) finishDial(ctx context.Context, s *session, gen uint64, endpointIdx int) {
 	err := ctx.Err()
-	if !a.leaseLive() {
+	if a.removal.Load() != nil {
+		err = ErrPeerRemoving
+	} else if a.retiring.Load() || !a.leaseLive() {
 		err = ErrLeaseExpired
 	}
 	if err != nil {
@@ -788,9 +807,9 @@ func (a *actor) onDial(e event) {
 	if e.gen == a.pendingGen {
 		a.dialing = false
 	}
-	if !a.leaseLive() || a.ownStop || e.gen != a.pendingGen || (a.state != WaitConnAck && a.state != WaitConnAckElect) {
+	if a.retiring.Load() || !a.leaseLive() || a.ownStop || e.gen != a.pendingGen || (a.state != WaitConnAck && a.state != WaitConnAckElect) {
 		if e.s != nil {
-			e.s.close()
+			a.closeSession(e.s)
 		}
 		if a.state == Closed && a.tcTimer == nil {
 			a.scheduleReconnect()
@@ -830,9 +849,9 @@ func (a *actor) onCER(e event) {
 	if e.s == nil || e.meta == nil {
 		return
 	}
-	if !a.leaseLive() || a.state == Closing || a.m.isClosing() || a.ownStop {
+	if a.retiring.Load() || !a.leaseLive() || a.state == Closing || a.m.isClosing() || a.ownStop {
 		a.m.report(e.s, e.msg, errors.New("peer: CER while closing; closing connection"))
-		e.s.close()
+		a.closeSession(e.s)
 		a.protocolError(e.s.c, e.msg, diam.ProtocolHandshakeState, 0, true, diam.ProtocolReplyNone, 0)
 		return
 	}
@@ -914,6 +933,9 @@ func (a *actor) onGone(s *session) {
 	if s == nil {
 		return
 	}
+	if r := a.removal.Load(); r != nil && a.active == s && (a.pendingStop || a.state == Closing && s.terminal.Load()) && r.err == nil {
+		r.err = net.ErrClosed
+	}
 	if s == a.i {
 		old := a.state
 		wasActive := s == a.active
@@ -941,6 +963,13 @@ func (a *actor) onGone(s *session) {
 	}
 }
 func (a *actor) stop(cause sm.DisconnectCause) {
+	if r := a.removal.Load(); r != nil {
+		// Close preempts application grace, preserving the committed cause.
+		cause = r.cause
+		if r.grace != nil {
+			r.grace.Stop()
+		}
+	}
 	a.ownStop = true
 	a.retiring.Store(true)
 	if a.dialCancel != nil {
@@ -962,6 +991,9 @@ func (a *actor) stop(cause sm.DisconnectCause) {
 			// until WrittenStage transitions the core from SendingCEA to Open.
 			a.pendingStop = true
 			a.pendingStopCause = cause
+			if a.removal.Load() != nil {
+				a.arm(a.closingTimeout())
+			}
 			return
 		}
 	}
@@ -1068,7 +1100,13 @@ func (a *actor) step(ev psmEvent, s *session, msg *diam.Message) {
 		}
 	case iDPA, rDPA:
 		a.stopTimer()
-		s.close()
+		// RFC 6733 §5.4.2. During shutdown closeOwnedSessions owns the
+		// transport deadline, including the initiator and responder slots.
+		if a.removal.Load() == nil && !a.m.isClosing() {
+			s.close()
+		} else if s != nil {
+			s.dpaCompleted.Store(true)
+		}
 		a.active, a.meta = nil, nil
 		if !a.ownStop && !a.m.isClosing() {
 			reason := errors.New("peer: disconnected")

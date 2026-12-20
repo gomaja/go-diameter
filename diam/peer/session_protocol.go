@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -291,6 +292,23 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 	a, _ := s.binding()
 	// Diagnostics precede transport closure and observer publication.
 	for _, e := range es {
+		if e.Kind == protocol.Notify && a != nil && a.active == s {
+			if r := a.removal.Load(); r != nil {
+				n := e.Notification
+				switch {
+				case n.Protocol == diam.ProtocolDisconnectTimeout || n.Kind == protocol.DisconnectNotice && n.Outcome == protocol.TimedOut:
+					r.err = context.DeadlineExceeded
+					s.forceCloseAsync()
+				case n.Kind == protocol.DisconnectNotice && n.Outcome != protocol.Completed:
+					r.err = net.ErrClosed
+					if in.Err != nil {
+						r.err = in.Err
+					}
+				case n.Kind == protocol.DisconnectNotice && n.ResultCode != diam.Success:
+					r.err = fmt.Errorf("peer: DPA Result-Code %d", n.ResultCode)
+				}
+			}
+		}
 		if e.Kind == protocol.Notify && e.Notification.Kind == protocol.HandshakeNotice && in.Kind == protocol.ReserveResult && e.Notification.Handshake.Err() != nil && a != nil && a.i == s {
 			a.failLocal("build CER", e.Notification.Handshake.Err())
 		}
@@ -298,6 +316,7 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 			s.recordProtocol(in, e.Notification)
 		}
 	}
+effects:
 	for _, e := range es {
 		switch e.Kind {
 		case protocol.ReserveIDs:
@@ -404,7 +423,11 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 					workDone()
 				}
 				s.m.reportLocal(s, e.Input.Message, "peer: held message queue full before handshake completion; closing connection", ErrQueueFull)
-				s.close()
+				if a != nil {
+					a.closeSession(s)
+				} else {
+					s.close()
+				}
 			}
 		case protocol.ValidatedCER:
 			s.cerRequest = in.Message
@@ -413,7 +436,7 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 				s.m.mu.RLock()
 				a = s.m.peers[identity(s.meta.OriginHost)]
 				s.m.mu.RUnlock()
-				if a == nil {
+				if a == nil || a.retiring.Load() {
 					s.m.report(s, in.Message, fmt.Errorf("peer: unknown Origin-Host %s", s.meta.OriginHost))
 					s.applyProtocol(protocol.Input{Kind: protocol.RejectCandidate, Token: e.Token, ResultCode: diam.UnknownPeer, Message: in.Message}, d)
 					continue
@@ -440,6 +463,10 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 				continue
 			}
 			if !s.inbound {
+				if a.retiring.Load() {
+					a.closeSession(s)
+					continue
+				}
 				if err := a.admitDiscovery(s, s.meta); err != nil {
 					a.fail(err)
 					continue
@@ -460,6 +487,9 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 				a.deferRoutingPublish = true
 				s.applyProtocol(protocol.Input{Kind: protocol.ReleaseAdmission, Token: e.Token}, d)
 				s.replayHeld(d)
+				if s.beforeRoutingPublish != nil {
+					s.beforeRoutingPublish()
+				}
 				a.deferRoutingPublish = false
 				deferredManagerStop := a.pendingStop
 				deferredSessionStop := a.pendingStopSession == s
@@ -494,7 +524,7 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 				continue
 			}
 			if e.Message.Header.CommandFlags&diam.RequestFlag != 0 {
-				if !s.m.tryAdmitAppWork(&s.m.activeHandlers) {
+				if !s.m.tryAdmitAppWork(&s.m.activeHandlers, a) {
 					d.drainReject = true
 					continue
 				}
@@ -525,11 +555,20 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 						} else {
 							a.step(rDPA, s, in.Message)
 						}
+						if a.state == Closed {
+							continue effects // The DPA transition owns transport teardown.
+						}
 						break
 					}
 				}
 			}
-			s.close()
+			if a != nil {
+				a.closeSession(s)
+			} else if s.forceClosed.Load() {
+				s.forceCloseAsync()
+			} else {
+				s.close()
+			}
 		case protocol.Notify:
 			s.notifyProtocol(in, e.Notification, d)
 		}

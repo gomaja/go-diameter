@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,18 +31,21 @@ type sendResult struct {
 	err    error
 }
 type pendingAttempt struct {
-	hop        uint32
-	generation uint64
-	actor      *actor
-	writing    bool
-	unsent     bool // settled definitive NotSent before failover detaches the attempt
-	drain      bool // frozen at Closing; publication cannot create later eligibility
-	write      *diam.RequestWrite
+	hop          uint32
+	generation   uint64
+	actor        *actor
+	writing      bool
+	unsent       bool // settled definitive NotSent before failover detaches the attempt
+	transferring bool // hold removal grace until retry admission settles
+	grace        bool // allow an answer before administrative disconnect
+	drain        bool // frozen at Closing; publication cannot create later eligibility
+	write        *diam.RequestWrite
 }
 type pendingRequest struct {
 	msg                         *diam.Message
 	ctx                         context.Context
-	attempted                   map[*actor]bool
+	directHost                  string // configured final destination selected on any leg (RFC 6733 §5.5.4)
+	attemptedHosts              map[string]bool
 	entries                     map[*session]pendingAttempt
 	result                      chan sendResult
 	done, failovering, everSent bool
@@ -70,7 +74,7 @@ func destination(msg *diam.Message, code uint32) (string, error) {
 }
 
 func (m *Manager) usable(a *actor, app uint32) *session {
-	if a == nil || !a.leaseLive() || !a.discoveryAllows(app) {
+	if a == nil || a.retiring.Load() || !a.leaseLive() || !a.discoveryAllows(app) {
 		return nil
 	}
 	rs := a.routing.Load()
@@ -104,7 +108,13 @@ func (m *Manager) usable(a *actor, app uint32) *session {
 // selectPeer applies RFC 6733 §§6.1.1–6.1.6 for a request originating here.
 // A configured Destination-Host is the final destination and cannot fail over.
 // An unconfigured Destination-Host can be carried through a routed agent.
-func (m *Manager) selectPeer(msg *diam.Message, excluded map[*actor]bool) (*actor, *session, error) {
+func (m *Manager) selectPeer(msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.selectPeerLocked(msg, excluded)
+}
+
+func (m *Manager) selectPeerLocked(msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
 	if msg == nil || msg.Header == nil {
 		return nil, nil, ErrInvalidRequest
 	}
@@ -119,15 +129,13 @@ func (m *Manager) selectPeer(msg *diam.Message, excluded map[*actor]bool) (*acto
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	if m.closing {
 		return nil, nil, ErrFailover
 	}
 	if a := m.peers[host]; a != nil {
 		// RFC 6733 §5.5.4: no alternate peer can deliver to an unavailable
 		// configured final destination.
-		if !excluded[a] && a.discoveryRealm(realm) && a.discoveryMessageIdentities(msg) {
+		if !excluded[host] && a.discoveryRealm(realm) && a.discoveryMessageIdentities(msg) {
 			if s := m.usable(a, msg.Header.ApplicationID); s != nil {
 				return a, s, nil
 			}
@@ -143,7 +151,7 @@ func (m *Manager) selectPeer(msg *diam.Message, excluded map[*actor]bool) (*acto
 
 // selectRouteLocked requires m.mu.RLock and the normalized destination realm.
 // A nil message queries realm and application eligibility only.
-func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message, excluded map[*actor]bool) (*actor, *session, error) {
+func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
 	if realm == "" {
 		return nil, nil, ErrNoRoute
 	}
@@ -166,7 +174,7 @@ func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message,
 	}
 
 	candidate := func(a *actor) *session {
-		if excluded[a] || !a.discoveryRealm(realm) || (msg != nil && !a.discoveryMessageIdentities(msg)) {
+		if a == nil || excluded[identity(a.cfg.Host)] || !a.discoveryRealm(realm) || (msg != nil && !a.discoveryMessageIdentities(msg)) {
 			return nil
 		}
 		return m.usable(a, app)
@@ -185,6 +193,25 @@ func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message,
 		}
 	}
 	return nil, nil, ErrUnableToDeliver
+}
+
+func (m *Manager) selectAlternate(p *pendingRequest, excluded map[string]bool) (*actor, *session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if p.directHost != "" {
+		return nil, nil, ErrUnableToDeliver
+	}
+	a, s, err := m.selectPeerLocked(p.msg, excluded)
+	if err == nil {
+		// RFC 6733 §5.5.4. A final destination can be added after the
+		// first send. Pin it before removal can race this reservation.
+		if host, _ := destination(p.msg, avp.DestinationHost); host == identity(a.cfg.Host) {
+			p.directHost = host
+		}
+	}
+	return a, s, err
 }
 
 func (m *Manager) cloneRequest(msg *diam.Message) (*diam.Message, error) {
@@ -229,7 +256,7 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 	if msg == nil || msg.Header == nil || msg.Header.CommandFlags&diam.RequestFlag == 0 || msg.Header.CommandFlags&diam.ErrorFlag != 0 || msg.Header.ApplicationID == 0 || msg.Header.CommandCode == diam.CapabilitiesExchange || msg.Header.CommandCode == diam.DeviceWatchdog || msg.Header.CommandCode == diam.DisconnectPeer {
 		return nil, ErrInvalidRequest
 	}
-	if !m.tryAdmitAppWork(&m.activeSends) {
+	if !m.tryAdmitAppWork(&m.activeSends, nil) {
 		if m.isClosing() {
 			return nil, ErrFailover
 		}
@@ -270,13 +297,18 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		return nil, err
 	}
 	copy.Header.EndToEndID = id
-	p := &pendingRequest{msg: copy, ctx: ctx, attempted: make(map[*actor]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
+	p := &pendingRequest{msg: copy, ctx: ctx, attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
+	// The selected actor is immutable. A match proves that the locked lookup
+	// selected a configured final destination, even if it has since disappeared.
+	if host == identity(a.cfg.Host) {
+		p.directHost = host
+	}
 	// Arm the logical deadline before any reservation: a closing session can
 	// hand the request to another peer before queue admission returns.
 	timer := m.cfg.Clock.AfterFunc(m.cfg.Timers.Request, func() { m.complete(p, nil, ErrRequestTimeout) })
 	defer timer.Stop()
 	var lastUnsentErr error
-	excluded := make(map[*actor]bool)
+	excluded := make(map[string]bool)
 	for {
 		if err := ctx.Err(); err != nil {
 			m.complete(p, nil, err)
@@ -298,11 +330,12 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 			m.complete(p, nil, err)
 			break
 		}
-		excluded[a] = true
+		key := identity(a.cfg.Host)
+		excluded[key] = true
 		m.pendingMu.Lock()
-		p.attempted[a] = true
+		p.attemptedHosts[key] = true
 		m.pendingMu.Unlock()
-		a, s, err = m.selectPeer(copy, excluded)
+		a, s, err = m.selectAlternate(p, excluded)
 		if err != nil {
 			if lastUnsentErr != nil {
 				m.complete(p, nil, lastUnsentErr)
@@ -363,7 +396,7 @@ func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retran
 	p.current = s
 	p.unsentRetry = false
 	p.unsentCause = nil
-	p.attempted[a] = true
+	p.attemptedHosts[identity(a.cfg.Host)] = true
 	m.pendingMu.Unlock()
 	var enqueuedAt, writeDeadline time.Time
 	if m.cfg.Timers.Write > 0 {
@@ -498,6 +531,9 @@ func (m *Manager) releasePendingLocked(s *session, p *pendingRequest, attempt pe
 		delete(m.pending[s], attempt.hop)
 		if attempt.actor != nil {
 			attempt.actor.pendingCount--
+			if attempt.grace || attempt.transferring {
+				attempt.actor.signalRemoval()
+			}
 		}
 		if len(m.pending[s]) == 0 {
 			delete(m.pending, s)
@@ -604,7 +640,7 @@ func (m *Manager) closeAdmission(s *session) {
 	}
 	s.closing.Store(true)
 	var unsent []*pendingRequest
-	for hop, p := range m.pending[s] {
+	for _, p := range m.pending[s] {
 		attempt := p.entries[s]
 		attempt.drain = attempt.writing && !attempt.unsent
 		if s.requests != nil {
@@ -616,13 +652,7 @@ func (m *Manager) closeAdmission(s *session) {
 		if p.done || attempt.drain {
 			continue
 		}
-		if attempt.write != nil {
-			attempt.write.Cancel()
-		}
-		delete(m.pending[s], hop)
-		if attempt.actor != nil {
-			attempt.actor.pendingCount--
-		}
+		m.releasePendingLocked(s, p, attempt)
 		delete(p.entries, s)
 		if p.current == s {
 			p.current = nil
@@ -665,11 +695,26 @@ func (m *Manager) failoverSession(s *session) {
 		return
 	}
 	m.pendingMu.Lock()
-	var requests []*pendingRequest
+	var requests, failed []*pendingRequest
 	for hop, p := range m.pending[s] {
 		attempt, ok := p.entries[s]
 		if !ok {
 			delete(m.pending[s], hop)
+			continue
+		}
+		if attempt.actor != nil && attempt.actor.removal.Load() != nil && isSessionClosed(s) {
+			// A removed leg can no longer win the answer race. A transferred
+			// request retains only its other legs. Grace ends with this session.
+			m.releasePendingLocked(s, p, attempt)
+			delete(p.entries, s)
+			if p.current == s && !p.done {
+				if attempt.grace {
+					failed = append(failed, p)
+				} else if !p.failovering {
+					p.failovering = true
+					requests = append(requests, p)
+				}
+			}
 			continue
 		}
 		// Atomically distinguish an attempt that never reached the transport
@@ -707,6 +752,9 @@ func (m *Manager) failoverSession(s *session) {
 		delete(m.pending, s)
 	}
 	m.pendingMu.Unlock()
+	for _, p := range failed {
+		m.complete(p, nil, ErrFailover)
+	}
 	for _, p := range requests {
 		m.retry(p)
 	}
@@ -749,6 +797,26 @@ func isSessionClosed(s *session) bool {
 	}
 }
 
+// finishRemovalTransferLocked runs under pendingMu. An alternate that
+// rejected queue admission may already have cleared p.current.
+func (p *pendingRequest) finishRemovalTransferLocked(placed bool) bool {
+	restored := false
+	for s, attempt := range p.entries {
+		if !attempt.transferring {
+			continue
+		}
+		attempt.transferring = false
+		if !placed && !restored && !isSessionClosed(s) && !s.closing.Load() && !attempt.unsent {
+			attempt.grace = true
+			p.current = s
+			restored = true
+		}
+		p.entries[s] = attempt
+		attempt.actor.signalRemoval()
+	}
+	return restored
+}
+
 func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 	m.pendingMu.Lock()
 	if p.done {
@@ -756,19 +824,20 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 		m.pendingMu.Unlock()
 		return
 	}
-	excluded := make(map[*actor]bool, len(p.attempted))
-	for a := range p.attempted {
-		excluded[a] = true
-	}
+	excluded := maps.Clone(p.attemptedHosts)
 	m.pendingMu.Unlock()
 	lastErr := cause
 	for {
-		a, s, err := m.selectPeer(p.msg, excluded)
+		a, s, err := m.selectAlternate(p, excluded)
 		if err != nil {
 			m.pendingMu.Lock()
 			everSent := p.everSent
 			p.failovering = false
+			waiting := p.done || p.finishRemovalTransferLocked(false)
 			m.pendingMu.Unlock()
+			if waiting {
+				return
+			}
 			if lastErr != nil {
 				if !everSent {
 					m.complete(p, nil, lastErr)
@@ -781,17 +850,10 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 			return
 		}
 		if err := m.reserveAndSend(p, a, s, true, true); err != nil {
-			if errors.Is(err, ErrPendingFull) {
-				m.pendingMu.Lock()
-				p.failovering = false
-				m.pendingMu.Unlock()
-				m.complete(p, nil, err)
-				return
-			}
-			if errors.Is(err, ErrQueueFull) {
+			if errors.Is(err, ErrPendingFull) || errors.Is(err, ErrQueueFull) {
 				lastErr = err
 			}
-			excluded[a] = true
+			excluded[identity(a.cfg.Host)] = true
 			continue
 		}
 		m.pendingMu.Lock()
@@ -806,7 +868,7 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 			}
 			p.unsentRetry = false
 			p.unsentCause = nil
-			excluded[a] = true
+			excluded[identity(a.cfg.Host)] = true
 			m.pendingMu.Unlock()
 			continue
 		}
@@ -822,7 +884,10 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 		} else if p.current == s {
 			sessionDead := s.isRetired() || isSessionClosed(s)
 			closingUnsent := s.closing.Load() && !attempt.drain
-			unusable := !s.closing.Load() && m.usable(a, p.msg.Header.ApplicationID) != s
+			// Removal can commit while this loop still owns the retry.
+			// A sent leg may retain answer ownership in Closing even when
+			// the loop must immediately transfer the request to another peer.
+			unusable := !attempt.grace && (a.removal.Load() != nil || !s.closing.Load() && m.usable(a, p.msg.Header.ApplicationID) != s)
 			if sessionDead || closingUnsent || unusable {
 				unsent := !attempt.writing || attempt.unsent || closingUnsent
 				if attempt.write != nil && attempt.write.CancelIfUnsent() {
@@ -839,11 +904,12 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 			}
 		}
 		if needsRetry {
-			excluded[a] = true
+			excluded[identity(a.cfg.Host)] = true
 			m.pendingMu.Unlock()
 			continue
 		}
 		p.failovering = false
+		p.finishRemovalTransferLocked(true)
 		m.pendingMu.Unlock()
 		// A writer can close the newly queued leg right after releasing
 		// failovering; recheck so that closure cannot be missed.

@@ -353,6 +353,9 @@ func (s *session) finishRequest(workDone func()) {
 		workDone()
 	}
 	s.handlersInFlight.Add(-1)
+	if a, _ := s.binding(); a != nil && a.handlersInFlight.Add(-1) == 0 {
+		a.signalRemoval()
+	}
 	s.m.finishAppWork(&s.m.activeHandlers)
 	s.m.wg.Done()
 }

@@ -557,15 +557,47 @@ func (m *Manager) forgetRetiredActor(a *actor) {
 func (a *actor) closeOwnedSessions() {
 	a.retiring.Store(true)
 	forced := a.m.forced.Load()
+	deadline := time.Now().Add(a.closingTimeout())
+	seen := make(map[*session]bool)
 	closeSession := func(s *session) {
-		if s == nil {
+		if s == nil || seen[s] {
 			return
 		}
-		if forced || a.m.forced.Load() {
+		seen[s] = true
+		if forced || a.m.forced.Load() || s.forceClosed.Load() {
 			s.forceCloseAsync()
 			return
 		}
-		s.close()
+		// A committed rejection gets a chance to reach the wire. Share
+		// one deadline with transport teardown, which can block even after
+		// a successful DPA (RFC 6733 §5.4.2).
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		wait := func(done <-chan struct{}) bool {
+			select {
+			case <-done:
+				return true
+			case <-timer.C:
+				if r := a.removal.Load(); r != nil && r.err == nil {
+					r.err = context.DeadlineExceeded
+				}
+			case <-a.forceCh:
+			}
+			return false
+		}
+		if s.terminal.Load() && !s.dpaCompleted.Load() && !wait(s.closed) {
+			s.forceCloseAsync()
+			return
+		}
+		done := make(chan struct{})
+		go func() {
+			s.close()
+			close(done)
+		}()
+		if wait(done) {
+			return
+		}
+		s.forceCloseAsync()
 	}
 	a.m.mu.RLock()
 	sessions := make([]*session, 0, len(a.m.sessions))
@@ -576,20 +608,11 @@ func (a *actor) closeOwnedSessions() {
 	for _, s := range sessions {
 		owner, _ := s.binding()
 		if owner == a {
-			// A committed rejection still gets its bounded opportunity to reach
-			// the wire before this actor retires its unattached sessions, unless
-			// shutdown has already been forced.
-			if !forced && !a.m.forced.Load() && s.terminal.Load() {
-				timer := time.NewTimer(a.closingTimeout())
-				select {
-				case <-s.closed:
-				case <-timer.C:
-				}
-				timer.Stop()
-			}
 			closeSession(s)
 		}
 	}
+	closeSession(a.i)
+	closeSession(a.r)
 	for {
 		select {
 		case e := <-a.events:

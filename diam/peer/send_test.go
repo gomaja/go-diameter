@@ -149,7 +149,7 @@ func TestConfiguredDestinationNeverFallsThroughToRoute(t *testing.T) {
 	}
 	actors[0].meta.Applications = []uint32{4}
 	actors[0].publish(nil)
-	if a, _, err := m.selectPeer(request, map[*actor]bool{actors[0]: true}); a != nil || !errors.Is(err, ErrUnableToDeliver) {
+	if a, _, err := m.selectPeer(request, map[string]bool{identity(actors[0].cfg.Host): true}); a != nil || !errors.Is(err, ErrUnableToDeliver) {
 		t.Fatalf("failed final destination rerouted to %v: %v", a, err)
 	}
 }
