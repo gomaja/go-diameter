@@ -35,6 +35,9 @@ func (b *byteCountWriter) Write(p []byte) (int, error) {
 // physicalConn owns transport operations across handler-visible generations.
 // Its single reader retains TCP read-ahead during an opt-in CER renewal.
 type physicalConn struct {
+	kind               Transport
+	pendingTLS         *tlsSetup
+	security           atomic.Pointer[SecurityState]
 	server             *Server
 	rwc, original      net.Conn
 	reader             *bufio.Reader
@@ -65,40 +68,6 @@ func (srv *Server) retirementTimeout() time.Duration {
 		return srv.RetirementTimeout
 	}
 	return defaultRetirementTimeout
-}
-
-// adoptConn validates caller-owned transports before any reader or hook starts.
-// Never call Close through a malformed chain: it may delegate around a cycle.
-func (srv *Server) adoptConn(original net.Conn) (*conn, error) {
-	base, secure, err := transport.InspectConn(original)
-	if err != nil {
-		return nil, err
-	}
-	rw := original
-	switch base.(type) {
-	case *sctp.Conn, *SCTPConn:
-		if secure {
-			_ = original.Close()
-			return nil, ErrTLSOverSCTPUnsupported
-		}
-	}
-	if raw, ok := original.(*sctp.Conn); ok {
-		rw, err = NewSCTPConn(raw)
-		if err != nil {
-			_ = raw.Close()
-			return nil, err
-		}
-		base = rw
-	}
-	if adapter, ok := base.(*SCTPConn); ok {
-		limits := srv.DecodeLimits
-		if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
-			adapter.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
-		}
-	}
-	c := srv.newConn(rw)
-	c.owner.original = original
-	return c, nil
 }
 
 func (p *physicalConn) newGeneration(old *conn) *conn {

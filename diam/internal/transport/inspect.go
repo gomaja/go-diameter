@@ -53,6 +53,9 @@ func inspectConn(c net.Conn, depth int) (base net.Conn, secure bool, err error) 
 		var next func() net.Conn
 		switch w := c.(type) {
 		case interface{ NetConn() net.Conn }:
+			if _, ambiguous := c.(interface{ Unwrap() net.Conn }); ambiguous {
+				return nil, false, errors.New("diam: ambiguous connection wrapper")
+			}
 			next = w.NetConn
 		case interface{ Unwrap() net.Conn }:
 			next = w.Unwrap
@@ -63,6 +66,9 @@ func inspectConn(c net.Conn, depth int) (base net.Conn, secure bool, err error) 
 			return nil, false, errors.New("diam: too many connection wrappers")
 		}
 		if _, ok := c.(*tls.Conn); ok {
+			if secure {
+				return nil, false, errors.New("diam: nested TLS connections")
+			}
 			secure = true
 		}
 		if v.Kind() == reflect.Pointer {

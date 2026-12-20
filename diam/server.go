@@ -385,7 +385,9 @@ func (c *conn) decodeSnapshot() *dict.Snapshot {
 }
 
 // Serve a new connection.
-func (c *conn) serve() {
+func (c *conn) serve() { c.serveContext(context.Background()) }
+
+func (c *conn) serveContext(ctx context.Context) {
 	c.serving.Store(true)
 	p := c.owner
 	defer func() {
@@ -420,18 +422,9 @@ func (c *conn) serve() {
 		c.server.untrackConn(c)
 		close(p.done)
 	}()
-	if tlsConn, ok := c.rwc.(*tls.Conn); ok && c.tlsState.Load() == nil {
-		stage, err := c.handshakeTLS(tlsConn)
-		if err == nil {
-			st := tlsConn.ConnectionState()
-			c.tlsState.Store(&st)
-		}
-		close(c.handshakeDone)
-		if err != nil {
-			c.log(slog.LevelDebug, "diam: TLS handshake failed; closing connection",
-				slog.String("stage", stage), slog.Any(logKeyError, err))
-			return
-		}
+	if stage, err := c.establish(ctx); err != nil {
+		c.log(slog.LevelDebug, "diam: TLS handshake failed; closing connection", slog.String("stage", stage), slog.Any(logKeyError, err))
+		return
 	}
 	c.accept()
 	if cb := c.server.OnNewConnection; cb != nil {
@@ -527,7 +520,7 @@ func (c *conn) serve() {
 // handshakeTLS bounds only the handshake of an accepted connection. RFC 6733
 // §2.1 and §13 require TLS before Diameter messages, so the normal message
 // read deadline starts later.
-func (c *conn) handshakeTLS(tlsConn *tls.Conn) (string, error) {
+func (c *conn) handshakeTLS(ctx context.Context, tlsConn *tls.Conn) (string, error) {
 	var limit time.Duration
 	if c.accepted {
 		limit = c.server.tlsHandshakeTimeout()
@@ -537,7 +530,7 @@ func (c *conn) handshakeTLS(tlsConn *tls.Conn) (string, error) {
 			return "set_deadline", err
 		}
 	}
-	err := tlsConn.Handshake()
+	err := tlsConn.HandshakeContext(ctx)
 	if err != nil {
 		if limit > 0 {
 			_ = tlsConn.SetDeadline(time.Time{})
@@ -2421,6 +2414,10 @@ func (srv *Server) ListenAndServe() (err error) {
 // Serve retries transient accept errors with a capped exponential backoff.
 // Serve returns ErrServerClosed after srv.Close is called.
 func (srv *Server) Serve(l net.Listener) error {
+	return srv.serveListener(context.Background(), l, nil)
+}
+
+func (srv *Server) serveListener(ctx context.Context, l net.Listener, ep *Endpoint) error {
 	if !srv.trackListener(l, true) {
 		return ErrServerClosed
 	}
@@ -2449,6 +2446,9 @@ func (srv *Server) Serve(l net.Listener) error {
 				timer := time.NewTimer(tempDelay)
 				select {
 				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
 				case <-stopCh:
 					timer.Stop()
 					return ErrServerClosed
@@ -2460,7 +2460,7 @@ func (srv *Server) Serve(l net.Listener) error {
 			return e
 		}
 		tempDelay = 0
-		c, err := srv.adoptConn(rw)
+		c, err := srv.prepareConn(rw, ep, RoleServer)
 		if err != nil {
 			// A failed subscription affects only the newly accepted association.
 			if raw, ok := rw.(*sctp.Conn); ok && raw != nil {
@@ -2474,7 +2474,7 @@ func (srv *Server) Serve(l net.Listener) error {
 			_ = rw.Close()
 			return ErrServerClosed
 		}
-		go c.serve()
+		go c.serveContext(ctx)
 	}
 }
 
