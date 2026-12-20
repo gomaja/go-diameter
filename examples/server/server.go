@@ -21,7 +21,6 @@ import (
 	"flag"
 	"log"
 	"net/http"
-
 	_ "net/http/pprof"
 
 	"github.com/gomaja/go-diameter/diam"
@@ -36,8 +35,8 @@ func main() {
 	ppaddr := flag.String("pprof_addr", ":9000", "address in form of ip:port for the pprof server")
 	host := flag.String("diam_host", "server", "diameter identity host")
 	realm := flag.String("diam_realm", "go-diameter", "diameter identity realm")
-	certFile := flag.String("cert_file", "", "tls certificate file (optional)")
-	keyFile := flag.String("key_file", "", "tls key file (optional)")
+	certFile := flag.String("cert_file", "", "TLS/TCP certificate file (optional)")
+	keyFile := flag.String("key_file", "", "TLS/TCP key file (optional)")
 	silent := flag.Bool("s", false, "silent mode, useful for benchmarks")
 	flag.Parse()
 
@@ -81,7 +80,7 @@ func main() {
 func listen(addr, cert, key string, handler diam.Handler, dictionary *dict.Parser) error {
 	// Start listening for connections.
 	if len(cert) > 0 && len(key) > 0 {
-		log.Println("Starting secure diameter server on", addr)
+		log.Println("Starting Diameter TLS/TCP server on", addr)
 		return diam.ListenAndServeTLS(addr, cert, key, handler, dictionary)
 	}
 	log.Println("Starting diameter server on", addr)

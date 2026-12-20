@@ -2,7 +2,6 @@ package peer
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,9 +14,11 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
 	"github.com/gomaja/go-diameter/diam/sm"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
+	"github.com/gomaja/go-sctp"
 )
 
 type event struct {
@@ -746,6 +747,9 @@ func (a *actor) finishDial(ctx context.Context, s *session, gen uint64, endpoint
 }
 
 func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen uint64) (*session, error) {
+	if err := validateEndpointTLS(e); err != nil {
+		return nil, err
+	}
 	network := e.Network
 	if network == "" {
 		network = "tcp"
@@ -768,30 +772,38 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 	var c diam.Conn
 	var err error
 	if m.cfg.Dial != nil {
-		var raw net.Conn
-		raw, err = m.cfg.Dial(ctx, e)
-		if err == nil {
-			if e.TLSConfig != nil {
-				cfg := e.TLSConfig.Clone()
-				if cfg.ServerName == "" {
-					cfg.ServerName, _, _ = net.SplitHostPort(e.Address)
-				}
-				client := tls.Client(raw, cfg)
-				if err = client.HandshakeContext(ctx); err != nil {
-					_ = raw.Close()
-					return nil, err
-				}
-				raw = client
+		raw, dialErr := m.cfg.Dial(ctx, e)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		if e.TLSConfig != nil {
+			base, checkErr := transport.InspectTLSBase(raw)
+			if checkErr != nil {
+				return nil, checkErr
 			}
-			if err = ctx.Err(); err != nil {
+			switch base.(type) {
+			case *sctp.Conn, *diam.SCTPConn:
+				_ = raw.Close()
+				return nil, diam.ErrTLSOverSCTPUnsupported
+			}
+			cfg := e.TLSConfig.Clone()
+			if cfg.ServerName == "" {
+				cfg.ServerName, _, _ = net.SplitHostPort(e.Address)
+			}
+			client := transport.TLSClient(raw, e.Address, cfg)
+			if err := client.HandshakeContext(ctx); err != nil {
 				_ = raw.Close()
 				return nil, err
 			}
-			c, err = srv.NewConn(raw)
-			if err != nil {
+			raw = client
+		}
+		if err := ctx.Err(); err != nil {
+			if _, _, checkErr := transport.InspectConn(raw); checkErr == nil {
 				_ = raw.Close()
 			}
+			return nil, err
 		}
+		c, err = srv.NewConn(raw)
 	} else {
 		srv.LocalAddr, err = endpointLocalAddr(e)
 		if err != nil {

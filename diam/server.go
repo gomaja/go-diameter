@@ -1832,7 +1832,6 @@ type Server struct {
 	// For built-in SCTP transports, Conn.Connection() returns *SCTPConn; call
 	// its embedded Conn.PRSupported(). For a connection accepted from a Listen
 	// listener, Connection() returns the original *sctp.Conn directly.
-	// For TLS, first unwrap *tls.Conn with NetConn().
 	SCTPPartialReliability bool
 
 	// SCTPConfig optionally overrides default SCTP association parameters
@@ -2461,18 +2460,15 @@ func (srv *Server) Serve(l net.Listener) error {
 			return e
 		}
 		tempDelay = 0
-		original := rw
-		if raw, ok := rw.(*sctp.Conn); ok {
-			adapter, err := NewSCTPConn(raw)
-			if err != nil {
+		c, err := srv.adoptConn(rw)
+		if err != nil {
+			// A failed subscription affects only the newly accepted association.
+			if raw, ok := rw.(*sctp.Conn); ok && raw != nil {
 				srv.logger().Warn("diam: subscribe accepted SCTP connection; closing connection", "error", err)
-				_ = rw.Close()
 				continue
 			}
-			rw = adapter
+			return err
 		}
-		c := srv.newConn(rw)
-		c.owner.original = original
 		c.accepted = true
 		if !srv.trackConn(c) {
 			_ = rw.Close()
@@ -2525,6 +2521,9 @@ func ListenAndServe(addr string, handler Handler, dp *dict.Parser) error {
 // If srv.Network is blank, "tcp" is used
 // If srv.Addr is blank, ":5868" is used (RFC 6733 §2.1, Verified Erratum 3997).
 func (srv *Server) ListenAndServeTLS(certFile, keyFile string) (err error) {
+	if isSCTPNetwork(srv.Network) {
+		return ErrTLSOverSCTPUnsupported
+	}
 	network := srv.Network
 	if len(network) == 0 {
 		network = "tcp"
@@ -2543,7 +2542,7 @@ func (srv *Server) ListenAndServeTLS(certFile, keyFile string) (err error) {
 			return err
 		}
 	}
-	conn, err := multistreamListen(network, addr, srv.SCTPPartialReliability, srv.SCTPConfig)
+	conn, err := net.Listen(network, addr)
 	if err != nil {
 		return err
 	}
@@ -2560,8 +2559,7 @@ func (srv *Server) ListenAndServeTLS(certFile, keyFile string) (err error) {
 // of the server's certificate followed by the CA's certificate.
 //
 // One can use generate_cert.go in crypto/tls to generate cert.pem and key.pem.
-// ListenAndServeNetworkTLS never offers PR-SCTP when an association is set up; see
-// Server.SCTPPartialReliability to opt in and for restarts.
+// ListenAndServeNetworkTLS rejects SCTP with ErrTLSOverSCTPUnsupported.
 func ListenAndServeNetworkTLS(network, addr string, certFile string, keyFile string, handler Handler, dp *dict.Parser) error {
 	server := &Server{Network: network, Addr: addr, Handler: handler, Dict: dp}
 	return server.ListenAndServeTLS(certFile, keyFile)

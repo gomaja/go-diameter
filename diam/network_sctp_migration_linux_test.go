@@ -19,49 +19,34 @@ func TestSCTPDialTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	singleDialer, err := getDialer("sctp", 120*time.Millisecond, nil, false, nil)
-	if err != nil {
-		t.Fatal(err)
+	start := time.Now()
+	result := make(chan struct {
+		conn net.Conn
+		err  error
+	}, 1)
+	go func() {
+		conn, err := multiDialer.Dial("sctp", "192.0.2.1:3868")
+		result <- struct {
+			conn net.Conn
+			err  error
+		}{conn, err}
+	}()
+	var conn net.Conn
+	select {
+	case r := <-result:
+		conn, err = r.conn, r.err
+	case <-time.After(620 * time.Millisecond):
+		t.Fatal("SCTP connect exceeded timeout plus 500ms margin")
 	}
-	for _, tc := range []struct {
-		name   string
-		dialer Dialer
-	}{
-		{"multistream", multiDialer},
-		{"single stream", singleDialer},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			start := time.Now()
-			result := make(chan struct {
-				conn net.Conn
-				err  error
-			}, 1)
-			go func() {
-				conn, err := tc.dialer.Dial("sctp", "192.0.2.1:3868")
-				result <- struct {
-					conn net.Conn
-					err  error
-				}{conn, err}
-			}()
-			var conn net.Conn
-			var err error
-			select {
-			case r := <-result:
-				conn, err = r.conn, r.err
-			case <-time.After(620 * time.Millisecond):
-				t.Fatal("SCTP connect exceeded timeout plus 500ms margin")
-			}
-			if conn != nil {
-				_ = conn.Close()
-				t.Skip("192.0.2.1 answered; the silent-peer timeout needs an OUTPUT blackhole")
-			}
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Skipf("192.0.2.1 did not remain silent (error %v); install an OUTPUT DROP rule", err)
-			}
-			if elapsed := time.Since(start); elapsed > 620*time.Millisecond {
-				t.Fatalf("connect timed out after %s, want at most 620ms", elapsed)
-			}
-		})
+	if conn != nil {
+		_ = conn.Close()
+		t.Skip("192.0.2.1 answered; the silent-peer timeout needs an OUTPUT blackhole")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Skipf("192.0.2.1 did not remain silent (error %v); install an OUTPUT DROP rule", err)
+	}
+	if elapsed := time.Since(start); elapsed > 620*time.Millisecond {
+		t.Fatalf("connect timed out after %s, want at most 620ms", elapsed)
 	}
 }
 

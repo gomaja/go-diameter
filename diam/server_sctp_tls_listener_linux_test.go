@@ -4,7 +4,6 @@ package diam
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"net"
 	"testing"
@@ -13,18 +12,15 @@ import (
 	"github.com/gomaja/go-sctp"
 )
 
-func TestBuiltInSCTPTLSListenerUsesRestartAdapter(t *testing.T) {
+func TestBuiltInSCTPListenerUsesRestartAdapter(t *testing.T) {
 	requireSCTP(t)
-	cert := generationCertificate(t)
 	accepted := make(chan Conn, 1)
 	srv := &Server{Network: "sctp4", Addr: "127.0.0.1:0",
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13,
-			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil }},
 		OnNewConnection: func(c Conn) { accepted <- c },
 	}
 	var serveErr error
 	finished := make(chan struct{})
-	go func() { serveErr = srv.ListenAndServeTLS("", ""); close(finished) }()
+	go func() { serveErr = srv.ListenAndServe(); close(finished) }()
 	t.Cleanup(func() {
 		_ = srv.Close()
 		select {
@@ -33,7 +29,7 @@ func TestBuiltInSCTPTLSListenerUsesRestartAdapter(t *testing.T) {
 				t.Errorf("serve: %v", serveErr)
 			}
 		case <-time.After(3 * time.Second):
-			t.Error("TLS listener did not terminate")
+			t.Error("SCTP listener did not terminate")
 		}
 	})
 	var addr net.Addr
@@ -53,7 +49,7 @@ func TestBuiltInSCTPTLSListenerUsesRestartAdapter(t *testing.T) {
 		}
 	}
 	if addr == nil {
-		t.Fatal("built-in TLS listener did not start")
+		t.Fatal("built-in SCTP listener did not start")
 	}
 	ra, err := sctp.ResolveAddr("sctp4", addr.String())
 	if err != nil {
@@ -66,21 +62,13 @@ func TestBuiltInSCTPTLSListenerUsesRestartAdapter(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = raw.Close() })
-	client := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13}) // #nosec G402 -- synthetic local certificate
-	if err := client.HandshakeContext(ctx); err != nil {
-		t.Fatal(err)
-	}
 	select {
 	case c := <-accepted:
-		tlsConn, ok := c.Connection().(*tls.Conn)
-		if !ok {
-			t.Fatalf("built-in TLS connection is %T", c.Connection())
-		}
-		adapter, ok := tlsConn.NetConn().(*SCTPConn)
+		adapter, ok := c.Connection().(*SCTPConn)
 		if !ok || !adapter.restartAware {
-			t.Fatalf("underlying TLS transport is %T; want restart-aware SCTP adapter", tlsConn.NetConn())
+			t.Fatalf("underlying SCTP transport is %T; want restart-aware SCTP adapter", c.Connection())
 		}
 	case <-ctx.Done():
-		t.Fatal("TLS handshake did not publish the accepted connection")
+		t.Fatal("SCTP association did not publish the accepted connection")
 	}
 }

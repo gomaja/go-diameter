@@ -4,7 +4,6 @@ package diam
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -43,9 +42,6 @@ func wantPRSCTP(t *testing.T, local, peer *sctp.Conn, offer, peerOffer bool) {
 }
 
 func rawPRSCTPConn(c net.Conn) *sctp.Conn {
-	if secured, ok := c.(*tls.Conn); ok {
-		c = secured.NetConn()
-	}
 	if adapter, ok := c.(*SCTPConn); ok {
 		return adapter.Conn
 	}
@@ -157,7 +153,7 @@ func TestSCTPPartialReliabilityDialers(t *testing.T) {
 	for _, tc := range []struct {
 		kind  string
 		offer bool
-	}{{"Server", false}, {"Server", true}, {"DialNetwork", false}} {
+	}{{"Server", false}, {"Server", true}, {"legacy", false}, {"legacy", true}, {"DialNetwork", false}} {
 		kind, offer := tc.kind, tc.offer
 		for _, peerOffer := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/offer=%t/peer=%t", kind, offer, peerOffer), func(t *testing.T) {
@@ -173,7 +169,9 @@ func TestSCTPPartialReliabilityDialers(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), testutil.SCTPTimeout)
 				defer cancel()
 				var c Conn
-				if kind == "Server" {
+				if kind == "legacy" {
+					c, err = (&Server{Network: "sctp4", Addr: listener.Addr().String(), SCTPPartialReliability: offer}).Dial(testutil.SCTPTimeout)
+				} else if kind == "Server" {
 					srv := &Server{Network: "sctp4", Addr: listener.Addr().String(), SCTPPartialReliability: offer}
 					c, err = srv.DialContext(ctx)
 				} else {

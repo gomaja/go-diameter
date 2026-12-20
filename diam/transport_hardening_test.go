@@ -908,9 +908,6 @@ func TestSCTPConnLimitsPartialDeliveryStreamValidationAndReadLock(t *testing.T) 
 
 	t.Run("incompatible_local_addr_rejected_for_sctp", func(t *testing.T) {
 		tcpAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
-		if _, err := getDialer("sctp4", 0, tcpAddr, false, nil); err == nil || !strings.Contains(err.Error(), "incompatible local address") {
-			t.Fatalf("getDialer(sctp4, *TCPAddr) = %v, want incompatible local address error", err)
-		}
 		if _, err := getMultistreamDialer("sctp", 0, tcpAddr, false, nil); err == nil || !strings.Contains(err.Error(), "incompatible local address") {
 			t.Fatalf("getMultistreamDialer(sctp, *TCPAddr) = %v, want incompatible local address error", err)
 		}
@@ -1537,25 +1534,23 @@ func TestShutdownWakesAnswerBlockedOnSemaphoreBeforeShutdown(t *testing.T) {
 	}
 }
 
-// TestSCTPDecodeLimitsAppliedThroughTLSAndPartialDeliveryAborts verifies that
-// TLS-wrapped SCTP connections inherit DecodeLimits and partial-delivery aborts
-// terminate the transport abortively.
-func TestSCTPDecodeLimitsAppliedThroughTLSAndPartialDeliveryAborts(t *testing.T) {
-	t.Run("tls_wrapping_sctp_inherits_stream_buffer_limits", func(t *testing.T) {
+func TestSCTPDecodeLimitsAndPartialDeliveryAborts(t *testing.T) {
+	t.Run("native_sctp_inherits_stream_buffer_limits", func(t *testing.T) {
 		msc := newRestartSCTPConn(nil)
-		tlsWrapped := tls.Client(msc, &tls.Config{ServerName: "example.net", MinVersion: tls.VersionTLS13})
 		srv := &Server{
 			DecodeLimits: DecodeLimits{
 				MaxBufferedStreamBytes: 4096,
 				MaxBufferedStreams:     3,
 			},
 		}
-		_ = srv.newConn(tlsWrapped)
+		if _, err := srv.adoptConn(msc); err != nil {
+			t.Fatal(err)
+		}
 		msc.streamBuffMu.Lock()
 		gotBytes, gotStreams := msc.maxBufferedBytes, msc.maxBufferedStreams
 		msc.streamBuffMu.Unlock()
 		if gotBytes != 4096 || gotStreams != 3 {
-			t.Fatalf("TLS-wrapped SCTPConn limits = (%d, %d), want (4096, 3)", gotBytes, gotStreams)
+			t.Fatalf("SCTPConn limits = (%d, %d), want (4096, 3)", gotBytes, gotStreams)
 		}
 	})
 

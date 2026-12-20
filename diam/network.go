@@ -6,12 +6,14 @@ package diam
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
 	"time"
 
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-sctp"
 )
 
@@ -130,22 +132,11 @@ type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-func getDialer(network string, timeout time.Duration, laddr net.Addr, partialReliability bool, sctpCfg *SCTPConfig) (Dialer, error) {
-	switch network {
-	case "sctp", "sctp4", "sctp6":
-		var la *sctp.Addr
-		if laddr != nil {
-			var ok bool
-			la, ok = laddr.(*sctp.Addr)
-			if !ok {
-				return nil, fmt.Errorf("diam: incompatible local address type %T for network %q (want *sctp.Addr)", laddr, network)
-			}
-		}
-		return sctpSingleStreamDialer{LocalAddr: la, Timeout: timeout, PartialReliability: partialReliability, Config: sctpCfg}, nil
-	default:
-		return &net.Dialer{Timeout: timeout, LocalAddr: laddr}, nil
-	}
-}
+// ErrTLSOverSCTPUnsupported reports an attempt to layer TLS directly over SCTP.
+// RFC 6733 §13 requires DTLS/SCTP (RFC 6083) or IPsec rather than TLS over SCTP.
+var ErrTLSOverSCTPUnsupported = errors.New("diam: TLS over SCTP is unsupported; use DTLS over SCTP or IPsec")
+
+func isSCTPNetwork(network string) bool { return transport.IsSCTPNetwork(network) }
 
 // getMultistreamDialer returns Dialer with multistreaming support when appropriate for the network/protocol.
 func getMultistreamDialer(network string, timeout time.Duration, laddr net.Addr, partialReliability bool, sctpCfg *SCTPConfig) (Dialer, error) {
@@ -194,10 +185,6 @@ func (d sctpDialer) DialContext(ctx context.Context, network, address string) (n
 	// RFC 9260 §5.2.4 / RFC 6458 §6.1.1: dialed associations also subscribe to
 	// EventAssocChange so peer restarts invalidate stale Diameter state.
 	return newRestartSCTPConn(conn), nil
-}
-
-func (d sctpSingleStreamDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	return sctpDialer(d).DialContext(ctx, network, address)
 }
 
 func resolveAddress(network, addr string) (net.Addr, error) {

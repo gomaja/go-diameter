@@ -48,7 +48,7 @@ import (
 
 func main() {
 	addr := flag.String("addr", "localhost:3868", "address in form of ip:port to connect to")
-	ssl := flag.Bool("ssl", false, "connect to server using tls")
+	ssl := flag.Bool("ssl", false, "connect using TLS over TCP only")
 	host := flag.String("diam_host", "client", "diameter identity host")
 	realm := flag.String("diam_realm", "go-diameter", "diameter identity realm")
 	certFile := flag.String("cert_file", "", "tls client certificate file (optional)")
@@ -57,7 +57,7 @@ func main() {
 	bench := flag.Bool("bench", false, "benchmark the server by sending ACR messages")
 	benchCli := flag.Int("bench_clients", 1, "number of client connections")
 	benchMsgs := flag.Int("bench_msgs", 1000, "number of ACR messages to send")
-	networkType := flag.String("network_type", "tcp", "protocol type tcp/sctp")
+	networkType := flag.String("network_type", "tcp", "tcp or sctp (TLS requires tcp)")
 
 	flag.Parse()
 	if len(*addr) == 0 {
