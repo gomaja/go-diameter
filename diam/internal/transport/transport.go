@@ -121,20 +121,29 @@ func ConnectionDispatchLimits(c any) (maxConcurrent, maxQueued int, ok bool) {
 	return 0, 0, false
 }
 
-// ProtocolControlMarker marks a protocol-owning handler (such as sm.StateMachine
-// or peer.Manager) so diam.Server routes base control messages (CER/CEA/DWR/DWA/
-// DPR/DPA) onto a dedicated control lane and separates protocol admission from
-// application handler execution so saturated application workers cannot starve
-// protocol traffic or answers.
-type ProtocolControlMarker struct{}
+// ProtocolControlMarker reserves separate server capacity for base controls.
+// The zero value leaves application execution to the protocol handler's queues.
+type ProtocolControlMarker struct {
+	inlineApplicationDispatch bool
+}
 
-func (ProtocolControlMarker) protocolControlDispatch() {}
+// NewProtocolControlMarker captures the application dispatch policy.
+func NewProtocolControlMarker(inline bool) ProtocolControlMarker {
+	return ProtocolControlMarker{inlineApplicationDispatch: inline}
+}
 
-// HasProtocolControlDispatch reports whether h opts into protocol-priority
-// dispatch for base controls and matched pending answers.
-func HasProtocolControlDispatch(h any) bool {
-	_, ok := h.(interface{ protocolControlDispatch() })
-	return ok
+func (m ProtocolControlMarker) protocolControlDispatch() bool {
+	return m.inlineApplicationDispatch
+}
+
+// ProtocolDispatch reports whether this handler layer owns protocol controls
+// and whether its application callbacks occupy server workers directly.
+func ProtocolDispatch(h any) (controls, inline bool) {
+	m, ok := h.(interface{ protocolControlDispatch() bool })
+	if !ok {
+		return false, false
+	}
+	return true, m.protocolControlDispatch()
 }
 
 // WriteCloseDefer defers automatic byte-stream closure on write failure until

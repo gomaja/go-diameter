@@ -212,7 +212,7 @@ func (s *acceptedHandshake) ensureDispatchLimitsLocked() (int, int, bool) {
 	return s.maxConcurrent, s.maxQueued, s.hasDispatchLimits
 }
 
-func (s *acceptedHandshake) executorForLocked(request bool) *boundedExecutor {
+func (s *acceptedHandshake) executorForLocked(m *diam.Message) *boundedExecutor {
 	if s.sm == nil {
 		return nil
 	}
@@ -220,7 +220,13 @@ func (s *acceptedHandshake) executorForLocked(request bool) *boundedExecutor {
 	if !ok || maxC <= 0 {
 		return nil
 	}
-	if request {
+	// Admit also covers registered base answers. Keep those on the answer
+	// executor, matching diam.isBaseControlMessage (RFC 6733 §§5.3–5.5).
+	_, inline := transport.ProtocolDispatch(s.sm)
+	if inline && (m.Header.ApplicationID != 0 || !base.IsCommand(m)) {
+		return nil
+	}
+	if m.Header.CommandFlags&diam.RequestFlag != 0 {
 		if s.reqExec == nil {
 			s.reqExec = newBoundedExecutor(maxC, maxQ, s.runQueuedApplication)
 		}

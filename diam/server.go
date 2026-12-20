@@ -699,18 +699,18 @@ func (c *conn) admitWhileDrainingLocked(m *Message, active int) bool {
 	return false
 }
 
-func hasProtocolControlDispatch(h Handler) bool {
+func protocolDispatch(h Handler) (controls, inline bool) {
 	for cur := h; cur != nil; {
-		if transport.HasProtocolControlDispatch(cur) {
-			return true
+		if controls, inline := transport.ProtocolDispatch(cur); controls {
+			return true, inline
 		}
 		u, ok := cur.(interface{ Unwrap() Handler })
 		if !ok {
-			return false
+			break
 		}
 		cur = u.Unwrap()
 	}
-	return false
+	return false, false
 }
 
 // resolveAcceptedRenewal walks the handler chain in outer-to-inner wrapper
@@ -778,10 +778,15 @@ func (c *conn) dispatch(m *Message) {
 	}
 	var releaseSem chan struct{}
 	if !draining && c.sem != nil {
-		if c.ctrlSem != nil && hasProtocolControlDispatch(c.dispatchHandler()) {
+		if controls, inline := protocolDispatch(c.dispatchHandler()); c.ctrlSem != nil && controls {
 			target := c.admSem
-			if isBaseControlMessage(m) {
+			switch {
+			case isBaseControlMessage(m):
 				target = c.ctrlSem
+			case inline:
+				// Admission has a minimum capacity of 16. Inline callbacks
+				// must respect the configured limit even when it is smaller.
+				target = c.sem
 			}
 			select {
 			case target <- struct{}{}:
@@ -1844,16 +1849,15 @@ type Server struct {
 	//   0 (default) - sequential dispatch: each message is handled to
 	//                 completion before the next is read. Preserves the
 	//                 historical Handler contract.
-	//   >0          - concurrent dispatch bounded by this many in-flight
-	//                 handlers per connection. For raw handlers, once reached
-	//                 the read loop blocks until a slot frees. For protocol
-	//                 handlers such as sm.StateMachine, protocol admission and
-	//                 base controls (CER/CEA/DWR/DWA/DPR/DPA) stay decoupled
-	//                 from application callbacks, bounding concurrent
-	//                 application requests and concurrent matched answers
-	//                 separately to MaxConcurrentHandlers while buffering
-	//                 excess work up to MaxQueuedHandlers (returning RFC 6733
-	//                 §7.1.3/§7.1.5 overload errors when full).
+	//   >0          - concurrent dispatch bounded per connection. Raw handlers
+	//                 block the reader when all slots are occupied. By default,
+	//                 sm.StateMachine applies this limit separately to requests
+	//                 and answers and queues excess work up to MaxQueuedHandlers.
+	//                 With sm.Settings.InlineApplicationDispatch, application
+	//                 requests and answers share this exact limit. Base controls
+	//                 (CER/CEA, DWR/DWA, DPR/DPA) retain separate workers, but a
+	//                 blocked application frame delays reads of later controls.
+	//                 Shutdown can dispatch matched answers on separate workers.
 	//   <0          - unbounded concurrent dispatch (not recommended for
 	//                 untrusted peers).
 	//
@@ -1887,7 +1891,9 @@ type Server struct {
 	// When the queue is full, excess application requests are rejected with
 	// DIAMETER_TOO_BUSY (3004, when Destination-Host is present per RFC 6733
 	// §7.1.3) or DIAMETER_UNABLE_TO_COMPLY (5012) without stalling protocol
-	// reads or watchdog/disconnect traffic.
+	// reads or watchdog/disconnect traffic. sm.Settings.InlineApplicationDispatch
+	// bypasses application queues and their overload responses. MaxQueuedHandlers
+	// still influences the independent control reply queue.
 	MaxQueuedHandlers int
 
 	// OnNewConnection, if non-nil, is invoked once per accepted connection

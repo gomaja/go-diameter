@@ -284,6 +284,7 @@ func New(cfg Config) (*Manager, error) {
 		{"SelectWatchdog", cfg.Settings.SelectWatchdog != nil, true},
 		{"EndToEnd", cfg.Settings.EndToEnd != nil, false},
 		{"AllowUntrackedAnswers", cfg.Settings.AllowUntrackedAnswers, false},
+		{"InlineApplicationDispatch", cfg.Settings.InlineApplicationDispatch, false},
 	} {
 		if hook.set {
 			if hook.watchdog {
@@ -294,6 +295,9 @@ func New(cfg Config) (*Manager, error) {
 			}
 			if hook.name == "AllowUntrackedAnswers" {
 				return nil, fmt.Errorf("peer: Settings.AllowUntrackedAnswers is not supported; Manager correlates answers by pending requests")
+			}
+			if hook.name == "InlineApplicationDispatch" {
+				return nil, fmt.Errorf("peer: Settings.InlineApplicationDispatch is not supported; Manager dispatches application handlers independently")
 			}
 			return nil, fmt.Errorf("peer: Settings.%s is not supported; use OnPeerEvent", hook.name)
 		}

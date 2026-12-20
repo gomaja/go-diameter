@@ -441,7 +441,7 @@ func (s *acceptedHandshake) prepareLockedWithMessage(effects []protocol.Effect, 
 				continue
 			}
 			isRequest := e.Message.Header.CommandFlags&diam.RequestFlag != 0
-			if exec := s.executorForLocked(isRequest); exec != nil {
+			if exec := s.executorForLocked(e.Message); exec != nil {
 				if isRequest {
 					done, ok := trackConnectionWork(s.conn)
 					if !ok {

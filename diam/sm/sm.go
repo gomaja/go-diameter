@@ -226,6 +226,20 @@ type Settings struct {
 	// backed by request tracking. Defaults to false (RFC 6733 §§3, 6.2.1).
 	AllowUntrackedAnswers bool
 
+	// InlineApplicationDispatch runs admitted application requests and answers
+	// synchronously within StateMachine.ServeDIAM on accepted and dialed
+	// connections. New captures this choice once.
+	//
+	// With positive Server.MaxConcurrentHandlers, both share that exact
+	// per-connection limit during normal dispatch, even below 16. Saturation
+	// blocks the reader and can delay protocol traffic behind an application
+	// frame. Avoid waiting for an answer on the same saturated connection.
+	// Server.Shutdown uses separate capacity for matched drain answers.
+	//
+	// The default retains independent bounded request and answer executors.
+	// Sequential (zero) and unbounded (negative) modes are unaffected.
+	InlineApplicationDispatch bool
+
 	// EndToEnd optionally supplies End-to-End identifiers for locally
 	// originated base requests (CER, DWR, DPR). Nil uses diam.NextEndToEndID
 	// (RFC 6733 §3). The callback may run concurrently from watchdog,
@@ -304,11 +318,12 @@ var (
 // Settings.EnableWatchdog supervises each successful accepted connection using
 // RFC 3539 §3.4.1 and Appendix A. Conforming deployments should enable it
 // (RFC 6733 §5.5.3). Dialed connections use Client.EnableWatchdog instead.
-// Choose Twinit to tolerate transport write stalls and (in sequential mode,
-// MaxConcurrentHandlers == 0) handler latency that can delay DWA processing
-// (RFC 3539 §3.4). With bounded concurrency (MaxConcurrentHandlers > 0), base
-// protocol controls (DWR/DWA, DPR/DPA) are isolated from saturated application
-// handlers.
+// Choose Twinit to tolerate transport write stalls and any handler latency
+// that can delay DWA processing (RFC 3539 §3.4). With positive
+// MaxConcurrentHandlers, base controls have separate workers. By default,
+// application saturation leaves the reader free to dispatch controls.
+// Sequential dispatch and saturated InlineApplicationDispatch can delay
+// the reader and therefore later controls and answers.
 // Server.WriteTimeout bounds socket writes, including DWR; it does not bound
 // callbacks or custom Conn wrappers. A blocked DWR write delays publication
 // and its observer; core receipt, credit, deadlines and retirement still run.
@@ -330,6 +345,10 @@ var (
 // implements MessageErrorHandler intercepts it and must delegate synchronously
 // via HandlerAs on its inner handler (or take responsibility itself). Returning
 // before forwarding forfeits that message's position in admission order.
+// With InlineApplicationDispatch, a synchronously forwarding wrapper can
+// defer cleanup until an admitted application callback returns. The state
+// machine releases BeginDispatch after admission, before invoking the callback.
+// Direct calls held during a handshake may still be replayed later.
 //
 // With concurrent dispatch, a running application request handler makes DPR
 // receive DPA 5012 (RFC 6733 §5.4); it can still answer while the transport is open.
@@ -361,12 +380,13 @@ func New(settings *Settings) (*StateMachine, error) {
 		dp = dict.Default
 	}
 	sm := &StateMachine{
-		cfg:           settings,
-		baseCaps:      baseSettings(settings),
-		watchdog:      policy,
-		mux:           diam.NewServeMux(),
-		supportedApps: PrepareSupportedApps(dp),
-		dictionary:    settings.Dict,
+		ProtocolControlMarker: transport.NewProtocolControlMarker(settings.InlineApplicationDispatch),
+		cfg:                   settings,
+		baseCaps:              baseSettings(settings),
+		watchdog:              policy,
+		mux:                   diam.NewServeMux(),
+		supportedApps:         PrepareSupportedApps(dp),
+		dictionary:            settings.Dict,
 	}
 	cerHandler := diam.HandlerFunc(sm.ServeDIAM)
 	dwrHandler := diam.HandlerFunc(sm.ServeDIAM)

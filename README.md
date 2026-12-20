@@ -655,23 +655,40 @@ as unhandled answers.
 `sm.Client.MaxConcurrentHandlers` and `MaxQueuedHandlers` configure handler
 concurrency on dialed connections (`0` sequential, `> 0` bounded, `< 0`
 unbounded) alongside `SCTPConfig`, `SCTPWriteTimeoutPolicy`, and `DecodeLimits`.
-With bounded concurrency (`MaxConcurrentHandlers > 0`), `diam.Server` isolates
-base protocol control messages (CER/CEA, DWR/DWA, DPR/DPA) on a dedicated
-control lane while `sm.StateMachine` separates protocol admission from
-application execution, bounding concurrent application requests and concurrent
-matched answers independently to `MaxConcurrentHandlers` with a bounded per-lane
-queue (`MaxQueuedHandlers`, default `max(MaxConcurrentHandlers*4, 64)`). Excess
-application requests beyond the queue receive `DIAMETER_TOO_BUSY` (`3004`, with
-E-bit when top-level `Destination-Host` is present per RFC 6733 §§6.5, 7.1.3) or
-`DIAMETER_UNABLE_TO_COMPLY` (`5012`) via a dedicated bounded overload writer
-(dropping excess overload replies under write backpressure), and valid DWA
-replies are decoupled onto a bounded reply writer (closing the connection under
-the required-reply failure policy if that writer saturates) so application
-saturation and valid watchdog traffic do not stall inbound reads of watchdogs,
-disconnect exchanges, or matched application answers; configure
-`Server.WriteTimeout` to bound write-stalled transports (including
-admission-held protocol error replies). Matched-answer queue overflow discards
-the excess answer without consuming `PendingRequests` ownership.
+
+With positive `MaxConcurrentHandlers`, the default `sm.StateMachine` gives
+application requests and answers separate pools of that many workers per
+connection. Each pool queues up to `MaxQueuedHandlers` messages (default
+`max(MaxConcurrentHandlers*4, 64)`). When the request queue fills, excess
+requests receive `DIAMETER_TOO_BUSY` (`3004`, with E-bit when top-level
+`Destination-Host` is present per RFC 6733 §§6.5, 7.1.3) or
+`DIAMETER_UNABLE_TO_COMPLY` (`5012`). The bounded overload writer can drop
+excess replies under write backpressure. Answer queue overflow discards the
+answer without consuming `PendingRequests` ownership.
+
+Set `sm.Settings.InlineApplicationDispatch` before `sm.New` to run admitted
+application requests and answers within `StateMachine.ServeDIAM` on accepted
+and dialed connections. Middleware that forwards synchronously can use
+`defer` for cleanup. It runs after the callback returns or as soon as the
+state machine discards the message. The state machine releases `BeginDispatch` after
+admission and before the callback. Direct calls held during a handshake can
+still be replayed later. Sequential and unbounded modes are unchanged.
+
+With a positive limit, inline requests and answers share exactly
+`MaxConcurrentHandlers` ordinary workers per connection, even below 16.
+There is no application queue or queue-generated overload response. A frame
+waiting for a worker blocks the reader, delaying later controls and answers.
+Waiting synchronously for an answer or disconnect on that connection can
+deadlock. Use `BeginDisconnect` and return before waiting for its result.
+During `Server.Shutdown`, matched drain answers can run alongside ordinary
+workers using separate capacity. `peer.New` rejects the inline setting.
+
+Both bounded modes reserve workers for base controls (CER/CEA, DWR/DWA,
+DPR/DPA). Valid DWA replies use a separate bounded writer whose queue still
+depends on `MaxQueuedHandlers`. Saturating that writer closes the connection
+under the required-reply failure policy. Set `Server.WriteTimeout` to bound
+transport stalls, including protocol error replies that hold admission.
+
 `StateMachine.BeginDisconnect` initiates RFC 6733 §5.4 DPR/DPA closing without
 blocking, making it safe to invoke from sequential handlers. Ordered EOF
 tracking ensures an already-read final DPA completes `Disconnect` before
