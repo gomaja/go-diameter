@@ -63,6 +63,8 @@ type actorRoutingState struct {
 type actor struct {
 	discovery         atomic.Pointer[discoveryState]
 	retiring          atomic.Bool
+	retireCh          chan struct{}
+	retireOnce        sync.Once
 	removal           atomic.Pointer[peerRemoval]
 	removalWake       chan struct{}
 	ready             *discoveryReady
@@ -119,11 +121,25 @@ type actor struct {
 
 func (a *actor) ensureControls() {
 	a.controlOnce.Do(func() {
+		a.retireCh = make(chan struct{})
 		a.control = make(chan retirementCommand, 1)
 		a.stopCh = make(chan struct{})
 		a.forceCh = make(chan struct{})
 		a.stopSessionNotify = make(chan struct{}, 1)
 	})
+}
+
+func (a *actor) markRetiring() {
+	a.ensureControls()
+	a.retireOnce.Do(func() {
+		a.retiring.Store(true)
+		close(a.retireCh)
+	})
+}
+
+func (a *actor) retireSignal() <-chan struct{} {
+	a.ensureControls()
+	return a.retireCh
 }
 
 func (a *actor) requestStop(cause sm.DisconnectCause) {
@@ -403,7 +419,7 @@ func (a *actor) forceShutdown() {
 	a.ownStop = true
 	a.pendingStop = false
 	a.pendingStopSession = nil
-	a.retiring.Store(true)
+	a.markRetiring()
 	if a.dialCancel != nil {
 		a.dialCancel()
 	}
@@ -971,7 +987,7 @@ func (a *actor) stop(cause sm.DisconnectCause) {
 		}
 	}
 	a.ownStop = true
-	a.retiring.Store(true)
+	a.markRetiring()
 	if a.dialCancel != nil {
 		a.dialCancel()
 	}

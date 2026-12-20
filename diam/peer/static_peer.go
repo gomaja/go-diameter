@@ -125,7 +125,7 @@ func (m *Manager) beginPeerRemoval(ctx context.Context, key string, cause sm.Dis
 	}
 	r := &peerRemoval{cause: cause, done: make(chan struct{})}
 	a.removal.Store(r)
-	a.retiring.Store(true)
+	a.markRetiring()
 	m.routes.Store(routes)
 	return a, r, m.claimRemovalRetriesLocked(a), nil
 }

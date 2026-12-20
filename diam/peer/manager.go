@@ -169,6 +169,9 @@ type Config struct {
 	Now    func() time.Time
 	Timers Timers
 	Limits Limits
+	// DuplicateSuppression enables bounded replay for inbound application
+	// requests. Nil delivers each request independently.
+	DuplicateSuppression *DuplicateSuppressionConfig
 	// Dial replaces the built-in dialer. AddPeer and AcquireDiscovered
 	// validate LocalAddr first. Dial receives the original endpoint including
 	// LocalAddr and owns socket creation and binding. The manager never
@@ -246,6 +249,8 @@ type Manager struct {
 	transport.ProtocolControlMarker
 	transport.DictionarySnapshot
 	handlerMux       *diam.ServeMux
+	duplicates       *duplicateSuppressor
+	closingCh        chan struct{}
 	hasHandlers      atomic.Bool
 	cfg              Config
 	dictSnapshot     *dict.Snapshot
@@ -408,10 +413,21 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Timers.Request <= 0 {
 		cfg.Timers.Request = 30 * time.Second
 	}
+	if cfg.DuplicateSuppression != nil {
+		opts := *cfg.DuplicateSuppression
+		if err := opts.defaults(cfg.Timers.Request); err != nil {
+			return nil, err
+		}
+		cfg.DuplicateSuppression = &opts
+	}
 	if cfg.Limits.PendingPerPeer <= 0 {
 		cfg.Limits.PendingPerPeer = 1024
 	}
 	m := &Manager{handlerMux: diam.NewServeMux(), cfg: cfg, dynamicRoutes: make(map[routeKey][]dynamicRoute), peers: make(map[string]*actor), sessions: make(map[diam.Conn]*session), retiredSessions: make(map[diam.Conn]*session), done: make(chan struct{}), closed: make(chan struct{}), callbackQ: make(chan PeerEvent, cfg.Limits.ObserverQueue), pending: make(map[*session]map[uint32]*pendingRequest), controls: make(map[*session]map[uint32]struct{}), localApps: make(map[uint32]struct{})}
+	m.closingCh = make(chan struct{})
+	if opts := cfg.DuplicateSuppression; opts != nil {
+		m.duplicates = &duplicateSuppressor{cfg: *opts, entries: make(map[duplicateKey]*duplicateEntry)}
+	}
 	if cfg.EndToEnd != nil {
 		m.endToEndSem = make(chan struct{}, max(cfg.Limits.Events, 64))
 	}
@@ -901,6 +917,7 @@ func (m *Manager) Close(ctx context.Context, cause sm.DisconnectCause) error {
 		}
 	}
 	m.closing = true
+	close(m.closingCh)
 	actors := make([]*actor, 0, len(m.peers)+len(m.retiredActors))
 	actors = append(actors, m.retiredActors...)
 	for _, a := range m.peers {
