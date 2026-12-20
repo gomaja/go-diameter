@@ -424,6 +424,17 @@ func (a *actor) forceShutdown() {
 	}
 }
 
+func (a *actor) closeSession(s *session) {
+	if s == nil {
+		return
+	}
+	if a.removal.Load() != nil || s.forceClosed.Load() {
+		s.forceCloseAsync()
+		return
+	}
+	s.close()
+}
+
 // handleStopSession gracefully disconnects only the targeted bound responder
 // session without retiring the actor or disrupting an unrelated initiator or
 // replacement session on that peer.
@@ -435,7 +446,7 @@ func (a *actor) handleStopSession(s *session, cause sm.DisconnectCause) {
 		cause = r.cause
 	}
 	if s != a.r && s != a.active {
-		s.close()
+		a.closeSession(s)
 		return
 	}
 	if s == a.active && a.state == Closing {
@@ -456,7 +467,7 @@ func (a *actor) handleStopSession(s *session, cause sm.DisconnectCause) {
 				a.pendingStopSessionCause = cause
 				return
 			}
-			s.close()
+			a.closeSession(s)
 			a.r = nil
 			a.active = nil
 			a.meta = nil
@@ -468,11 +479,11 @@ func (a *actor) handleStopSession(s *session, cause sm.DisconnectCause) {
 			a.step(stop, s, nil)
 		}
 	case s == a.r:
-		s.close()
+		a.closeSession(s)
 		a.r = nil
 		a.step(rDisc, s, nil)
 	default:
-		s.close()
+		a.closeSession(s)
 	}
 	a.delivery = nil
 	d.finish()
@@ -551,11 +562,11 @@ func (a *actor) failWithLog(level slog.Level, text string, err error) {
 	a.pendingStop = false
 	a.pendingStopSession = nil
 	if a.i != nil {
-		a.i.close()
+		a.closeSession(a.i)
 		a.i = nil
 	}
 	if a.r != nil {
-		a.r.close()
+		a.closeSession(a.r)
 		a.r = nil
 	}
 	a.active = nil
@@ -798,7 +809,7 @@ func (a *actor) onDial(e event) {
 	}
 	if a.retiring.Load() || !a.leaseLive() || a.ownStop || e.gen != a.pendingGen || (a.state != WaitConnAck && a.state != WaitConnAckElect) {
 		if e.s != nil {
-			e.s.close()
+			a.closeSession(e.s)
 		}
 		if a.state == Closed && a.tcTimer == nil {
 			a.scheduleReconnect()
@@ -840,7 +851,7 @@ func (a *actor) onCER(e event) {
 	}
 	if a.retiring.Load() || !a.leaseLive() || a.state == Closing || a.m.isClosing() || a.ownStop {
 		a.m.report(e.s, e.msg, errors.New("peer: CER while closing; closing connection"))
-		e.s.close()
+		a.closeSession(e.s)
 		a.protocolError(e.s.c, e.msg, diam.ProtocolHandshakeState, 0, true, diam.ProtocolReplyNone, 0)
 		return
 	}

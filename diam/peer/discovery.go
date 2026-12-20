@@ -564,7 +564,7 @@ func (a *actor) closeOwnedSessions() {
 			return
 		}
 		seen[s] = true
-		if forced || a.m.forced.Load() {
+		if forced || a.m.forced.Load() || s.forceClosed.Load() {
 			s.forceCloseAsync()
 			return
 		}

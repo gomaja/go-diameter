@@ -156,6 +156,7 @@ type session struct {
 	closing               atomic.Bool // logical Closing, before DPR/DPA effects
 	terminal              atomic.Bool // committed rejection or local close, before transport completion
 	dpaCompleted          atomic.Bool // local DPR/DPA completed; closeOwnedSessions should close directly without waiting on s.closed
+	forceClosed           atomic.Bool // asynchronous abort/close already started; actor teardown must not block in synchronous Close()
 	retireErr             error
 	acceptCleaned         bool // guarded by Manager.mu
 	admitted              atomic.Bool
@@ -405,6 +406,7 @@ func (s *session) closeObserved() {
 // failover synchronously without blocking on physical transport teardown or
 // configured loggers, then aborts/closes the underlying connection asynchronously.
 func (s *session) forceCloseAsync() {
+	s.forceClosed.Store(true)
 	s.sealClose(true, true)
 	go s.closeTransport(true)
 }

@@ -845,6 +845,23 @@ func TestRemovePeerDeadlineEvent(t *testing.T) {
 	}
 }
 
+type blockingCloseOnlyConn struct {
+	net.Conn
+	closeEntered atomic.Bool
+	releaseClose chan struct{}
+	closeOnce    sync.Once
+}
+
+func (c *blockingCloseOnlyConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		c.closeEntered.Store(true)
+		<-c.releaseClose
+		err = c.Conn.Close()
+	})
+	return err
+}
+
 func TestRemovePeerBlockedCloseAfterDPA(t *testing.T) {
 	m := staticManager(t, Config{Clock: &fakeClock{}})
 	if err := m.AddPeer(PeerConfig{Host: staticHost, ClosingTimeout: 100 * time.Millisecond}); err != nil {
@@ -871,6 +888,65 @@ func TestRemovePeerBlockedCloseAfterDPA(t *testing.T) {
 	}
 	if err := m.AddPeer(PeerConfig{Host: staticHost}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRemovePeerDisconnectTimeoutBlockedClose(t *testing.T) {
+	for _, withAbort := range []bool{false, true} {
+		t.Run(map[bool]string{false: "close-only", true: "close-with-abort"}[withAbort], func(t *testing.T) {
+			clock := &fakeClock{}
+			m := staticManager(t, Config{Clock: clock})
+			if err := m.AddPeer(PeerConfig{Host: staticHost, ClosingTimeout: 2 * time.Second}); err != nil {
+				t.Fatal(err)
+			}
+			local, remote := net.Pipe()
+			defer func() { _ = remote.Close() }()
+			release := make(chan struct{})
+			defer close(release)
+			var (
+				raw          net.Conn
+				closeEntered *atomic.Bool
+				aborted      *atomic.Bool
+			)
+			if withAbort {
+				bc := &blockingCloseAbortConn{Conn: local, releaseClose: release}
+				raw = bc
+				aborted = &bc.aborted
+			} else {
+				bc := &blockingCloseOnlyConn{Conn: local, releaseClose: release}
+				raw = bc
+				closeEntered = &bc.closeEntered
+			}
+			conn, err := m.server.NewConn(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.acceptConnection(conn)
+			write(t, remote, capabilitiesExchangeRequest(t))
+			if code(t, read(t, remote)) != diam.Success {
+				t.Fatal("CEA rejected")
+			}
+			awaitEligible(t, m, true)
+			done := removeAsync(m, t.Context())
+			staticDPR(t, remote, sm.DisconnectDoNotWantToTalkToYou)
+			clock.fire()
+			if err := staticResult(t, done); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("removal=%v want DeadlineExceeded", err)
+			}
+			if err := m.AddPeer(PeerConfig{Host: staticHost}); err != nil {
+				t.Fatalf("re-add after timed-out blocked close failed: %v", err)
+			}
+			deadline := time.Now().Add(time.Second)
+			triggered := func() bool {
+				return closeEntered != nil && closeEntered.Load() || aborted != nil && aborted.Load()
+			}
+			for !triggered() {
+				if time.Now().After(deadline) {
+					t.Fatal("async transport teardown was not triggered")
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
 	}
 }
 

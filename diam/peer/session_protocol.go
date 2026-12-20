@@ -298,7 +298,7 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 				switch {
 				case n.Protocol == diam.ProtocolDisconnectTimeout || n.Kind == protocol.DisconnectNotice && n.Outcome == protocol.TimedOut:
 					r.err = context.DeadlineExceeded
-					s.closeTransport(true)
+					s.forceCloseAsync()
 				case n.Kind == protocol.DisconnectNotice && n.Outcome != protocol.Completed:
 					r.err = net.ErrClosed
 					if in.Err != nil {
@@ -423,7 +423,11 @@ effects:
 					workDone()
 				}
 				s.m.reportLocal(s, e.Input.Message, "peer: held message queue full before handshake completion; closing connection", ErrQueueFull)
-				s.close()
+				if a != nil {
+					a.closeSession(s)
+				} else {
+					s.close()
+				}
 			}
 		case protocol.ValidatedCER:
 			s.cerRequest = in.Message
@@ -460,7 +464,7 @@ effects:
 			}
 			if !s.inbound {
 				if a.retiring.Load() {
-					s.close()
+					a.closeSession(s)
 					continue
 				}
 				if err := a.admitDiscovery(s, s.meta); err != nil {
@@ -558,7 +562,13 @@ effects:
 					}
 				}
 			}
-			s.close()
+			if a != nil {
+				a.closeSession(s)
+			} else if s.forceClosed.Load() {
+				s.forceCloseAsync()
+			} else {
+				s.close()
+			}
 		case protocol.Notify:
 			s.notifyProtocol(in, e.Notification, d)
 		}
