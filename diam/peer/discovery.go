@@ -496,27 +496,21 @@ func (a *actor) refreshDiscovery(ctx context.Context, spec Discovery) error {
 	return nil
 }
 
-// HasRoute reports current eligibility, including lease expiry independently of
-// timer delivery. Static route replacement never replaces the dynamic partition.
+// HasRoute reports whether a hostless request currently has an eligible peer.
+// An application default applies only if no exact entry exists. Eligibility
+// accounts for lease expiry even before the expiry timer fires.
 func (m *Manager) HasRoute(realm datatype.DiameterIdentity, app uint32) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if m.closing {
+	if realm == "" || app == 0 {
 		return false
 	}
-	key := routeKey{identity(realm), app}
-	for _, host := range m.routes.Load().entries[key] {
-		if a := m.peers[host]; a.discoveryRealm(string(realm)) && m.usable(a, app) != nil {
-			return true
-		}
+	norm := identity(realm)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closing || m.draining.Load() {
+		return false
 	}
-	for _, r := range m.dynamicRoutes[key] {
-		a := r.actor
-		if a.discoveryRealm(string(realm)) && m.cfg.Now().Before(r.expires) && m.usable(a, app) != nil {
-			return true
-		}
-	}
-	return false
+	_, _, err := m.selectRouteLocked(norm, app, nil, nil)
+	return err == nil
 }
 
 // TLS configurations are immutable once used, as required by crypto/tls.

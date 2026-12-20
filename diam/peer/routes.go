@@ -8,7 +8,14 @@ import (
 	"github.com/gomaja/go-diameter/diam/datatype"
 )
 
-// Route maps an exact Destination-Realm and header Application-Id to ordered peers.
+// DefaultRealm marks an application's default route (RFC 6733 §2.7,
+// Verified Erratum 3806). Its ordered peers are considered only when no
+// static or discovered entry matches the destination realm and application.
+// It is a configuration marker, never a Destination-Realm AVP value.
+const DefaultRealm datatype.DiameterIdentity = "*"
+
+// Route maps a Destination-Realm or DefaultRealm and an exact header
+// Application-Id to ordered peers.
 type Route struct {
 	Realm         datatype.DiameterIdentity
 	ApplicationID uint32
@@ -23,7 +30,7 @@ type routeTable struct{ entries map[routeKey][]string }
 
 // SetRoutes validates a complete replacement and publishes it as one snapshot.
 // RFC 6733 §2.7, Verified Erratum 3806: route entries name peers present in
-// the peer table. Matching is exact after DNS ASCII case folding.
+// the peer table. Specific realms match exactly after DNS ASCII case folding.
 func (m *Manager) SetRoutes(routes []Route) error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -33,7 +40,9 @@ func (m *Manager) SetRoutes(routes []Route) error {
 	next := &routeTable{entries: make(map[routeKey][]string, len(routes))}
 	for _, r := range routes {
 		realm := identity(r.Realm)
-		if realm == "" || strings.ContainsAny(realm, "* ") {
+		if r.Realm == DefaultRealm {
+			realm = ""
+		} else if realm == "" || strings.ContainsAny(realm, "* ") {
 			return fmt.Errorf("peer: invalid route realm %q", r.Realm)
 		}
 		key := routeKey{realm: realm, app: r.ApplicationID}
