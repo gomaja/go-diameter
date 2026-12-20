@@ -115,11 +115,8 @@ connection so `peer.Manager` fails over pending requests and reconnects on a
 fresh association, while `sm.StateMachine` surfaces connection loss via
 `CloseNotify` and `DispatchDone` for the application to handle.
 
-If a restart notification reaches the Server through TLS, the physical connection
-closes without sending records from the old TLS session. Go's TLS reader retains
-that transport error, and its record state cannot serve a restarted peer. A new
-transport and TLS handshake are required. CER renewal within a healthy TLS
-connection remains supported by the opt-in policy below.
+CER renewal within a healthy TLS/TCP connection remains supported by the
+opt-in policy below.
 
 The old Conn becomes Closed and closes CloseNotify immediately. Its Context keeps
 its old values; its DispatchDone closes after its Server callbacks return. Old
@@ -446,10 +443,12 @@ that value cannot supply usable IP addresses.
 RFC 6733 §13 requires implementations to support TLS/TCP and DTLS/SCTP,
 and Diameter must not run without TLS, DTLS or IPsec. DTLS/SCTP (RFC 6083,
 updated by RFC 8996) is not implemented
-([#89](https://github.com/gomaja/go-diameter/issues/89)). TLS over an SCTP
-association, which `ListenAndServeTLS` and the `DialTLS` functions provide
-for the `sctp` network, is not the RFC 6083 mapping, so protect SCTP
-associations with IPsec where §13 applies.
+([#89](https://github.com/gomaja/go-diameter/issues/89)). Use TLS over TCP or
+protect native SCTP with IPsec. TLS listeners and dialers reject `sctp`, `sctp4` and `sctp6`
+before opening sockets. `Server.Serve` and `Server.NewConn` close recognizable
+TLS-over-SCTP connections before reading Diameter traffic. Check for
+`errors.Is(err, diam.ErrTLSOverSCTPUnsupported)`. Connection inspection follows
+up to 16 `NetConn()` or `Unwrap()` links returning `net.Conn`.
 
 On Rocky Linux 9, and on other RHEL 9 derivatives, SCTP is not available out
 of the box. The `sctp` module ships in the `kernel-modules-extra` package,
@@ -473,7 +472,7 @@ opened. `/proc/net/sctp/snmp` exists once it is loaded.
 `DialTLSContext(ctx, network, addr, certFile, keyFile, laddr)` bound transport
 connection establishment, TLS negotiation where applicable, and the CER/CEA
 exchange, including retransmissions. Cancellation aborts an unfinished SCTP
-association, including TLS over SCTP (RFC 9260 §9.1), or closes a TCP connection,
+association (RFC 9260 §9.1), or closes a TCP connection,
 and returns an error matching `ctx.Err()` with `errors.Is`.
 After a successful return, cancelling the dial context does not affect the
 connection or its watchdog. A non-nil `laddr` binds the outgoing socket,
@@ -507,15 +506,16 @@ that state transition cannot publish metadata or invoke the callback.
 
 At the transport layer, `diam.Server.DialContext(ctx)` and
 `DialTLSContext(ctx, certFile, keyFile)` use the server's network, local address,
-handler, dictionary, SCTP, and I/O settings. All `DialTLS*` entry points
-complete TLS negotiation synchronously before returning so `Conn.TLS()` is
-immediately populated and handshake failures surface directly.
+handler, dictionary and I/O settings. SCTP settings apply to native SCTP only.
+All `DialTLS*` entry points complete TLS negotiation synchronously before
+returning so `Conn.TLS()` is immediately populated and handshake failures
+surface directly.
 
 ### SCTP cancellation with an unreachable peer
 
 The optional `sctpblackhole` test removes a peer's address after it reads CER
-or a TLS ClientHello, then checks that cancellation and deadline expiry return
-within 200 ms. It requires Linux, SCTP, `iproute2`, and an isolated privileged
+over SCTP or a TLS ClientHello over TCP. It checks that cancellation and
+deadline expiry return within 200 ms. It requires Linux, SCTP, `iproute2`, and an isolated privileged
 network namespace;
 it must not run on the host network. For example, using an existing image that
 contains `ip`:

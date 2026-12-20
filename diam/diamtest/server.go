@@ -22,6 +22,7 @@ import (
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/dict"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
 
 const defaultCloseTimeout = 500 * time.Millisecond
@@ -79,6 +80,8 @@ func NewServerNetwork(network string, handler diam.Handler, dp *dict.Parser) *Se
 }
 
 // NewUnstartedServerNetwork returns a new Server on the network but doesn't start it.
+// For SCTP, Listener stays nil until Start. StartTLS panics with
+// diam.ErrTLSOverSCTPUnsupported before binding a socket.
 //
 // After changing its configuration, the caller should call Start or
 // StartTLS.
@@ -88,9 +91,14 @@ func NewUnstartedServerNetwork(network string, handler diam.Handler, dp *dict.Pa
 	if len(network) == 0 {
 		network = "tcp"
 	}
+	// Defer SCTP binding until Start so StartTLS can reject it on every OS.
+	var ln net.Listener
+	if !transport.IsSCTPNetwork(network) {
+		ln = &onceCloseListener{Listener: newLocalListener(network)}
+	}
 	return &Server{
 		Network:  network,
-		Listener: &onceCloseListener{Listener: newLocalListener(network)},
+		Listener: ln,
 		Config: &diam.Server{
 			Network: network,
 			Handler: handler,
@@ -142,13 +150,15 @@ func newLocalListener(network string) net.Listener {
 // Start starts a server from NewUnstartedServer.
 func (s *Server) Start() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.starting || s.started || s.Addr != "" {
-		s.mu.Unlock()
 		panic("Server already started")
 	}
 	if s.closed {
-		s.mu.Unlock()
 		panic("Server already closed")
+	}
+	if s.Listener == nil {
+		s.Listener = newLocalListener(s.Network)
 	}
 	if _, wrapped := s.Listener.(*onceCloseListener); !wrapped {
 		s.Listener = &onceCloseListener{Listener: s.Listener}
@@ -159,7 +169,6 @@ func (s *Server) Start() {
 	s.started = true
 	done := make(chan struct{})
 	s.serveDone = done
-	s.mu.Unlock()
 
 	go func() {
 		defer close(done)
@@ -179,6 +188,12 @@ func (s *Server) StartTLS() {
 	if s.closed {
 		s.mu.Unlock()
 		panic("Server already closed")
+	}
+	if transport.IsSCTPNetwork(s.Network) ||
+		(s.Config != nil && transport.IsSCTPNetwork(s.Config.Network)) ||
+		(s.Listener != nil && transport.IsSCTPNetwork(s.Listener.Addr().Network())) {
+		s.mu.Unlock()
+		panic(diam.ErrTLSOverSCTPUnsupported)
 	}
 	s.starting = true
 	baseTLS := s.TLS

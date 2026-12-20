@@ -25,13 +25,7 @@ assert not [r for r in new if r['ip.src']==ip and '0' in r['sctp.chunk_type'].sp
 assert re.search(r'\s[1-9]\d*\s+\d+\s+DROP\s+132',(out/'iptables.txt').read_text()),'receiver INPUT ABORT counter zero'
 log=(out/'server-server.log').read_text()
 print(f'WIRE: real restart handshake starts frame {start}; INIT/INIT ACK/COOKIE ECHO/COOKIE ACK; no client DATA afterward; receiver INPUT drop positive.')
-if 'TLS_RESTART_CLOSED' in log:
- assert 'TLS_UNDERLYING type=*diam.SCTPConn' in log
- assert 'old_write_fenced=true physical_accepts=1 successors=0' in log
- assert not [r for r in new if r['ip.src']!=ip and '0' in r['sctp.chunk_type'].split(',')],'old TLS records written after restart'
- print('PASS: built-in TLS has restart adapter; old connection closed without stale TLS DATA or successor.')
-else:
- assert 'TLS_UNDERLYING type=*sctp.Conn' in log
- assert 'swallowed restart notification; old connection remains open' in log
- print('EXPECTED FAIL: raw SCTP beneath TLS swallowed restart and retained old connection.')
- sys.exit(1)
+assert 'TRANSPORT type=*diam.SCTPConn' in log
+assert 'SCTP_RENEWED old_write_fenced=true physical_accepts=1 successors=1' in log
+assert not [r for r in new if r['ip.src']!=ip and '0' in r['sctp.chunk_type'].split(',')],'stale DATA written after restart'
+print('PASS: native SCTP renewed on one physical connection without stale DATA.')

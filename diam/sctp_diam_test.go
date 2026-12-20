@@ -62,17 +62,16 @@ func TestCapabilitiesExchangeSCTP(t *testing.T) {
 	}
 }
 
-func TestCapabilitiesExchangeSCTP_TLS(t *testing.T) {
+func TestCapabilitiesExchangeTCP4TLS(t *testing.T) {
 	testDict := newTestDictionary(dict.Base())
 
-	requireSCTP(t)
 	errc := make(chan error, 1)
 	certFile, keyFile, cert := newTestCertificateFiles(t)
 
 	smux := diam.NewServeMux()
 	smux.Handle("CER", handleCER(errc, true))
 
-	srv := diamtest.NewUnstartedServerNetwork("sctp", smux, testDict)
+	srv := diamtest.NewUnstartedServerNetwork("tcp4", smux, testDict)
 	tm := testutil.SCTPTimeout
 	srv.Config.ReadTimeout = tm
 	srv.Config.WriteTimeout = tm
@@ -81,7 +80,7 @@ func TestCapabilitiesExchangeSCTP_TLS(t *testing.T) {
 		MinVersion:   tls.VersionTLS13,
 	}
 	srv.StartTLS()
-	time.Sleep(time.Millisecond * 10) // let srv start
+
 	defer srv.Close()
 
 	wait := make(chan struct{})
@@ -89,7 +88,7 @@ func TestCapabilitiesExchangeSCTP_TLS(t *testing.T) {
 	cmux.Handle("CEA", handleCEA(errc, wait))
 
 	client := &diam.Server{
-		Network:   "sctp",
+		Network:   "tcp4",
 		Addr:      srv.Addr,
 		Handler:   cmux,
 		TLSConfig: testClientTLSConfig(t, certFile),

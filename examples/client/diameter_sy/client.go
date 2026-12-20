@@ -48,13 +48,13 @@ import (
 
 func main() {
 	addr := flag.String("addr", "localhost:3868", "address in form of ip:port to connect to")
-	ssl := flag.Bool("ssl", false, "connect to server using tls")
+	ssl := flag.Bool("ssl", false, "connect using TLS over TCP only")
 	host := flag.String("diam_host", "client", "diameter identity host")
 	realm := flag.String("diam_realm", "go-diameter", "diameter identity realm")
 	certFile := flag.String("cert_file", "", "tls client certificate file (optional)")
 	keyFile := flag.String("key_file", "", "tls client key file (optional)")
 	hello := flag.Bool("hello", false, "send a SLR message, wait for SLA")
-	networkType := flag.String("network_type", "tcp", "protocol type tcp/sctp")
+	networkType := flag.String("network_type", "tcp", "tcp or sctp (TLS requires tcp)")
 	// vendorID := flag.Uint("vendor", 10415, "Vendor ID")
 	// appID := flag.Uint("app", 16777302, "AuthApplicationID")
 

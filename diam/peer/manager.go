@@ -129,6 +129,7 @@ type Endpoint struct {
 	// AddPeer and AcquireDiscovered validate this even when Config.Dial
 	// receives the original value and owns socket creation and binding.
 	LocalAddr string
+	// TLSConfig enables TLS on TCP. SCTP endpoints reject it before dialing.
 	TLSConfig *tls.Config
 	// SCTPPartialReliability offers PR-SCTP when dialing SCTP; ignored for TCP.
 	// The peer may decline without an error. See diam.Server.SCTPPartialReliability
@@ -673,12 +674,9 @@ func (m *Manager) AddPeer(cfg PeerConfig) error {
 		ClosingTimeout:  validated.ClosingTimeout,
 	}
 	for i, e := range validated.Endpoints {
-		if err := validateEndpoint(e); err != nil {
+		copyCfg.Endpoints[i], err = cloneEndpoint(e)
+		if err != nil {
 			return err
-		}
-		copyCfg.Endpoints[i] = e
-		if e.TLSConfig != nil {
-			copyCfg.Endpoints[i].TLSConfig = e.TLSConfig.Clone()
 		}
 	}
 	a := &actor{m: m, cfg: copyCfg, removalWake: make(chan struct{}, 1), events: make(chan event, m.cfg.Limits.Events), done: make(chan struct{}), state: Closed}

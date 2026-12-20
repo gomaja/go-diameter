@@ -8,19 +8,38 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gomaja/go-diameter/diam"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-sctp"
 )
 
+func validateEndpointTLS(e Endpoint) error {
+	if e.TLSConfig != nil && transport.IsSCTPNetwork(e.Network) {
+		return diam.ErrTLSOverSCTPUnsupported
+	}
+	return nil
+}
+
+// Static and discovered peers validate and snapshot endpoints identically.
+func cloneEndpoint(e Endpoint) (Endpoint, error) {
+	if err := validateEndpoint(e); err != nil {
+		return Endpoint{}, err
+	}
+	if e.TLSConfig != nil {
+		e.TLSConfig = e.TLSConfig.Clone()
+	}
+	return e, nil
+}
+
 func validateEndpoint(e Endpoint) error {
+	if err := validateEndpointTLS(e); err != nil {
+		return err
+	}
 	if e.Address == "" {
 		return errors.New("peer: empty endpoint address")
 	}
 	switch e.Network {
-	case "", "tcp", "tcp4", "tcp6":
-	case "sctp", "sctp4", "sctp6":
-		if e.TLSConfig != nil {
-			return errors.New("peer: TLS/SCTP is unsupported")
-		}
+	case "", "tcp", "tcp4", "tcp6", "sctp", "sctp4", "sctp6":
 	default:
 		return fmt.Errorf("peer: unsupported network %q", e.Network)
 	}

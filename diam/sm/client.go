@@ -21,6 +21,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
 	"github.com/gomaja/go-sctp"
 )
@@ -96,7 +97,7 @@ type Client struct {
 	AuthApplicationID           []*diam.AVP
 	VendorSpecificApplicationID []*diam.AVP
 	InbandSecurityID            uint32      // Inband-Security-Id for CER: 0=omitted default, 1=TLS on an already secured connection (RFC 6733 §§5.3.1, 6.10)
-	TLSConfig                   *tls.Config // Optional TLS config used by DialTLS methods.
+	TLSConfig                   *tls.Config // Used by DialTLS methods. Incompatible with SCTP.
 
 	// SCTPPartialReliability offers PR-SCTP when dialing SCTP; ignored for TCP.
 	// The peer may decline without an error. See diam.Server.SCTPPartialReliability
@@ -206,6 +207,9 @@ func (cli *Client) DialNetwork(network, addr string) (diam.Conn, error) {
 // DialNetworkBind calls the network address set as ip:port, performs a handshake and optionally
 // start a watchdog goroutine in background.
 func (cli *Client) DialNetworkBind(network, laddr, raddr string) (diam.Conn, error) {
+	if cli.TLSConfig != nil && transport.IsSCTPNetwork(network) {
+		return nil, diam.ErrTLSOverSCTPUnsupported
+	}
 	return cli.dial(func(activity *watchdogActivity) (diam.Conn, error) {
 		return cli.server(network, raddr, nil, activity).DialBind(laddr, 0)
 	})
@@ -235,6 +239,10 @@ func (cli *Client) DialNetworkTLS(network, addr, certFile, keyFile string, laddr
 // DialExt - Optionally binds client to laddr, calls the network address set as ip:port,
 // performs a handshake and optionally start a watchdog goroutine in background.
 func (cli *Client) DialExt(network, addr string, timeout time.Duration, laddr net.Addr) (diam.Conn, error) {
+	if cli.TLSConfig != nil && transport.IsSCTPNetwork(network) {
+		return nil, diam.ErrTLSOverSCTPUnsupported
+	}
+
 	return cli.dial(func(activity *watchdogActivity) (diam.Conn, error) {
 		return cli.server(network, addr, laddr, activity).Dial(timeout)
 	})
@@ -244,6 +252,9 @@ func (cli *Client) DialExt(network, addr string, timeout time.Duration, laddr ne
 // handshake and optionally start a watchdog goroutine in background.
 func (cli *Client) DialTLSExt(
 	network, addr, certFile, keyFile string, timeout time.Duration, laddr net.Addr) (diam.Conn, error) {
+	if transport.IsSCTPNetwork(network) {
+		return nil, diam.ErrTLSOverSCTPUnsupported
+	}
 
 	return cli.dial(func(activity *watchdogActivity) (diam.Conn, error) {
 		return cli.server(network, addr, laddr, activity).DialTLS(certFile, keyFile, timeout)
@@ -257,6 +268,10 @@ func (cli *Client) DialTLSExt(
 // acceptance wins the race with cancellation, OnHandshake may run even when
 // DialContext returns ctx.Err(); cancellation cannot stop application callbacks.
 func (cli *Client) DialContext(ctx context.Context, network, addr string, laddr net.Addr) (diam.Conn, error) {
+	if cli.TLSConfig != nil && transport.IsSCTPNetwork(network) {
+		return nil, diam.ErrTLSOverSCTPUnsupported
+	}
+
 	return cli.dialContext(ctx, func(activity *watchdogActivity) (diam.Conn, error) {
 		return cli.server(network, addr, laddr, activity).DialContext(ctx)
 	})
@@ -265,6 +280,10 @@ func (cli *Client) DialContext(ctx context.Context, network, addr string, laddr 
 // DialTLSContext is DialContext with TLS. The context also bounds the TLS
 // handshake. Cancellation after a successful return has no effect.
 func (cli *Client) DialTLSContext(ctx context.Context, network, addr, certFile, keyFile string, laddr net.Addr) (diam.Conn, error) {
+	if transport.IsSCTPNetwork(network) {
+		return nil, diam.ErrTLSOverSCTPUnsupported
+	}
+
 	return cli.dialContext(ctx, func(activity *watchdogActivity) (diam.Conn, error) {
 		return cli.server(network, addr, laddr, activity).DialTLSContext(ctx, certFile, keyFile)
 	})

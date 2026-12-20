@@ -19,6 +19,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/diamtest"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
 
@@ -248,8 +249,16 @@ func testClientDialContextSurvivesCancellation(t *testing.T, network string) {
 	clientSettings := cloneTestSettings(clientSettings,
 		testDict)
 
-	for _, secure := range []bool{false, true} {
-		t.Run(map[bool]string{false: "tcp", true: "tls"}[secure], func(t *testing.T) {
+	modes := []bool{false, true}
+	if transport.IsSCTPNetwork(network) {
+		modes = []bool{false}
+	}
+	for _, secure := range modes {
+		name := network
+		if secure {
+			name = "tls"
+		}
+		t.Run(name, func(t *testing.T) {
 			received := make(chan struct{}, 1)
 			serverCfg := *serverSettings
 			serverCfg.OnDWR = func(diam.Conn, *diam.Message) { received <- struct{}{} }
@@ -263,7 +272,9 @@ func testClientDialContextSurvivesCancellation(t *testing.T, network string) {
 			defer srv.Close()
 			cli := newLivenessClient(t)
 			cli.EnableWatchdog = false
-			cli.TLSConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 -- local test certificate
+			if secure {
+				cli.TLSConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 -- local test certificate
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var c diam.Conn

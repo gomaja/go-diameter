@@ -12,10 +12,10 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam/dict"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
 
 // DialNetwork connects to the peer pointed to by network & addr and returns the Conn that
@@ -113,15 +113,7 @@ func (srv *Server) dialContext(ctx context.Context, laddr net.Addr, timeout time
 	if err != nil {
 		return nil, dialContextError(ctx, err)
 	}
-	return srv.serveConn(rw), nil
-}
-
-// serveConn starts serving rw, opened by the caller, and returns the Conn
-// that writes to it.
-func (srv *Server) serveConn(rw net.Conn) Conn {
-	c := srv.newConn(rw)
-	go c.serve()
-	return c.writer
+	return srv.NewConn(rw)
 }
 
 // DialTLS is the same as Dial, but for TLS. A blank address uses port 5868
@@ -136,13 +128,13 @@ func DialTLSTimeout(addr, certFile, keyFile string, handler Handler, dp *dict.Pa
 }
 
 // DialNetworkTLS is the same as DialNetwork, but for TLS.
-// DialNetworkTLS never offers PR-SCTP; use Server.SCTPPartialReliability to opt in.
+// DialNetworkTLS rejects SCTP with ErrTLSOverSCTPUnsupported.
 func DialNetworkTLS(network, addr, certFile, keyFile string, handler Handler, dp *dict.Parser) (Conn, error) {
 	return DialTLSExt(network, addr, certFile, keyFile, handler, dp, 0, nil)
 }
 
 // DialTLSExt is the same as DialExt, but for TLS.
-// DialTLSExt never offers PR-SCTP; use Server.SCTPPartialReliability to opt in.
+// DialTLSExt rejects SCTP with ErrTLSOverSCTPUnsupported.
 func DialTLSExt(
 	network,
 	addr,
@@ -183,6 +175,9 @@ func (srv *Server) DialTLSContext(ctx context.Context, certFile, keyFile string)
 }
 
 func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string, timeout time.Duration) (Conn, error) {
+	if isSCTPNetwork(srv.Network) {
+		return nil, ErrTLSOverSCTPUnsupported
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -192,7 +187,10 @@ func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string,
 		network = "tcp"
 	}
 	addr := defaultTransportAddress(srv.Addr, true)
-	config := clientTLSConfig(addr, srv.TLSConfig)
+	config := TLSConfigClone(srv.TLSConfig)
+	if config == nil {
+		config = new(tls.Config)
+	}
 	if len(certFile) != 0 {
 		config.Certificates = make([]tls.Certificate, 1)
 		config.Certificates[0], err = tls.LoadX509KeyPair(certFile, keyFile)
@@ -201,24 +199,12 @@ func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string,
 		}
 	}
 
-	var rw net.Conn
-	dialer, err := getDialer(network, timeout, srv.LocalAddr, srv.SCTPPartialReliability, srv.SCTPConfig)
-	if err != nil {
-		return nil, err
-	}
-	rw, err = dialer.DialContext(ctx, network, addr)
+	dialer := net.Dialer{Timeout: timeout, LocalAddr: srv.LocalAddr}
+	rw, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, dialContextError(ctx, err)
 	}
-	// Apply configured SCTP stream-buffer limits before TLS negotiation so
-	// cross-stream buffering is bounded during the handshake as well.
-	if sctpConn := unwrapSCTPConn(rw); sctpConn != nil {
-		limits := srv.DecodeLimits
-		if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
-			sctpConn.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
-		}
-	}
-	conn := tls.Client(rw, config)
+	conn := transport.TLSClient(rw, addr, config)
 	// Complete the TLS handshake synchronously before exposing the connection
 	// so handshake failures surface directly and Conn.TLS() is populated
 	// without racing Serve (RFC 6733 §2.1).
@@ -233,11 +219,10 @@ func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string,
 		_ = abortUnderlying(rw)
 		return nil, retErr
 	}
-	return srv.serveConn(conn), nil
+	return srv.NewConn(conn)
 }
 
-// TLS closes its underlying connection when ctx expires. SCTP Close waits for
-// graceful shutdown, so abort it concurrently instead (RFC 9260 §9.1).
+// Abort capable transports concurrently when cancellation interrupts TLS.
 // The bool reports whether cancellation/abort interrupted the handshake.
 func handshakeTLSContext(ctx context.Context, conn *tls.Conn) (error, bool) {
 	return handshakeTLSContextWith(ctx, conn.NetConn(), conn.HandshakeContext)
@@ -303,25 +288,6 @@ func defaultTransportAddress(addr string, secure bool) string {
 	return ":3868"
 }
 
-func clientTLSConfig(addr string, cfg *tls.Config) *tls.Config {
-	config := TLSConfigClone(cfg)
-	if config == nil {
-		config = new(tls.Config)
-	}
-	if config.ServerName == "" && !config.InsecureSkipVerify {
-		config.ServerName = tlsServerName(addr)
-	}
-	return config
-}
-
-func tlsServerName(addr string) string {
-	host, _, err := net.SplitHostPort(addr)
-	if err == nil {
-		return strings.Trim(host, "[]")
-	}
-	return strings.Trim(addr, "[]")
-}
-
 // Dial opens an outgoing connection using srv as the client configuration.
 // Honors srv.Network, srv.Addr, srv.Handler, srv.Dict, srv.LocalAddr,
 // srv.ReadTimeout and srv.WriteTimeout. The timeout argument bounds the
@@ -357,15 +323,23 @@ func (srv *Server) DialTLS(certFile, keyFile string, timeout time.Duration) (Con
 }
 
 // errNilConn is returned by NewConn for a nil net.Conn.
-var errNilConn = errors.New("diam: nil net.Conn")
+var errNilConn = transport.ErrNilConn
 
 // NewConn is like Dial, but using an already open net.Conn. Honors
 // srv.Handler, srv.Dict, srv.ReadTimeout, srv.WriteTimeout and srv.Logger.
+// A raw SCTP socket is adapted for multistream reads and restart notifications.
+// TLS over SCTP is closed and rejected. Malformed wrapper chains remain the
+// caller's responsibility because their Close method may recurse indefinitely.
 func (srv *Server) NewConn(rw net.Conn) (Conn, error) {
 	if rw == nil {
 		return nil, errNilConn
 	}
-	return srv.serveConn(rw), nil
+	c, err := srv.adoptConn(rw)
+	if err != nil {
+		return nil, err
+	}
+	go c.serve()
+	return c.writer, nil
 }
 
 // NewConn is the same as Dial, but using an already open net.Conn.

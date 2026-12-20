@@ -44,9 +44,6 @@ type sctpDialer struct {
 	Config             *SCTPConfig
 }
 
-// sctpSingleStreamDialer - SCTP Dialer for stream unaware applications.
-type sctpSingleStreamDialer sctpDialer
-
 type sctpListener struct {
 	*sctp.Listener
 }
@@ -810,11 +807,6 @@ func (msc *SCTPConn) WriteContext(ctx context.Context, b []byte) (int, error) {
 
 // Dial connects to the address on the named SCTP network.
 func (d sctpDialer) Dial(network, address string) (net.Conn, error) {
-	return d.DialContext(context.Background(), network, address)
-}
-
-// Dial - SCTP dial for stream unaware apps.
-func (d sctpSingleStreamDialer) Dial(network, address string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, address)
 }
 

@@ -92,11 +92,9 @@ func (m *Manager) cloneDiscovery(spec Discovery) (Discovery, error) {
 	spec.tlsSources = make([]*tls.Config, len(spec.Peer.Endpoints))
 	for i, e := range spec.Peer.Endpoints {
 		spec.tlsSources[i] = e.TLSConfig
-		if err := validateEndpoint(e); err != nil {
+		spec.Peer.Endpoints[i], err = cloneEndpoint(e)
+		if err != nil {
 			return Discovery{}, err
-		}
-		if e.TLSConfig != nil {
-			spec.Peer.Endpoints[i].TLSConfig = e.TLSConfig.Clone()
 		}
 	}
 	return spec, nil

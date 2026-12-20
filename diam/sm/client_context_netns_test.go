@@ -13,9 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gomaja/go-diameter/diam/dict/creditcontrol"
-
 	"github.com/gomaja/go-diameter/diam"
+	"github.com/gomaja/go-diameter/diam/dict/creditcontrol"
 )
 
 // Run only in an isolated privileged container: this test creates a veth pair
@@ -96,7 +95,7 @@ func TestClientSCTPCancellationBlackhole(t *testing.T) {
 					var c diam.Conn
 					var err error
 					if phase == "tls" {
-						c, err = cli.DialTLSContext(ctx, "sctp4", "10.231.71.2:3868", "", "", nil)
+						c, err = cli.DialTLSContext(ctx, "tcp4", "10.231.71.2:3868", "", "", nil)
 					} else {
 						c, err = cli.DialContext(ctx, "sctp4", "10.231.71.2:3868", nil)
 					}
@@ -147,7 +146,11 @@ func TestSCTPCancellationPeer(t *testing.T) {
 	if os.Getenv("DIAM_SCTP_PEER") == "" {
 		return
 	}
-	ln, err := diam.MultistreamListen("sctp4", "10.231.71.2:3868")
+	network := "sctp4"
+	if os.Getenv("DIAM_SCTP_PEER") == "tls" {
+		network = "tcp4"
+	}
+	ln, err := diam.MultistreamListen(network, "10.231.71.2:3868")
 	if err != nil {
 		t.Fatal(err)
 	}

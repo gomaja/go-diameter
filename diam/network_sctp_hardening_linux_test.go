@@ -5,7 +5,6 @@ package diam
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"net"
 	"sync"
@@ -325,56 +324,26 @@ func TestSCTPNativeWriteDoesNotInheritExpiredDeadlineLinux(t *testing.T) {
 	}
 }
 
-// TestDialTLSOverSCTPAppliesDecodeLimitsDuringHandshakeLinux verifies that
-// DialTLSContext applies Server.DecodeLimits stream-buffer limits to the SCTP
-// association BEFORE starting TLS negotiation, preventing unbounded
-// cross-stream buffering during the handshake.
-func TestDialTLSOverSCTPAppliesDecodeLimitsDuringHandshakeLinux(t *testing.T) {
+func TestNativeSCTPAdoptionDecodeLimitsLinux(t *testing.T) {
 	requireSCTP(t)
-
-	ln, err := MultistreamListen("sctp4", "127.0.0.1:0")
+	raw, peer := rejectionSCTPPair(t)
+	sender, err := NewSCTPConn(peer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = ln.Close() }()
-
-	srvDone := make(chan struct{})
-	go func() {
-		defer close(srvDone)
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer func() { _ = c.Close() }()
-		msc := c.(*SCTPConn)
-		// Read the client's TLS ClientHello on stream 0.
-		buf := make([]byte, 4096)
-		_, _, _ = msc.ReadAny(buf)
-		// Send 1 byte on stream 0 so client SCTPConn.Read locks currStream=0
-		// inside tls.Client's record header read, then flood stream 1 beyond
-		// the client's configured MaxBufferedStreamBytes cap.
-		_, _ = msc.WriteStream([]byte{0x16}, 0)
-		payload := bytes.Repeat([]byte{'Z'}, 128)
-		for range 16 {
-			if _, err := msc.WriteStream(payload, 1); err != nil {
-				return
-			}
-		}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	cliSrv := &Server{
-		Network:   "sctp4",
-		Addr:      ln.Addr().String(),
-		TLSConfig: &tls.Config{ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13},
-		DecodeLimits: DecodeLimits{
-			MaxBufferedStreamBytes: 256,
-		},
+	srv := &Server{DecodeLimits: DecodeLimits{MaxBufferedStreamBytes: 256}}
+	c, err := srv.adoptConn(raw)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, err = cliSrv.DialTLSContext(ctx, "", "")
-	if !errors.Is(err, ErrDecodeLimit) {
-		t.Fatalf("DialTLSContext err = %v, want ErrDecodeLimit during handshake", err)
+	receiver := c.rwc.(*SCTPConn)
+	if err := receiver.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	<-srvDone
+	if _, err := sender.WriteStream(bytes.Repeat([]byte{'Z'}, 512), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := receiver.ReadStream(make([]byte, 1024), 0); !errors.Is(err, ErrDecodeLimit) {
+		t.Fatalf("ReadStream = %v, want ErrDecodeLimit", err)
+	}
 }

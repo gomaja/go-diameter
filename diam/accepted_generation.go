@@ -67,18 +67,38 @@ func (srv *Server) retirementTimeout() time.Duration {
 	return defaultRetirementTimeout
 }
 
-func unwrapSCTPConn(c net.Conn) *SCTPConn {
-	for c != nil {
-		if s, ok := c.(*SCTPConn); ok {
-			return s
-		}
-		u, ok := c.(interface{ NetConn() net.Conn })
-		if !ok {
-			return nil
-		}
-		c = u.NetConn()
+// adoptConn validates caller-owned transports before any reader or hook starts.
+// Never call Close through a malformed chain: it may delegate around a cycle.
+func (srv *Server) adoptConn(original net.Conn) (*conn, error) {
+	base, secure, err := transport.InspectConn(original)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	rw := original
+	switch base.(type) {
+	case *sctp.Conn, *SCTPConn:
+		if secure {
+			_ = original.Close()
+			return nil, ErrTLSOverSCTPUnsupported
+		}
+	}
+	if raw, ok := original.(*sctp.Conn); ok {
+		rw, err = NewSCTPConn(raw)
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		base = rw
+	}
+	if adapter, ok := base.(*SCTPConn); ok {
+		limits := srv.DecodeLimits
+		if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
+			adapter.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
+		}
+	}
+	c := srv.newConn(rw)
+	c.owner.original = original
+	return c, nil
 }
 
 func (p *physicalConn) newGeneration(old *conn) *conn {
@@ -113,12 +133,6 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 		Aborter:          transport.Aborter(c.abort),
 	}
 	c.writer.TransportDeadlineWriter = transport.TransportDeadlineWriter(c.writer.writeContextWithTimeoutDeadline)
-	if sctpConn := unwrapSCTPConn(p.rwc); sctpConn != nil && old == nil && p.server != nil {
-		limits := p.server.DecodeLimits
-		if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
-			sctpConn.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
-		}
-	}
 	if _, multi := p.rwc.(MultistreamConn); !multi {
 		if p.reader == nil {
 			p.sr = &c.sr
