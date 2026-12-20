@@ -40,7 +40,10 @@ func tracerStateMachineConn(t *testing.T, timeout time.Duration) (net.Conn, *sm.
 			t.Error(err)
 		}
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
 		}
@@ -207,7 +210,10 @@ func TestTracerWithRecordAnswerWritePreservesStateMachineIdentityAndObservesAppH
 	t.Cleanup(func() {
 		_ = ln.Close()
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
 		}

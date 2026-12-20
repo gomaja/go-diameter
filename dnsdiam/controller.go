@@ -64,9 +64,10 @@ func normalizeConstraints(req Request, allowTLS, allowPlaintext bool) (watchCons
 	c.requireAuthenticated = req.RequireAuthenticated
 	seen := make(map[Transport]bool, len(transports))
 	hasNonDTLS := false
-	for _, t := range transports {
-		if !knownTransport(t) || seen[t] {
-			return watchConstraints{}, fmt.Errorf("%w: transport %q", ErrInvalid, t)
+	for _, raw := range transports {
+		t, ok := normalizeTransport(raw)
+		if !ok || seen[t] {
+			return watchConstraints{}, fmt.Errorf("%w: transport %q", ErrInvalid, raw)
 		}
 		seen[t] = true
 		if t == DTLS {
@@ -485,7 +486,8 @@ func effectiveBindingExpiry(b managedBinding, lease *peer.Lease) time.Time {
 	return earlier(b.spec.ExpiresAt, lease.ExpiresAt())
 }
 
-// Ensure uses an eligible configured route before querying DNS. Acquired leases
+// Ensure uses an eligible configured route, including an application-specific
+// peer.DefaultRealm route (RFC 6733 §2.7), before querying DNS. Acquired leases
 // remain until their deadlines or Close. Cancellation during this operation
 // rolls back uncommitted changes started by this call while preserving
 // pre-existing live bindings owned by active watches or prior Ensure calls.
@@ -569,7 +571,10 @@ func (c *Controller) reconcileKey(ctx context.Context, request Request, key bind
 	}
 	request.Realm = key.realm
 	if len(request.Transports) > 0 {
-		request.Transports = slices.DeleteFunc(slices.Clone(request.Transports), func(t Transport) bool { return t == DTLS })
+		request.Transports = slices.DeleteFunc(slices.Clone(request.Transports), func(t Transport) bool {
+			norm, _ := normalizeTransport(t)
+			return norm == DTLS
+		})
 		if len(request.Transports) == 0 {
 			return nil, ErrUnsupportedTransport
 		}

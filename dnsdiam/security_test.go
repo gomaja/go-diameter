@@ -90,7 +90,10 @@ func fixturePeer(t *testing.T, settings sm.Settings, config *tls.Config, handler
 			t.Error(err)
 		}
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
 		case <-time.After(3 * time.Second):
 			t.Error("server did not stop")
 		}

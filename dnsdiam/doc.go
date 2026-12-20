@@ -10,9 +10,11 @@
 //
 // Resolver answers are absolute names without search suffixes. Missing NAPTR
 // records permit realm SRV fallback; failed DNS queries do not. TLS/TCP is the
-// default. Discovery reports DTLS/SCTP advertisements, but current managed and
-// plain-dial integrations reject DTLS. Plaintext requires explicit configuration
-// for external security, normally IPsec. Codeberg client types remain private.
+// default. Discovery reports DTLS/SCTP advertisements using the IANA
+// diameter.dtls.sctp tag (RFC 6733 §11.6) and the RFC 6733 §5.2 diameter.dtls
+// alias, while current managed and plain-dial integrations reject DTLS.
+// Plaintext requires explicit configuration for external security, normally
+// IPsec. Codeberg client types remain private.
 //
 // Admission verifies site-certificate names along the whole naming chain,
 // Origin-Host, realm, application support, and the configured Diameter role

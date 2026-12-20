@@ -10,6 +10,7 @@ func FuzzDiscovery(f *testing.F) {
 	f.Add("aaa+ap4:diameter.tls.tcp", "s", "_diameters._tcp.example.net.", uint32(60))
 	f.Add("aaa+ap0004:diameter.tcp", "", "example.net.", uint32(0))
 	f.Add("aaa:diameter.dtls", "a", "peer.example.net.", uint32(0x80000000))
+	f.Add("aaa+ap4:diameter.dtls.sctp", "s", "_diameters._sctp.example.net.", uint32(60))
 	f.Fuzz(func(t *testing.T, service, flags, replacement string, ttl uint32) {
 		if len(service)+len(flags)+len(replacement) > 1024 {
 			t.Skip()

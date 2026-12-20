@@ -73,12 +73,13 @@ type Resolver interface {
 }
 
 // Transport is an opaque S-NAPTR protocol tag, not a parsed namespace
-// (RFC 6408 §3). DTLS means DTLS over SCTP (RFC 6733 §5.2).
+// (RFC 6408 §3). DTLS uses the IANA-registered diameter.dtls.sctp tag
+// (RFC 6733 §11.6); discovery also accepts the RFC 6733 §5.2 diameter.dtls alias.
 type Transport string
 
 const (
 	TLS  Transport = "diameter.tls.tcp"
-	DTLS Transport = "diameter.dtls"
+	DTLS Transport = "diameter.dtls.sctp"
 	TCP  Transport = "diameter.tcp"
 	SCTP Transport = "diameter.sctp"
 )

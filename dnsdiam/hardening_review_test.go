@@ -129,7 +129,12 @@ func TestControllerStrongerWatchWithdrawsWeakerBindingsImmediately(t *testing.T)
 	baseRes.authenticated = true
 	baseRes.mu.Unlock()
 	close(strictDNSRelease)
-	controllerAwait(t, func() bool { return m.HasRoute("example.net", 4) })
+	controllerAwait(t, func() bool {
+		c.mu.Lock()
+		_, hasTLS := c.owned["tls.example.net"]
+		c.mu.Unlock()
+		return hasTLS && m.HasRoute("example.net", 4)
+	})
 	c.mu.Lock()
 	_, hasTCP := c.owned["tcp.example.net"]
 	_, hasTLS := c.owned["tls.example.net"]
@@ -245,7 +250,9 @@ func TestControllerThreeWayTransportConflictRejectedAtomically(t *testing.T) {
 		t.Fatalf("watch B err = %v, want Canceled", err)
 	}
 	cancelA()
-	<-doneA
+	if err := <-doneA; !errors.Is(err, context.Canceled) {
+		t.Fatalf("watch A err = %v, want Canceled", err)
+	}
 }
 
 func TestControllerRollbackRestoresSharedHostAndRefresh(t *testing.T) {
@@ -1315,9 +1322,9 @@ func TestControllerSharedHostReplacementRacesStrongerSiblingWatch(t *testing.T) 
 		t.Fatal("shared-host replacement republished incompatible unauthenticated route for sibling app 1")
 	}
 
-	close(strictApp1Release)
 	app1Cancel()
 	app4Cancel()
+	close(strictApp1Release)
 	if err := <-app1Done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("app1 watch exit = %v, want Canceled", err)
 	}
@@ -1466,9 +1473,9 @@ func TestControllerSharedHostReplacementRacesStrongerSiblingWatch(t *testing.T) 
 		if leakedApp1.Load() || m2.HasRoute("example.net", 1) {
 			t.Fatalf("incompatible app 1 route published during Authorize: leaked=%v hasRoute=%v", leakedApp1.Load(), m2.HasRoute("example.net", 1))
 		}
-		close(strictRelease)
 		w1Cancel()
 		w4Cancel()
+		close(strictRelease)
 		if err := <-w1Done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("w1 exit = %v", err)
 		}

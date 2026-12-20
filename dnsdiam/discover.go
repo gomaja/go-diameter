@@ -92,11 +92,13 @@ func (d *Discoverer) Discover(ctx context.Context, request Request) ([]Candidate
 		transports = []Transport{TLS}
 	}
 	seen := make(map[Transport]bool)
-	for _, transport := range transports {
-		if !knownTransport(transport) || seen[transport] {
+	for i, transport := range transports {
+		norm, ok := normalizeTransport(transport)
+		if !ok || seen[norm] {
 			return nil, fmt.Errorf("%w: transport %q", ErrInvalid, transport)
 		}
-		seen[transport] = true
+		transports[i] = norm
+		seen[norm] = true
 	}
 	s := search{d: d, ctx: ctx, request: request, realm: realm}
 	root, err := s.lookup(realm, TypeNAPTR, false)
@@ -153,7 +155,17 @@ func (d *Discoverer) Discover(ctx context.Context, request Request) ([]Candidate
 	return candidates, nil
 }
 
-func knownTransport(t Transport) bool { return t == TLS || t == DTLS || t == TCP || t == SCTP }
+// legacyDTLSTag is the DTLS/SCTP S-NAPTR protocol tag used in RFC 6733 §5.2
+// prose, accepted as a compatibility alias for the IANA-registered
+// diameter.dtls.sctp tag (RFC 6733 §11.6).
+const legacyDTLSTag Transport = "diameter.dtls"
+
+func normalizeTransport(t Transport) (Transport, bool) {
+	if t == legacyDTLSTag {
+		t = DTLS
+	}
+	return t, t == TLS || t == DTLS || t == TCP || t == SCTP
+}
 
 // absolute rejects escaped and non-ASCII labels; callers provide IDNA A-labels.
 // Service owner names may contain underscores, host and realm identities may not.
@@ -382,7 +394,11 @@ func parseService(text string) (service, error) {
 			}
 			return service{}, ErrInvalid
 		}
-		parsed.protocols = append(parsed.protocols, Transport(tag))
+		t := Transport(tag)
+		if t == legacyDTLSTag {
+			t = DTLS
+		}
+		parsed.protocols = append(parsed.protocols, t)
 	}
 	return parsed, nil
 }
