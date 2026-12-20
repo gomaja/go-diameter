@@ -10,6 +10,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
@@ -37,6 +38,8 @@ type acceptedHandshake struct {
 	waiter              chan error
 	waiterToken         uint64
 	held                []protocol.Input
+	heldBytes           int64
+	heldPermits         []*resource.Permit
 	writes              map[uint64]acceptedWrite
 	watchdog            *acceptedWatchdog
 	observerTail        <-chan struct{}
@@ -303,10 +306,30 @@ func (s *acceptedHandshake) prepare(in protocol.Input) acceptedBatch {
 		}
 		in.InFlight = s.inFlight(requests)
 	}
+	// Core.Handle may clone a pre-open Receive before returning Hold.
+	// Reserve under the same lock as replay and terminal cleanup.
+	var permit *resource.Permit
+	before := len(s.held)
+	if in.Kind == protocol.Receive && s.core.HoldsReceive() && s.core.Phase() < protocol.Closing {
+		var ok bool
+		permit, ok = s.reserveHeld(in.Message)
+		if !ok {
+			abort := protocol.Input{Kind: protocol.Abort, Connection: s.id, At: in.At}
+			return s.batchLocked(in, s.core.Handle(abort))
+		}
+	}
 	batch := s.batchLocked(in, s.core.Handle(in))
+	if permit != nil {
+		if len(s.held) > before {
+			s.heldPermits = append(s.heldPermits, permit)
+		} else {
+			permit.Release()
+		}
+	}
 	if in.Kind == protocol.ReleaseAdmission && s.core.Ready() {
 		held := s.held
-		s.held = nil
+		s.clearHeld()
+		diam.MarkAuthenticated(s.conn)
 		requests := pendingRequests(s.conn)
 		for _, saved := range held {
 			if saved.Kind == protocol.Receive && saved.Message != nil {
@@ -325,6 +348,7 @@ func (s *acceptedHandshake) batchLocked(in protocol.Input, effects []protocol.Ef
 	batch := acceptedBatch{input: in}
 	batch.effects = s.prepareLockedWithMessage(effects, in.Message, &batch.releaseDispatch, &batch.overloaded, &batch.droppedAnswers)
 	if s.core != nil && s.core.Phase() >= protocol.Closed {
+		s.clearHeld()
 		s.markAborted()
 	}
 	for i, e := range batch.effects {
@@ -419,6 +443,11 @@ func (s *acceptedHandshake) prepareLockedWithMessage(effects []protocol.Effect, 
 				timer.Stop()
 			}
 		case protocol.Hold:
+			if !s.fitsHeld(e.Input.Message) {
+				out = append(out, protocol.Effect{Kind: protocol.Close})
+				continue
+			}
+			s.heldBytes += heldSize(e.Input.Message)
 			s.held = append(s.held, *e.Input)
 		case protocol.CancelSend:
 			s.writes[e.Token].ticket.Cancel()
@@ -443,14 +472,26 @@ func (s *acceptedHandshake) prepareLockedWithMessage(effects []protocol.Effect, 
 			}
 			isRequest := e.Message.Header.CommandFlags&diam.RequestFlag != 0
 			if exec := s.executorForLocked(e.Message); exec != nil {
+				work, err := s.admitWork(exec, e.Message)
+				if err != nil {
+					if isRequest && overloaded != nil {
+						*overloaded = append(*overloaded, e.Message)
+					}
+					if !isRequest && droppedAnswers != nil {
+						*droppedAnswers = append(*droppedAnswers, e.Message)
+					}
+					continue
+				}
 				if isRequest {
 					done, ok := trackConnectionWork(s.conn)
 					if !ok {
+						work.Release()
 						continue
 					}
 					h, _ := s.sm.mux.Handler(e.Message)
 					s.runningHandlers.Add(1)
-					if !exec.submit(appWorkItem{h: h, m: e.Message, done: done, request: true}) {
+					if !exec.submit(appWorkItem{work: work, h: h, m: e.Message, done: done, request: true}) {
+						work.Release()
 						s.runningHandlers.Add(-1)
 						done()
 						if overloaded != nil {
@@ -463,6 +504,7 @@ func (s *acceptedHandshake) prepareLockedWithMessage(effects []protocol.Effect, 
 				// ownership so answer-queue saturation never silently discards
 				// ownership of an answer whose handler could not run.
 				if !exec.reserve() {
+					work.Release()
 					if droppedAnswers != nil {
 						*droppedAnswers = append(*droppedAnswers, e.Message)
 					}
@@ -470,16 +512,18 @@ func (s *acceptedHandshake) prepareLockedWithMessage(effects []protocol.Effect, 
 				}
 				done, ok := trackConnectionWork(s.conn)
 				if !ok {
+					work.Release()
 					exec.cancelReservation()
 					continue
 				}
 				if e.Ownership != 0 && !completePendingAnswer(s.conn, e.Message) {
 					done()
+					work.Release()
 					exec.cancelReservation()
 					continue
 				}
 				h, _ := s.sm.mux.Handler(e.Message)
-				exec.commit(appWorkItem{h: h, m: e.Message, done: done, request: false})
+				exec.commit(appWorkItem{work: work, h: h, m: e.Message, done: done, request: false})
 				continue
 			}
 			if !isRequest && e.Ownership != 0 {
@@ -507,4 +551,58 @@ func (s *acceptedHandshake) apply(in protocol.Input) { s.run(s.prepare(in)) }
 // RFC 6733 §5.4: admitted handlers may still owe application answers.
 func (s *acceptedHandshake) inFlight(requests *diam.PendingRequests) bool {
 	return s.runningHandlers.Load() != 0 || requests != nil && requests.HasPending()
+}
+
+const (
+	maxHeldMessages = 64
+	maxHeldBytes    = 4 << 20
+)
+
+func heldSize(m *diam.Message) int64 {
+	if m == nil {
+		return 0
+	}
+	n, err := m.SerializedLength()
+	if err != nil {
+		return maxHeldBytes + 1
+	}
+	size := int64(n)
+	if m.Header != nil {
+		size = max(size, int64(m.Header.MessageLength))
+	}
+	return size
+}
+func (s *acceptedHandshake) fitsHeld(m *diam.Message) bool {
+	return len(s.held) < maxHeldMessages && heldSize(m) <= maxHeldBytes-s.heldBytes
+}
+func (s *acceptedHandshake) controller() *resource.Controller {
+	if c, ok := diam.ConnAs[interface{ Runtime() *diam.Runtime }](s.conn); ok {
+		return c.Runtime().ResourceController()
+	}
+	return nil
+}
+func (s *acceptedHandshake) reserveHeld(m *diam.Message) (*resource.Permit, bool) {
+	if !s.fitsHeld(m) {
+		return nil, false
+	}
+	p, err := s.controller().Acquire(context.Background(), nil, resource.Queued, heldSize(m), resource.Reject)
+	return p, err == nil
+}
+func (s *acceptedHandshake) clearHeld() {
+	for _, p := range s.heldPermits {
+		p.Release()
+	}
+	s.heldPermits = nil
+	s.held = nil
+	s.heldBytes = 0
+}
+func (s *acceptedHandshake) admitWork(e *boundedExecutor, m *diam.Message) (*resource.Work, error) {
+	c := s.controller()
+	if c == nil {
+		return nil, nil
+	}
+	e.mu.Lock()
+	full := e.running+e.reserved >= e.maxWorkers
+	e.mu.Unlock()
+	return c.Admit(context.Background(), s.aborted, int64(m.Len()), full, true)
 }

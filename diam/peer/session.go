@@ -15,6 +15,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
@@ -88,6 +89,7 @@ var ErrQueueFull = errors.New("peer: queue full")
 var errQueueFull = ErrQueueFull
 
 type writeRequest struct {
+	queued         *resource.Permit
 	protocolToken  uint64
 	protocolSource protocol.Input
 	msg            *diam.Message
@@ -101,6 +103,7 @@ type writeRequest struct {
 	replyDelivery  *protocolDelivery
 }
 type incoming struct {
+	queued     *resource.Permit
 	receivedAt time.Time
 	sequence   uint64
 	msg        *diam.Message
@@ -133,6 +136,7 @@ func releaseHeldInputs(held []heldInput) {
 
 type session struct {
 	security              diam.SecurityState
+	abortScheduled        sync.Once
 	execMu                sync.Mutex
 	execClosed            bool
 	appExec               *peerAppExecutor
@@ -244,6 +248,13 @@ func (s *session) enqueueIncoming(in incoming) error {
 	if s.ingressClosed || s.isRetired() {
 		return net.ErrClosed
 	}
+	if in.msg != nil && s.m.cfg.Runtime != nil {
+		p, err := s.m.cfg.Runtime.ResourceController().Acquire(context.Background(), s.closed, resource.Queued, int64(in.msg.Len()), resource.Reject)
+		if err != nil {
+			return errors.Join(errQueueFull, err)
+		}
+		in.queued = p
+	}
 	in.receivedAt = s.m.now()
 	in.sequence = s.ingressSequence + 1
 	select {
@@ -251,6 +262,7 @@ func (s *session) enqueueIncoming(in incoming) error {
 		s.ingressSequence = in.sequence
 		return nil
 	default:
+		in.queued.Release()
 		return errQueueFull
 	}
 }
@@ -271,6 +283,7 @@ func (s *session) dispatch() {
 		}
 	}()
 	dispatch := func(in incoming) {
+		in.queued.Release()
 		if s.isRetired() {
 			if in.delivery != nil {
 				in.delivery.finish()
@@ -369,6 +382,13 @@ func (s *session) sendWrite(w writeRequest) error {
 	if w.pending != nil && s.appWriteLimit > 0 && len(s.writes) >= s.appWriteLimit {
 		return ErrQueueFull
 	}
+	if s.m.cfg.Runtime != nil {
+		p, err := s.m.cfg.Runtime.ResourceController().Acquire(context.Background(), s.closed, resource.Queued, int64(w.msg.Len()), resource.Reject)
+		if err != nil {
+			return errors.Join(ErrQueueFull, err)
+		}
+		w.queued = p
+	}
 	if w.closeAfter {
 		// A queued terminal answer must veto renewal even while its writer
 		// is stalled (RFC 6733 §§2.5, 5.3, 7.1.3).
@@ -378,6 +398,7 @@ func (s *session) sendWrite(w writeRequest) error {
 	case s.writes <- w:
 		return nil
 	default:
+		w.queued.Release()
 		return ErrQueueFull
 	}
 }
@@ -411,7 +432,20 @@ func (s *session) closeObserved() {
 func (s *session) forceCloseAsync() {
 	s.forceClosed.Store(true)
 	s.sealClose(true, true)
-	go s.closeTransport(true)
+	s.scheduleAbort()
+}
+
+var droppedLogWorkers = resource.NewPool(2)
+var fallbackAbortPool = resource.NewPool(diam.DefaultServerLimits().MaxAbortWorkers)
+
+func (s *session) abortWorkers() *resource.Pool {
+	if s.m != nil && s.m.abortPool != nil {
+		return s.m.abortPool
+	}
+	return fallbackAbortPool
+}
+func (s *session) scheduleAbort() {
+	s.abortScheduled.Do(func() { s.abortWorkers().Submit(func() { s.closeTransport(true) }) })
 }
 
 func (s *session) sealClose(immediate, asyncLog bool) {
@@ -473,7 +507,7 @@ func (s *session) sealClose(immediate, asyncLog bool) {
 			}
 		}
 		if asyncLog {
-			go logDropped()
+			droppedLogWorkers.Submit(logDropped)
 		} else {
 			logDropped()
 		}
@@ -503,6 +537,7 @@ func (s *session) writer() {
 		for {
 			select {
 			case w := <-s.writes:
+				w.queued.Release()
 				if w.protocolToken != 0 {
 					s.finishProtocolWriter(w, protocol.SkippedStage, 0, diam.ErrConnectionRetired)
 				}
@@ -516,6 +551,7 @@ func (s *session) writer() {
 		case <-s.closed:
 			return
 		case w := <-s.writes:
+			w.queued.Release()
 			if s.writeOne(w) {
 				return
 			}
@@ -553,7 +589,7 @@ func (s *session) writeOne(w writeRequest) bool {
 			return false
 		}
 		if s.requests != nil {
-			attempt.write = s.requests.PrepareWrite(w.msg.Header)
+			attempt.write = s.requests.PrepareManagedWrite(w.msg.Header, w.pending.permit)
 		}
 		w.pending.entries[s] = attempt
 		// RFC 6733 §3: completion cannot free a selected writer's Hop-by-Hop

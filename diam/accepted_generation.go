@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-sctp"
 )
@@ -35,6 +36,7 @@ func (b *byteCountWriter) Write(p []byte) (int, error) {
 // physicalConn owns transport operations across handler-visible generations.
 // Its single reader retains TCP read-ahead during an opt-in CER renewal.
 type physicalConn struct {
+	admission          *admission
 	kind               Transport
 	pendingTLS         *tlsSetup
 	security           atomic.Pointer[SecurityState]
@@ -66,6 +68,9 @@ func (srv *Server) handler() Handler {
 func (srv *Server) retirementTimeout() time.Duration {
 	if srv != nil && srv.RetirementTimeout > 0 {
 		return srv.RetirementTimeout
+	}
+	if srv != nil && srv.runtime != nil {
+		return srv.runtime.timeouts.Retirement
 	}
 	return defaultRetirementTimeout
 }
@@ -112,7 +117,7 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 		c.writeCounter = byteCountWriter{w: p.rwc}
 		c.buf = bufio.NewReadWriter(p.reader, bufio.NewWriter(&c.writeCounter))
 	}
-	if n := p.server.MaxConcurrentHandlers; n > 0 {
+	if n, _ := p.server.handlerLimits(); n > 0 {
 		c.sem = make(chan struct{}, n)
 		c.drainSem = make(chan struct{}, n)
 		c.ctrlSem = make(chan struct{}, max(n, controlWorkerMin))
@@ -125,7 +130,14 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 
 func (c *conn) fenceWrites() {
 	c.writeFenced.Store(true)
-	c.writeCloseOnce.Do(func() { close(c.writeClosed) })
+	c.writeCloseOnce.Do(func() {
+		close(c.writeClosed)
+		if c.writer != nil {
+			if p := c.writer.requests.Load(); p != nil {
+				p.releaseBudgets()
+			}
+		}
+	})
 }
 
 func (c *conn) markLocalClosed() {
@@ -296,6 +308,7 @@ func (p *physicalConn) abort() error {
 }
 
 func (p *physicalConn) closeTransport() error {
+	defer p.releaseAdmission()
 	if secure, ok := p.rwc.(*tls.Conn); ok && p.tlsRestart.Load() {
 		// Abort the failed TLS session (RFC 9846 §6.2); the restarted
 		// peer cannot consume its old close_notify record.
@@ -305,6 +318,7 @@ func (p *physicalConn) closeTransport() error {
 }
 
 func (p *physicalConn) abortTransport() error {
+	defer p.releaseAdmission()
 	if secure, ok := p.rwc.(*tls.Conn); ok {
 		return abortUnderlying(secure.NetConn())
 	}
@@ -576,6 +590,24 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	if c.serving.Load() {
 		next.serving.Store(true)
 	}
+	if a := p.admission; a != nil {
+		a.mu.Lock()
+		if a.admitted {
+			u, err := a.r.controller.Acquire(context.Background(), nil, resource.Unauthenticated, 1, resource.Reject)
+			if err != nil {
+				a.mu.Unlock()
+				p.mu.Unlock()
+				return fail(err)
+			}
+			a.unauth = u
+			a.admitted = false
+		}
+		if a.timer != nil {
+			a.timer.Stop()
+		}
+		a.current = next
+		a.mu.Unlock()
+	}
 	p.current = next
 	p.retired = c
 	p.mu.Unlock()
@@ -584,6 +616,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	// perform immediate connection operations, including Close.
 	p.writeGate.unlock()
 	locked = false
+	next.startCapabilities()
 	next.accept()
 	next.finishInit(true)
 	if hook := c.server.OnConnectionRestart; hook != nil {

@@ -7,6 +7,12 @@ import (
 	"github.com/gomaja/go-diameter/diam/internal/base"
 )
 
+// HoldsReceive reports whether the next Receive input will be copied and held
+// until an in-flight hook, CEA write, or readiness barrier completes.
+func (c *Core) HoldsReceive() bool {
+	return c.hookToken != 0 || c.phase == SendingCEA || c.earlyCEA != nil || c.phase == Open && !c.ready
+}
+
 func (c *Core) receive(es []Effect, in Input) (out []Effect) {
 	if c.passiveResponder && in.ErrorInput {
 		if in.TransportClosed {
@@ -21,7 +27,7 @@ func (c *Core) receive(es []Effect, in Input) (out []Effect) {
 	if c.terminal || c.phase == Closing && !c.closingAllowed(in) {
 		return c.discard(es, in, "", 0)
 	}
-	if c.hookToken != 0 || c.phase == SendingCEA || c.earlyCEA != nil || c.phase == Open && !c.ready {
+	if c.HoldsReceive() {
 		e := c.effect(Hold)
 		saved := in
 		e.Input = &saved

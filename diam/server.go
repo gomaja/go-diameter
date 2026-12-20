@@ -21,6 +21,7 @@ import (
 
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/observe"
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-sctp"
 )
@@ -295,7 +296,7 @@ func (c *conn) dispatchLimits() (int, int) {
 	if c.server == nil {
 		return 0, 0
 	}
-	return c.server.MaxConcurrentHandlers, c.server.MaxQueuedHandlers
+	return c.server.handlerLimits()
 }
 
 func (c *conn) closeSignal(monitor bool) <-chan struct{} {
@@ -339,6 +340,7 @@ func (c *conn) notifyClientGone() {
 
 // newConn wraps rwc in a connection served by srv.
 func (srv *Server) newConn(rwc net.Conn) *conn {
+	_ = srv.initRuntime()
 	p := &physicalConn{server: srv, rwc: rwc, original: rwc, done: make(chan struct{}), shutdownDone: make(chan struct{})}
 	c := p.newGeneration(nil)
 	p.current = c
@@ -354,8 +356,14 @@ func (srv *Server) newConn(rwc net.Conn) *conn {
 
 // Read next message from connection.
 func (c *conn) readMessage() (m *Message, err error) {
-	if c.server.ReadTimeout > 0 {
-		if err := c.rwc.SetReadDeadline(time.Now().Add(c.server.ReadTimeout)); err != nil {
+	rt := c.server.ReadTimeout
+	if r := c.server.runtime; r != nil && (rt <= 0 || rt > r.timeouts.Read) {
+		rt = r.timeouts.Read
+	}
+	var deadline time.Time
+	if rt > 0 {
+		deadline = time.Now().Add(rt)
+		if err := c.rwc.SetReadDeadline(deadline); err != nil {
 			return nil, err
 		}
 	}
@@ -363,9 +371,9 @@ func (c *conn) readMessage() (m *Message, err error) {
 	if msc, isMulti := c.rwc.(MultistreamConn); isMulti {
 		// If it's a multi-stream association - reset the stream to "undefined" prior to reading next message
 		msc.ResetCurrentStream()
-		m, err = ReadMessageWithSnapshot(msc, c.dictionary(), snap, c.server.DecodeLimits) // MultistreamConn has its own buffering
+		m, err = readFrame(msc, c.dictionary(), snap, c.server.DecodeLimits, c, deadline) // MultistreamConn has its own buffering
 	} else {
-		m, err = ReadMessageWithSnapshot(c.buf.Reader, c.dictionary(), snap, c.server.DecodeLimits)
+		m, err = readFrame(c.buf.Reader, c.dictionary(), snap, c.server.DecodeLimits, c, deadline)
 	}
 	return m, err
 }
@@ -426,6 +434,7 @@ func (c *conn) serveContext(ctx context.Context) {
 		c.log(slog.LevelDebug, "diam: TLS handshake failed; closing connection", slog.String("stage", stage), slog.Any(logKeyError, err))
 		return
 	}
+	c.startCapabilities()
 	c.accept()
 	if cb := c.server.OnNewConnection; cb != nil {
 		cb(c.writer)
@@ -513,11 +522,16 @@ func (c *conn) serveContext(ctx context.Context) {
 				}
 			}
 		}
+		if p.admission != nil && m.Header.ApplicationID == 0 && m.Header.CommandCode == CapabilitiesExchange {
+			if controls, _ := protocolDispatch(c.dispatchHandler()); !controls {
+				p.admission.authenticate(c)
+			}
+		}
 		c.dispatch(m)
 	}
 }
 
-// handshakeTLS bounds only the handshake of an accepted connection. RFC 6733
+// handshakeTLS includes runtime admission in the transport deadline. RFC 6733
 // §2.1 and §13 require TLS before Diameter messages, so the normal message
 // read deadline starts later.
 func (c *conn) handshakeTLS(ctx context.Context, tlsConn *tls.Conn) (string, error) {
@@ -525,8 +539,32 @@ func (c *conn) handshakeTLS(ctx context.Context, tlsConn *tls.Conn) (string, err
 	if c.accepted {
 		limit = c.server.tlsHandshakeTimeout()
 	}
+	var deadline time.Time
+	if r := c.server.runtime; r != nil {
+		limit = r.timeouts.Handshake
+		for _, d := range []time.Duration{c.server.TLSHandshakeTimeout, c.server.ReadTimeout, c.server.WriteTimeout} {
+			if d > 0 && d < limit {
+				limit = d
+			}
+		}
+		var cancel context.CancelFunc
+		until := time.Now().Add(limit)
+		if a := c.owner.admission; a != nil && !a.handshakeDeadline.IsZero() && a.handshakeDeadline.Before(until) {
+			until = a.handshakeDeadline
+		}
+		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
+		permit, err := r.controller.Acquire(ctx, c.writeClosed, resource.Handshakes, 1, resource.Policy)
+		if err != nil {
+			return "admission", err
+		}
+		defer permit.Release()
+		deadline, _ = ctx.Deadline()
+	} else if limit > 0 {
+		deadline = time.Now().Add(limit)
+	}
 	if limit > 0 {
-		if err := tlsConn.SetDeadline(time.Now().Add(limit)); err != nil {
+		if err := tlsConn.SetDeadline(deadline); err != nil {
 			return "set_deadline", err
 		}
 	}
@@ -753,7 +791,8 @@ func (c *conn) dispatch(m *Message) {
 		c.drainMu.Unlock()
 		return
 	}
-	sequential := c.server.MaxConcurrentHandlers == 0
+	n, _ := c.dispatchLimits()
+	sequential := n == 0
 	if sequential {
 		c.prepareDispatchSequential(m, !c.hasUnreadBufferedBytes())
 	} else {
@@ -768,6 +807,39 @@ func (c *conn) dispatch(m *Message) {
 		defer m.releaseDispatch()
 		serverHandler{c.server}.ServeDIAM(c.writer, m)
 		return
+	}
+	var work *resource.Work
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			work.Release()
+		}
+	}()
+	if r := c.server.runtime; r != nil && !draining {
+		controls, inline := protocolDispatch(c.dispatchHandler())
+		if !controls || inline && !isBaseControlMessage(m) {
+			var err error
+			work, err = r.controller.AdmitUntil(context.Background(), c.writeClosed, c.drainCh, int64(m.Header.MessageLength), len(c.sem) == cap(c.sem), false)
+			if err != nil {
+				select {
+				case <-c.drainCh:
+					c.drainMu.Lock()
+					admit := c.admitWhileDrainingLocked(m, c.active-1)
+					c.drainMu.Unlock()
+					if !admit {
+						m.releaseDispatch()
+						c.finishDispatch()
+						return
+					}
+					draining = true
+				default:
+					m.releaseDispatch()
+					c.finishDispatch()
+					_ = c.owner.abort()
+					return
+				}
+			}
+		}
 	}
 	var releaseSem chan struct{}
 	if !draining && c.sem != nil {
@@ -793,6 +865,8 @@ func (c *conn) dispatch(m *Message) {
 					c.finishDispatch()
 					return
 				}
+				work.Release()
+				work = nil
 				select {
 				case c.drainSem <- struct{}{}:
 					releaseSem = c.drainSem
@@ -822,6 +896,8 @@ func (c *conn) dispatch(m *Message) {
 					c.finishDispatch()
 					return
 				}
+				work.Release()
+				work = nil
 				select {
 				case c.drainSem <- struct{}{}:
 					releaseSem = c.drainSem
@@ -846,9 +922,45 @@ func (c *conn) dispatch(m *Message) {
 			return
 		}
 	}
+	if err := work.StartUntil(c.writeClosed, c.drainCh); err != nil {
+		if releaseSem != nil {
+			<-releaseSem
+			releaseSem = nil
+		}
+		select {
+		case <-c.drainCh:
+			c.drainMu.Lock()
+			admit := c.admitWhileDrainingLocked(m, c.active-1)
+			c.drainMu.Unlock()
+			if !admit {
+				m.releaseDispatch()
+				c.finishDispatch()
+				return
+			}
+			work.Release()
+			work = nil
+			if c.drainSem != nil {
+				select {
+				case c.drainSem <- struct{}{}:
+					releaseSem = c.drainSem
+				case <-c.writeClosed:
+					m.releaseDispatch()
+					c.finishDispatch()
+					return
+				}
+			}
+		default:
+			m.releaseDispatch()
+			c.finishDispatch()
+			_ = c.owner.abort()
+			return
+		}
+	}
+	handedOff = true
 	c.hwg.Add(1)
 	go func() {
 		defer c.hwg.Done()
+		defer work.Release()
 		defer c.finishDispatch()
 		defer m.releaseDispatch()
 		defer func() {
@@ -1029,7 +1141,11 @@ func (w *response) writeContextWithTimeoutDeadline(ctx context.Context, b []byte
 		deadline = d
 	}
 	var wtDeadline time.Time
-	if wt := w.conn.server.WriteTimeout; wt > 0 {
+	wt := w.conn.server.WriteTimeout
+	if r := w.conn.server.runtime; r != nil && (wt <= 0 || wt > r.timeouts.Write) {
+		wt = r.timeouts.Write
+	}
+	if wt > 0 {
 		wtDeadline = time.Now().Add(wt)
 	}
 	if !managerDeadline.IsZero() && (wtDeadline.IsZero() || managerDeadline.Before(wtDeadline)) {
@@ -1762,6 +1878,16 @@ func Serve(l net.Listener, handler Handler) error {
 // Shutdown takes precedence over accepted connection renewal: a renewal in
 // progress is abandoned and its physical connection closes.
 type Server struct {
+	// Runtime and Limits are mutually exclusive. Limits creates a private runtime.
+	// Leaving both unset preserves legacy dispatch and admission.
+	Runtime     *Runtime
+	Limits      ServerLimits
+	dialCtx     context.Context
+	stopDials   context.CancelFunc
+	runtimeOnce sync.Once
+	runtime     *Runtime
+	runtimeErr  error
+
 	Network string // network of the address - empty string defaults to tcp
 	Addr    string // address to listen on; blank uses :3868, or :5868 with TLS
 	// Handler invokes message handlers; nil uses DefaultServeMux. Set it before
@@ -1966,6 +2092,9 @@ func (srv *Server) stopSignal() <-chan struct{} {
 }
 
 func (srv *Server) closeStopChLocked() {
+	if srv.stopDials != nil {
+		srv.stopDials()
+	}
 	if srv.stopCh == nil {
 		srv.stopCh = make(chan struct{})
 		close(srv.stopCh)
@@ -2110,6 +2239,14 @@ func (srv *Server) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("diam: nil shutdown context")
 	}
+	if err := srv.initRuntime(); err != nil {
+		return err
+	}
+	if r := srv.runtime; r != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.timeouts.Shutdown)
+		defer cancel()
+	}
 	listeners, conns, handshaking := srv.shutdownSnapshot()
 	var shutdownErrs []error
 	for _, l := range listeners {
@@ -2123,18 +2260,12 @@ func (srv *Server) Shutdown(ctx context.Context) error {
 		abortConnections(handshaking, true)
 	}
 	if len(conns) > 0 {
-		workers := min(len(conns), shutdownWorkerLimit)
-		work := make(chan *physicalConn, len(conns))
-		for _, p := range conns {
-			work <- p
+		pool := resource.NewPool(shutdownWorkerLimit)
+		if srv.runtime != nil {
+			pool = srv.runtime.shutdown
 		}
-		close(work)
-		for range workers {
-			go func() {
-				for p := range work {
-					p.shutdownOnce.Do(func() { srv.shutdownConn(ctx, p) })
-				}
-			}()
+		for _, p := range conns {
+			pool.Submit(func() { p.shutdownOnce.Do(func() { srv.shutdownConn(ctx, p) }) })
 		}
 	}
 	for _, p := range conns {
@@ -2155,71 +2286,48 @@ func (srv *Server) Shutdown(ctx context.Context) error {
 
 const abortJoinGrace = 100 * time.Millisecond
 
+func abortPool(conns []*physicalConn) *resource.Pool {
+	if len(conns) > 0 && conns[0].admission != nil {
+		return conns[0].admission.r.abort
+	}
+	return resource.NewPool(abortWorkerLimit)
+}
 func abortConnectionsCollect(conns []*physicalConn) []error {
-	if len(conns) == 0 {
-		return nil
-	}
-	workers := min(len(conns), abortWorkerLimit)
-	work := make(chan *physicalConn, len(conns))
-	for _, p := range conns {
-		work <- p
-	}
-	close(work)
-	var (
-		mu   sync.Mutex
-		errs []error
-		wg   sync.WaitGroup
-	)
-	wg.Add(workers)
-	for range workers {
-		go func() {
+	pool := abortPool(conns)
+	errs := make([]error, len(conns))
+	var wg sync.WaitGroup
+	wg.Add(len(conns))
+	for i, p := range conns {
+		pool.Submit(func() {
 			defer wg.Done()
-			for p := range work {
-				if err := p.abort(); err != nil && !errors.Is(err, net.ErrClosed) {
-					mu.Lock()
-					errs = append(errs, err)
-					mu.Unlock()
-				}
+			if err := p.abort(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs[i] = err
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	return errs
 }
-
 func abortConnections(conns []*physicalConn, async bool) {
 	if len(conns) == 0 {
 		return
 	}
-	workers := min(len(conns), abortWorkerLimit)
-	work := make(chan *physicalConn, len(conns))
+	pool := abortPool(conns)
+	done := make(chan struct{}, len(conns))
 	for _, p := range conns {
-		work <- p
-	}
-	close(work)
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for p := range work {
-				_ = p.abort()
-			}
-		}()
+		pool.Submit(func() { _ = p.abort(); done <- struct{}{} })
 	}
 	if async {
 		return
 	}
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
 	timer := time.NewTimer(abortJoinGrace)
 	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
+	for range conns {
+		select {
+		case <-done:
+		case <-timer.C:
+			return
+		}
 	}
 }
 
@@ -2227,7 +2335,11 @@ func (srv *Server) shutdownConn(ctx context.Context, p *physicalConn) {
 	defer close(p.shutdownDone)
 	defer func() {
 		if ctx.Err() != nil {
-			_ = p.abort()
+			if p.admission != nil {
+				p.admission.r.abort.Submit(func() { _ = p.abort() })
+			} else {
+				_ = p.abort()
+			}
 			return
 		}
 		_ = p.close()
@@ -2418,6 +2530,16 @@ func (srv *Server) Serve(l net.Listener) error {
 }
 
 func (srv *Server) serveListener(ctx context.Context, l net.Listener, ep *Endpoint) error {
+	if err := srv.initRuntime(); err != nil {
+		return err
+	}
+	if r := srv.runtime; r != nil {
+		if r.ctx.Err() != nil {
+			return ErrRuntimeClosed
+		}
+		stop := context.AfterFunc(r.ctx, func() { _ = l.Close() })
+		defer stop()
+	}
 	if !srv.trackListener(l, true) {
 		return ErrServerClosed
 	}
@@ -2427,6 +2549,9 @@ func (srv *Server) serveListener(ctx context.Context, l net.Listener, ep *Endpoi
 	for {
 		rw, e := l.Accept()
 		if e != nil {
+			if srv.runtime != nil && srv.runtime.ctx.Err() != nil {
+				return ErrRuntimeClosed
+			}
 			if srv.isClosed() {
 				return ErrServerClosed
 			}
@@ -2460,8 +2585,20 @@ func (srv *Server) serveListener(ctx context.Context, l net.Listener, ep *Endpoi
 			return e
 		}
 		tempDelay = 0
+		a, err := srv.reserveAccepted(ctx, rw, ep)
+		if err != nil {
+			_ = abortUnderlying(rw)
+			if srv.isClosed() {
+				return ErrServerClosed
+			}
+			if errors.Is(err, ErrLimitReached) || errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				continue
+			}
+			return err
+		}
 		c, err := srv.prepareConn(rw, ep, RoleServer)
 		if err != nil {
+			a.release()
 			// A failed subscription affects only the newly accepted association.
 			if raw, ok := rw.(*sctp.Conn); ok && raw != nil {
 				srv.logger().Warn("diam: subscribe accepted SCTP connection; closing connection", "error", err)
@@ -2470,8 +2607,14 @@ func (srv *Server) serveListener(ctx context.Context, l net.Listener, ep *Endpoi
 			return err
 		}
 		c.accepted = true
+		if !c.attach(a) {
+			a.release()
+			_ = c.owner.abortTransport()
+			return ErrRuntimeClosed
+		}
 		if !srv.trackConn(c) {
-			_ = rw.Close()
+			c.owner.releaseAdmission()
+			_ = c.owner.abortTransport()
 			return ErrServerClosed
 		}
 		go c.serveContext(ctx)

@@ -14,10 +14,12 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/dict"
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 )
 
 // MessageBufferLength is the default buffer length for Diameter messages.
@@ -282,12 +284,22 @@ func ReadMessageWithLimits(reader io.Reader, dictionary *dict.Parser, limits Dec
 // dictionary snapshot instead of taking a new live snapshot of dictionary.
 // A nil snapshot falls back to dictionary's current snapshot.
 func ReadMessageWithSnapshot(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapshot, limits DecodeLimits) (*Message, error) {
+	return readFrame(reader, dictionary, snapshot, limits, nil, time.Time{})
+}
+
+func readFrame(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapshot, limits DecodeLimits, c *conn, deadline time.Time) (*Message, error) {
 	if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
 		if sctpConn, ok := reader.(*SCTPConn); ok {
 			sctpConn.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
 		}
 	}
-	buf := newReaderBuffer()
+	var buf *bytes.Buffer
+	if c != nil && c.server.runtime != nil {
+		// Read only the fixed header before reserving the declared frame size.
+		buf = bytes.NewBuffer(make([]byte, HeaderLength))
+	} else {
+		buf = newReaderBuffer()
+	}
 	// Safe to pool: the built-in datatype decoders copy their bytes, and an
 	// AVP that fails to decode keeps a copy (fallbackData). A decoder
 	// registered with the parser must copy as well.
@@ -306,6 +318,15 @@ func ReadMessageWithSnapshot(reader io.Reader, dictionary *dict.Parser, snapshot
 	}
 	if limits.MaxMessageBytes > 0 && int(m.Header.MessageLength) > limits.MaxMessageBytes {
 		return m, fmt.Errorf("%w: message length %d exceeds limit %d", ErrDecodeLimit, m.Header.MessageLength, limits.MaxMessageBytes)
+	}
+	if c != nil && c.server.runtime != nil {
+		wait, cancel := context.WithDeadline(context.Background(), deadline)
+		defer cancel()
+		permit, e := c.server.runtime.controller.Acquire(wait, c.writeClosed, resource.Buffered, int64(m.Header.MessageLength), resource.Policy)
+		if e != nil {
+			return nil, e
+		}
+		defer permit.Release()
 	}
 	if err = m.readBody(reader, buf, cmd, stream, snapshot, limits); err != nil {
 		return m, err
@@ -611,6 +632,23 @@ func (m *Message) DeleteAVP(code, vendorID uint32) int {
 
 var writerBufferPool sync.Pool
 
+func frameBuffer(ctx context.Context, writer io.Writer, size int) (*bytes.Buffer, *resource.Permit, error) {
+	if c, ok := writer.(Conn); ok {
+		if native, ok := ConnAs[*response](c); ok && native.Runtime() != nil {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			wait, cancel := context.WithTimeout(ctx, native.Runtime().timeouts.Write)
+			defer cancel()
+			permit, err := native.Runtime().controller.Acquire(wait, native.conn.writeClosed, resource.Buffered, int64(size), resource.Policy)
+			if err != nil {
+				return nil, nil, &WriteError{Stage: WriteGate, Delivery: NotSent, Err: err}
+			}
+			return bytes.NewBuffer(make([]byte, size)), permit, nil
+		}
+	}
+	return newWriterBuffer(size), nil, nil
+}
 func newWriterBuffer(min int) *bytes.Buffer {
 	if min > MessageBufferLength {
 		return bytes.NewBuffer(make([]byte, min))
@@ -656,7 +694,11 @@ func (m *Message) WriteToStreamContext(ctx context.Context, c Conn, stream uint)
 	if err != nil {
 		return 0, err
 	}
-	buf := newWriterBuffer(l)
+	buf, permit, err := frameBuffer(ctx, c, l)
+	if err != nil {
+		return 0, err
+	}
+	defer permit.Release()
 	defer putWriterBuffer(buf)
 	b := buf.Bytes()[0:l]
 	if err := m.serializeTo(b, l); err != nil {
@@ -723,7 +765,11 @@ func (m *Message) WriteToStreamWithRetry(writer io.Writer, stream, retries uint)
 	if err != nil {
 		return 0, err
 	}
-	buf := newWriterBuffer(l)
+	buf, permit, err := frameBuffer(context.Background(), writer, l)
+	if err != nil {
+		return 0, err
+	}
+	defer permit.Release()
 	defer putWriterBuffer(buf)
 	b := buf.Bytes()[0:l]
 	if err := m.serializeTo(b, l); err != nil {
@@ -860,6 +906,8 @@ func (m *Message) serializeTo(b []byte, l int) (err error) {
 	return nil
 }
 
+// SerializedLength checks the frame size without allocating its wire buffer.
+func (m *Message) SerializedLength() (int, error) { return m.serializedLength() }
 func (m *Message) serializedLength() (int, error) {
 	if m == nil || m.Header == nil {
 		return 0, fmt.Errorf("nil Diameter message or header")

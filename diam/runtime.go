@@ -1,0 +1,366 @@
+package diam
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/gomaja/go-diameter/diam/internal/transport"
+
+	"github.com/gomaja/go-diameter/diam/internal/resource"
+)
+
+// Runtime shares admission across listeners, dialers and peer managers.
+// Construct it with NewRuntime before sharing it.
+type Runtime struct {
+	limits          ServerLimits
+	timeouts        Timeouts
+	controller      *resource.Controller
+	abort, shutdown *resource.Pool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	mu              sync.Mutex
+	live            map[*physicalConn]struct{}
+}
+
+// NewRuntime validates the configuration and fills individual zero fields with finite defaults.
+func NewRuntime(l ServerLimits, t Timeouts) (*Runtime, error) {
+	if !defaults(&l, &t) {
+		return nil, ErrInvalidLimits
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Runtime{
+		limits:   l,
+		timeouts: t,
+		ctx:      ctx,
+		cancel:   cancel,
+		live:     make(map[*physicalConn]struct{}),
+		abort:    resource.NewPool(l.MaxAbortWorkers),
+		shutdown: resource.NewPool(l.MaxShutdownWorkers),
+		controller: resource.New(map[string]int64{
+			resource.Connections:     int64(l.MaxConnections),
+			resource.Handshakes:      int64(l.MaxConcurrentHandshakes),
+			resource.Unauthenticated: int64(l.MaxUnauthenticated),
+			resource.Handlers:        int64(l.MaxTotalHandlers),
+			resource.QueuedHandlers:  int64(l.MaxTotalQueuedHandlers),
+			resource.Pending:         int64(l.MaxPendingRequests),
+			resource.Waiters:         int64(l.MaxWriteWaiters),
+			resource.Buffered:        l.MaxBufferedBytes,
+			resource.Queued:          l.MaxQueuedBytes,
+		}, l.SaturationPolicy == RejectImmediately),
+	}, nil
+}
+
+// RuntimeStats contains independently sampled gauges and cumulative rejection
+// counts. Byte gauges measure frame data, excluding Go object overhead.
+type RuntimeStats struct {
+	ActiveConnections, ActiveHandshakes, Unauthenticated          int64
+	ActiveHandlers, QueuedHandlers, PendingRequests, WriteWaiters int64
+	BufferedBytes, QueuedBytes                                    int64
+	Rejections                                                    map[string]uint64
+}
+
+// Stats returns a fresh snapshot. Callers may modify its Rejections map.
+func (r *Runtime) Stats() RuntimeStats {
+	c := r.controller
+	return RuntimeStats{
+		ActiveConnections: c.Used(resource.Connections),
+		ActiveHandshakes:  c.Used(resource.Handshakes),
+		Unauthenticated:   c.Used(resource.Unauthenticated),
+		ActiveHandlers:    c.Used(resource.Handlers),
+		QueuedHandlers:    c.Used(resource.QueuedHandlers),
+		PendingRequests:   c.Used(resource.Pending),
+		WriteWaiters:      c.Used(resource.Waiters),
+		BufferedBytes:     c.Used(resource.Buffered),
+		QueuedBytes:       c.Used(resource.Queued),
+		Rejections:        c.Rejections(),
+	}
+}
+
+// Close stops admission and schedules remaining transports for abort.
+// For graceful draining, shut down the owners before closing their runtime.
+func (r *Runtime) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ctx.Err() != nil {
+		return
+	}
+	r.controller.Close()
+	r.cancel()
+	for p := range r.live {
+		r.abort.Submit(func() { _ = p.abort() })
+	}
+}
+
+// ResourceController exposes the internal accounting domain to protocol adapters.
+func (r *Runtime) ResourceController() *resource.Controller {
+	if r == nil {
+		return nil
+	}
+	return r.controller
+}
+func (r *Runtime) AbortPool() *resource.Pool { return r.abort }
+func (w *response) Runtime() *Runtime        { return w.conn.server.runtime }
+
+// MarkAuthenticated completes capabilities admission for a stateful handler.
+func MarkAuthenticated(c Conn) {
+	if w, ok := ConnAs[*response](c); ok {
+		w.conn.owner.admission.authenticate(w.conn)
+	}
+}
+
+func (s *Server) initRuntime() error {
+	if s.Runtime == nil && s.Limits == (ServerLimits{}) {
+		return nil
+	}
+	s.runtimeOnce.Do(func() {
+		s.runtime = s.Runtime
+		if s.Limits != (ServerLimits{}) {
+			if s.runtime != nil {
+				s.runtimeErr = ErrInvalidLimits
+				return
+			}
+			s.runtime, s.runtimeErr = NewRuntime(s.Limits, Timeouts{})
+		}
+		if s.runtime != nil && (s.runtime.controller == nil || s.MaxConcurrentHandlers < 0 || s.MaxQueuedHandlers < 0) {
+			s.runtimeErr = ErrInvalidLimits
+		}
+	})
+	return s.runtimeErr
+}
+
+func (s *Server) handlerLimits() (int, int) {
+	n, q := s.MaxConcurrentHandlers, s.MaxQueuedHandlers
+	if r := s.runtime; r != nil {
+		if n == 0 || n > r.limits.MaxConcurrentHandlers {
+			n = r.limits.MaxConcurrentHandlers
+		}
+		if q == 0 || q > r.limits.MaxQueuedHandlers {
+			q = r.limits.MaxQueuedHandlers
+		}
+	}
+	return n, q
+}
+
+type admission struct {
+	r                  *Runtime
+	connection, unauth *resource.Permit
+	mu                 sync.Mutex
+	timer              *time.Timer
+	admitted           bool
+	current            *conn
+	handshakeDeadline  time.Time
+}
+
+func (a *admission) authenticate(c *conn) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if c != nil && a.current != c {
+		a.mu.Unlock()
+		return
+	}
+	a.admitted = true
+	if a.timer != nil {
+		a.timer.Stop()
+	}
+	a.unauth.Release()
+	a.mu.Unlock()
+}
+func (a *admission) release() {
+	if a == nil {
+		return
+	}
+	a.authenticate(nil)
+	a.connection.Release()
+}
+func (p *physicalConn) releaseAdmission() {
+	if a := p.admission; a != nil {
+		a.r.mu.Lock()
+		delete(a.r.live, p)
+		a.r.mu.Unlock()
+		a.release()
+	}
+}
+func (c *conn) startCapabilities() {
+	p := c.owner
+	if a := p.admission; a != nil {
+		a.mu.Lock()
+		if !a.admitted {
+			a.timer = time.AfterFunc(a.r.timeouts.Capabilities, func() {
+				a.mu.Lock()
+				expired := !a.admitted
+				a.mu.Unlock()
+				if expired {
+					a.r.abort.Submit(func() { _ = c.abort() })
+				}
+			})
+		}
+		a.mu.Unlock()
+	}
+}
+
+func (s *Server) reserve(ctx context.Context) (*admission, error) {
+	if err := s.initRuntime(); err != nil {
+		return nil, err
+	}
+	r := s.runtime
+	if r == nil {
+		return nil, nil
+	}
+	stop := s.stopSignal()
+	p, err := r.controller.Acquire(ctx, stop, resource.Connections, 1, resource.Policy)
+	if err != nil {
+		return nil, err
+	}
+	u, err := r.controller.Acquire(ctx, stop, resource.Unauthenticated, 1, resource.Policy)
+	if err != nil {
+		p.Release()
+		return nil, err
+	}
+	return &admission{r: r, connection: p, unauth: u}, nil
+}
+
+func (c *conn) attach(a *admission) bool {
+	if a == nil {
+		return true
+	}
+	p := c.owner
+	p.admission = a
+	a.current = c
+	p.writeGate.controller = a.r.controller
+	a.r.mu.Lock()
+	defer a.r.mu.Unlock()
+	if a.r.ctx.Err() != nil {
+		return false
+	}
+	a.r.live[p] = struct{}{}
+	return true
+}
+
+// DialWithContext reserves capacity before invoking a custom transport dialer.
+// A returned TLS connection is negotiated under the same handshake budget.
+func (s *Server) DialWithContext(ctx context.Context, dial func(context.Context) (net.Conn, error)) (Conn, error) {
+	return s.open(ctx, nil, dial, nil, RoleClient)
+}
+
+// DialEndpointWithContext validates ep and reserves runtime capacity before
+// invoking dial, then enforces ep's transport and security policy on the result.
+func (s *Server) DialEndpointWithContext(ctx context.Context, ep Endpoint, dial func(context.Context) (net.Conn, error)) (Conn, error) {
+	if err := ep.validateRole(RoleClient); err != nil {
+		return nil, err
+	}
+	return s.open(ctx, nil, dial, &ep, RoleClient)
+}
+
+func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Context) (net.Conn, error), ep *Endpoint, role Role) (Conn, error) {
+	if err := s.initRuntime(); err != nil {
+		closeInspected(raw)
+		return nil, err
+	}
+	if s.runtime != nil {
+		limit := s.runtime.timeouts.Connect
+		if _, secure := raw.(*tls.Conn); raw != nil && (secure || ep != nil && ep.kind == TLSOverTCP) {
+			limit = min(limit, s.runtime.timeouts.Handshake)
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+		s.mu.Lock()
+		if s.dialCtx == nil {
+			s.dialCtx, s.stopDials = context.WithCancel(context.Background())
+			if s.closed {
+				s.stopDials()
+			}
+		}
+		shutdown := s.dialCtx
+		s.mu.Unlock()
+		stopRuntime := context.AfterFunc(s.runtime.ctx, cancel)
+		defer stopRuntime()
+		stop := context.AfterFunc(shutdown, cancel)
+		defer stop()
+	}
+	a, err := s.reserve(ctx)
+	if err != nil {
+		closeInspected(raw)
+		return nil, err
+	}
+	transferred := false
+	attached := false
+	tracked := false
+	defer func() {
+		if !transferred && !attached {
+			a.release()
+		}
+	}()
+	if dial != nil {
+		raw, err = dial(ctx)
+		if err != nil {
+			closeInspected(raw)
+			return nil, err
+		}
+	}
+	c, err := s.prepareConn(raw, ep, role)
+	if err != nil {
+		return nil, err
+	}
+	c.accepted = role == RoleServer
+	defer func() {
+		if !transferred {
+			_ = c.owner.abortTransport()
+			if attached {
+				c.owner.releaseAdmission()
+			}
+			if tracked {
+				c.finishInit(false)
+				c.finishGeneration()
+				s.untrackConn(c)
+				close(c.owner.done)
+			}
+		}
+	}()
+	if !c.attach(a) {
+		return nil, ErrRuntimeClosed
+	}
+	attached = true
+	if c.accepted || a != nil {
+		if !s.trackConn(c) {
+			return nil, ErrServerClosed
+		}
+		tracked = true
+	}
+	if ep != nil || a != nil || dial != nil {
+		if _, err = c.establish(ctx); err != nil {
+			return nil, err
+		}
+	}
+	transferred = true
+	go c.serve()
+	return c.writer, nil
+}
+
+// Malformed wrapper chains remain caller-owned because Close may recurse.
+func closeInspected(raw net.Conn) {
+	if _, _, err := transport.InspectConn(raw); err == nil {
+		_ = raw.Close()
+	}
+}
+
+// One socket may wait on the accept loop of each busy listener. Idle listeners
+// consume no slots. The TLS deadline starts as soon as the socket is ours.
+func (s *Server) reserveAccepted(ctx context.Context, raw net.Conn, ep *Endpoint) (*admission, error) {
+	_, secure := raw.(*tls.Conn)
+	if s.runtime == nil || !secure && (ep == nil || ep.kind != TLSOverTCP) {
+		return s.reserve(ctx)
+	}
+	wait, cancel := context.WithTimeout(ctx, s.runtime.timeouts.Handshake)
+	defer cancel()
+	a, err := s.reserve(wait)
+	if err == nil {
+		a.handshakeDeadline, _ = wait.Deadline()
+	}
+	return a, err
+}

@@ -5,16 +5,19 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 )
 
 // writeGate owns one whole transport write with strict FIFO waiter handoff.
 // Its state transition can be made under the request tracker's Closing lock
 // without holding either lock over I/O.
 type writeGate struct {
-	mu   sync.Mutex
-	held bool
-	head *writeWaiter
-	tail *writeWaiter
+	controller *resource.Controller
+	mu         sync.Mutex
+	held       bool
+	head       *writeWaiter
+	tail       *writeWaiter
 }
 
 type writeWaiter struct {
@@ -105,6 +108,36 @@ func (g *writeGate) lockContext(
 		}
 	}
 
+	var closing, completed <-chan struct{}
+	if r != nil {
+		closing, completed = r.closingDone(), r.done
+	}
+	if g.controller != nil {
+		wait := ctx
+		if wait == nil {
+			wait = context.Background()
+		}
+		if !deadline.IsZero() {
+			var cancel context.CancelFunc
+			wait, cancel = context.WithDeadline(wait, deadline)
+			defer cancel()
+		}
+		if r != nil && !r.control && !r.dpr && !r.managed {
+			release, err := r.reservePending(g.controller, wait, fenceCh, closing)
+			if err != nil {
+				return nil, gateAdmissionError(ctx, fromTimeout, check, closing, completed, err)
+			}
+			defer release()
+		}
+		if ok, ticket, err := g.tryAcquire(r, check); ok || err != nil {
+			return ticket, err
+		}
+		permit, err := g.controller.AcquireUntil(wait, fenceCh, closing, completed, resource.Waiters, 1, resource.Policy)
+		if err != nil {
+			return nil, gateAdmissionError(ctx, fromTimeout, check, closing, completed, err)
+		}
+		defer permit.Release()
+	}
 	g.mu.Lock()
 	if !g.held && g.head == nil {
 		if check != nil {
@@ -133,10 +166,6 @@ func (g *writeGate) lockContext(
 	var ctxDone <-chan struct{}
 	if ctx != nil {
 		ctxDone = ctx.Done()
-	}
-	var closing, completed <-chan struct{}
-	if r != nil {
-		closing, completed = r.closingDone(), r.done
 	}
 	var timer *time.Timer
 	var timerCh <-chan time.Time
@@ -225,6 +254,24 @@ func (g *writeGate) cancelWaiter(w *writeWaiter) error {
 	return nil
 }
 
+func gateAdmissionError(ctx context.Context, fromTimeout bool, check func() error, closing, completed <-chan struct{}, err error) error {
+	if check != nil {
+		if e := check(); e != nil {
+			return e
+		}
+	}
+	select {
+	case <-closing:
+		return ErrConnectionClosing
+	case <-completed:
+		return ErrRequestCompleted
+	default:
+	}
+	if err == context.DeadlineExceeded {
+		return gateDeadlineError(ctx, fromTimeout)
+	}
+	return err
+}
 func gateDeadlineError(ctx context.Context, fromTimeout bool) error {
 	if !fromTimeout && ctx != nil {
 		if err := ctx.Err(); err != nil {
