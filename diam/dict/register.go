@@ -45,7 +45,7 @@ type registration struct {
 // meaning of one is refused.
 //
 // Each definition needs a name in the Diameter name format (RFC 6733 §3.2,
-// §4.4), a non-zero code (§11.1.1), a type name from datatype.Available,
+// §4.4), a non-zero code (§11.1.1), a type name from the parser's registry,
 // flag rules naming only the M, P and V flags, enumerated items only if
 // Enumerated and member rules only if Grouped. Member prohibitions allow
 // only M/P and must not contradict resolved members' required flags. Every
@@ -66,16 +66,16 @@ type registration struct {
 // both parents and both identities. Base is not compared separately, whether
 // explicit or implicit; code/vendor precedence remains breadth-first.
 func (p *Parser) RegisterAVP(app uint32, avps ...*AVP) error {
-	owner := &App{ID: app}
-	defs := make([]*AVP, 0, len(avps))
-	for _, a := range avps {
-		d, err := newRegisteredAVP(owner, a)
-		if err != nil {
-			return err
-		}
-		defs = append(defs, d)
-	}
 	return p.update(func(cur *Snapshot) (*Snapshot, error) {
+		owner := &App{ID: app}
+		defs := make([]*AVP, 0, len(avps))
+		for _, a := range avps {
+			d, err := newRegisteredAVP(owner, a, cur.decoders)
+			if err != nil {
+				return nil, err
+			}
+			defs = append(defs, d)
+		}
 		var regs []registration
 		batchByName := make(map[string]*AVP, len(defs))
 		batchByCode := make(map[codeIdx]*AVP, len(defs))
@@ -121,7 +121,7 @@ func (p *Parser) RegisterAVP(app uint32, avps ...*AVP) error {
 
 // newRegisteredAVP checks a definition given to RegisterAVP and returns a
 // private copy of it that belongs to owner.
-func newRegisteredAVP(owner *App, a *AVP) (*AVP, error) {
+func newRegisteredAVP(owner *App, a *AVP, registry datatype.DecoderRegistry) (*AVP, error) {
 	if a == nil {
 		return nil, fmt.Errorf("register AVP in application %d: nil definition", owner.ID)
 	}
@@ -137,8 +137,8 @@ func newRegisteredAVP(owner *App, a *AVP) (*AVP, error) {
 	case a.Code == 0:
 		return nil, fail("AVP code 0 is not used (RFC 6733 §11.1.1)")
 	}
-	typ, ok := datatype.Available[a.Data.TypeName]
-	if !ok {
+	typ, ok := registry.Resolve(a.Data.TypeName)
+	if !ok || typ == datatype.UnknownType {
 		return nil, fail("unsupported data type %q", a.Data.TypeName)
 	}
 	if len(a.Data.Enum) > 0 && typ != datatype.EnumeratedType {

@@ -145,6 +145,8 @@ type CommandRule struct {
 
 // AVP represents a dictionary AVP that is loaded from XML.
 type AVP struct {
+	decoder    datatype.DecoderFunc
+	fallback   *AVP   // base definition without an application-specific override
 	Name       string `xml:"name,attr"`
 	Code       uint32 `xml:"code,attr"`
 	Must       string `xml:"must,attr"`

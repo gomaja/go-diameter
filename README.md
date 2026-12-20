@@ -349,6 +349,37 @@ logic, or deployment rules required by an operator system.
 application behavior against the exact 3GPP or ETSI release used by the target
 network before claiming interface compliance for a deployment.
 
+### Decoder profiles
+
+Use a separate parser for each independent set of codecs. The zero
+`datatype.DecoderRegistry` and `datatype.Decode` use the built-in decoders.
+Registry updates return new values. For example, a dictionary can give a
+four-byte counter its own XML type name while reusing the unsigned decoder.
+
+```go
+registry, err := datatype.BuiltinDecoders().WithType(100, "VendorCounter", datatype.DecodeUnsigned32)
+if err != nil {
+    return err
+}
+parser, err := dict.NewParserWithDecoders(registry, "vendor.xml")
+if err != nil {
+    return err
+}
+```
+
+Use `parser.RegisterDecoder` to replace a datatype decoder, or
+`parser.RegisterAVPDecoder` to override a single application, vendor and code.
+An exact override takes priority even when the application inherits its AVP
+definition. Other applications retain their own codecs. Grouped decoding
+always uses the message decoder's nesting limit. Custom decoders must support
+concurrent calls and copy any bytes they retain.
+
+Use `parser.SetDecoders` to change codecs while preserving existing type
+bindings. Use `parser.ReplaceProfile` to replace XML and codecs atomically.
+Include all XML sources to keep in the new profile. Programmatic registrations,
+exact overrides and parser policy carry over. If validation fails, the old
+snapshot remains current. Messages already decoded retain their snapshot.
+
 ### Dictionary Inheritance
 
 An application declares the applications whose AVPs it reuses in XML, for

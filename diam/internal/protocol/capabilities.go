@@ -59,7 +59,7 @@ func copyMessage(m *diam.Message) *diam.Message {
 		h := *m.Header
 		out.Header = &h
 	}
-	out.AVP = base.CloneAVPs(m.AVP)
+	out.AVP = base.CloneMessageAVPs(m)
 	return &out
 }
 func (c *Core) negotiate(host, realm string, apps []uint32) {

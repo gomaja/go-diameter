@@ -7,147 +7,182 @@ package datatype
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 )
 
 // DecoderFunc is an adapter to decode a byte array to an AVP data type.
 //
-// A DecoderFunc must not retain its argument after it returns: ReadMessage
+// A DecoderFunc must be safe for concurrent calls. It must not retain its
+// argument after it returns. ReadMessage
 // decodes from a pooled buffer that the next message overwrites. Copy any
 // bytes the result keeps, as the built-in decoders do.
 type DecoderFunc func([]byte) (Type, error)
 
-// Decoder is a map of AVP data types indexed by TypeID.
-//
-// Writing to this map directly only affects new TypeIDs (those outside the
-// built-in range covered by decoderArray). To override a built-in decoder
-// on the fast path, use RegisterDecoder instead; direct writes to this map
-// for built-in TypeIDs are ignored by Decode.
-var Decoder = map[TypeID]DecoderFunc{
-	UnknownType:          DecodeUnknown,
-	AddressType:          DecodeAddress,
-	DiameterIdentityType: DecodeDiameterIdentity,
-	DiameterURIType:      DecodeDiameterURI,
-	EnumeratedType:       DecodeEnumerated,
-	Float32Type:          DecodeFloat32,
-	Float64Type:          DecodeFloat64,
-	GroupedType:          DecodeGrouped,
-	IPFilterRuleType:     DecodeIPFilterRule,
-	IPv4Type:             DecodeIPv4,
-	IPv6Type:             DecodeIPv6,
-	Integer32Type:        DecodeInteger32,
-	Integer64Type:        DecodeInteger64,
-	OctetStringType:      DecodeOctetString,
-	QoSFilterRuleType:    DecodeQoSFilterRule,
-	TimeType:             DecodeTime,
-	UTF8StringType:       DecodeUTF8String,
-	Unsigned32Type:       DecodeUnsigned32,
-	Unsigned64Type:       DecodeUnsigned64,
-}
+// DecoderRegistry is immutable. Its zero value selects the built-in decoders.
+type DecoderRegistry struct{ table *decoderTable }
 
-// maxTypeID is one past the highest TypeID, used to size the decoder array.
 const maxTypeID = IPv6Type + 1
 
-// decoderArray is an array-indexed decoder table for fast O(1) dispatch
-// without map hashing overhead.
-var decoderArray [maxTypeID]DecoderFunc
-
-func init() {
-	decoderArray[UnknownType] = DecodeUnknown
-	decoderArray[AddressType] = DecodeAddress
-	decoderArray[DiameterIdentityType] = DecodeDiameterIdentity
-	decoderArray[DiameterURIType] = DecodeDiameterURI
-	decoderArray[EnumeratedType] = DecodeEnumerated
-	decoderArray[Float32Type] = DecodeFloat32
-	decoderArray[Float64Type] = DecodeFloat64
-	decoderArray[GroupedType] = DecodeGrouped
-	decoderArray[IPFilterRuleType] = DecodeIPFilterRule
-	decoderArray[IPv4Type] = DecodeIPv4
-	decoderArray[IPv6Type] = DecodeIPv6
-	decoderArray[Integer32Type] = DecodeInteger32
-	decoderArray[Integer64Type] = DecodeInteger64
-	decoderArray[OctetStringType] = DecodeOctetString
-	decoderArray[QoSFilterRuleType] = DecodeQoSFilterRule
-	decoderArray[TimeType] = DecodeTime
-	decoderArray[UTF8StringType] = DecodeUTF8String
-	decoderArray[Unsigned32Type] = DecodeUnsigned32
-	decoderArray[Unsigned64Type] = DecodeUnsigned64
+type decoderTable struct {
+	builtin [maxTypeID]DecoderFunc
+	custom  map[TypeID]DecoderFunc // includes overridden built-ins for restoration
+	names   map[string]TypeID
+	ids     map[TypeID]string
 }
 
-// Decode decodes a specific AVP data type from byte array to a DataType.
-// The fast path dispatches through decoderArray; TypeIDs not covered there
-// (including custom types registered in the exported Decoder map) fall back
-// to the map lookup.
-func Decode(t TypeID, b []byte) (Type, error) {
-	if int(t) >= 0 && int(t) < len(decoderArray) {
-		if f := decoderArray[t]; f != nil {
-			return f(b)
+var builtins = func() *decoderTable {
+	t := &decoderTable{
+		builtin: [maxTypeID]DecoderFunc{
+			UnknownType:          DecodeUnknown,
+			AddressType:          DecodeAddress,
+			DiameterIdentityType: DecodeDiameterIdentity,
+			DiameterURIType:      DecodeDiameterURI,
+			EnumeratedType:       DecodeEnumerated,
+			Float32Type:          DecodeFloat32,
+			Float64Type:          DecodeFloat64,
+			GroupedType:          DecodeGrouped,
+			IPFilterRuleType:     DecodeIPFilterRule,
+			IPv4Type:             DecodeIPv4,
+			IPv6Type:             DecodeIPv6,
+			Integer32Type:        DecodeInteger32,
+			Integer64Type:        DecodeInteger64,
+			OctetStringType:      DecodeOctetString,
+			QoSFilterRuleType:    DecodeQoSFilterRule,
+			TimeType:             DecodeTime,
+			UTF8StringType:       DecodeUTF8String,
+			Unsigned32Type:       DecodeUnsigned32,
+			Unsigned64Type:       DecodeUnsigned64,
+		},
+		custom: make(map[TypeID]DecoderFunc),
+		names:  make(map[string]TypeID),
+		ids:    make(map[TypeID]string),
+	}
+	for id, fn := range t.builtin {
+		if fn == nil {
+			panic("datatype: missing built-in decoder")
 		}
+		t.names[typeNames[id]] = TypeID(id)
+		t.ids[TypeID(id)] = typeNames[id]
 	}
-	if f, ok := Decoder[t]; ok {
-		return f(b)
+	return t
+}()
+
+// BuiltinDecoders returns the unmodified registry.
+func BuiltinDecoders() DecoderRegistry { return DecoderRegistry{} }
+
+func (r DecoderRegistry) entries() *decoderTable {
+	if r.table == nil {
+		return builtins
 	}
-	return nil, fmt.Errorf("unknown data type: %d", t)
+	return r.table
 }
 
-// ErrCannotUnregisterBuiltin is returned by RegisterDecoder when the caller
-// attempts to unregister a built-in TypeID by passing a nil DecoderFunc.
-// The original built-in decoder is not retained anywhere reachable by the
-// caller, so honoring the request would silently disable Decode for that
-// type with no path to recover.
-var ErrCannotUnregisterBuiltin = errors.New(
-	"datatype: cannot unregister a built-in TypeID; pass a real DecoderFunc " +
-		"or register a custom TypeID instead")
-
-// RegisterDecoder installs f as the decoder for TypeID t.
-//
-// Dispatch targets:
-//   - If t falls within the built-in range (0 <= t < maxTypeID), f is
-//     written to decoderArray so Decode picks it up on the zero-allocation
-//     fast path. This is how you override a built-in decoder without
-//     giving up the array dispatch performance.
-//   - Otherwise (custom TypeIDs beyond the built-in range), f is written
-//     to the Decoder map, which Decode consults as a fallback.
-//
-// In both cases the Decoder map is also kept in sync, so iterating
-// Decoder gives an accurate view of what is actually registered.
-//
-// Typical usage:
-//
-//	// Override a built-in for a specialized decode path:
-//	if err := datatype.RegisterDecoder(datatype.Unsigned32Type, myFastUnsigned32); err != nil {
-//	    log.Fatal(err)
-//	}
-//
-//	// Register a brand-new type:
-//	const MyCustomType datatype.TypeID = 100
-//	_ = datatype.RegisterDecoder(MyCustomType, myCustomDecoder)
-//
-// Passing f == nil unregisters a custom (non-built-in) TypeID by removing
-// the entry from the Decoder map and returns nil. Passing nil for a
-// built-in TypeID leaves the registration unchanged and returns
-// ErrCannotUnregisterBuiltin: the caller has no reference to the original
-// built-in decoder and would otherwise silently break the Decode fast path
-// with no way to recover. Re-register with a real function, or fork the
-// library if truly disabling a built-in type is required.
-//
-// Concurrency: RegisterDecoder mutates package-global state without
-// locking and must not be called concurrently with Decode. Register
-// all custom or overriding decoders from init() or during startup,
-// before any goroutine begins decoding messages.
-func RegisterDecoder(t TypeID, f DecoderFunc) error {
-	inBuiltin := int(t) >= 0 && int(t) < len(decoderArray)
-	if f == nil && inBuiltin {
-		return fmt.Errorf("%w: TypeID %d", ErrCannotUnregisterBuiltin, t)
-	}
-	if inBuiltin {
-		decoderArray[t] = f
-		Decoder[t] = f
-		return nil
-	}
-	if f == nil {
-		delete(Decoder, t)
-		return nil
-	}
-	Decoder[t] = f
-	return nil
+func (r DecoderRegistry) clone() *decoderTable {
+	t := *r.entries()
+	t.custom = maps.Clone(t.custom)
+	t.names = maps.Clone(t.names)
+	t.ids = maps.Clone(t.ids)
+	return &t
 }
+
+// WithDecoder adds or replaces a decoder without changing its name.
+func (r DecoderRegistry) WithDecoder(id TypeID, fn DecoderFunc) (DecoderRegistry, error) {
+	if id < 0 || fn == nil {
+		return r, fmt.Errorf("datatype: invalid decoder for TypeID %d", id)
+	}
+	t := r.clone()
+	if id < maxTypeID {
+		t.builtin[id] = fn
+	}
+	t.custom[id] = fn
+	return DecoderRegistry{t}, nil
+}
+
+// WithType adds a new dictionary name and decoder. Use WithDecoder to replace one.
+func (r DecoderRegistry) WithType(id TypeID, name string, fn DecoderFunc) (DecoderRegistry, error) {
+	if strings.TrimSpace(name) == "" {
+		return r, errors.New("datatype: empty type name")
+	}
+	if _, ok := r.Resolve(name); ok {
+		return r, fmt.Errorf("datatype: duplicate type name %q", name)
+	}
+	if _, ok := r.Lookup(id); ok {
+		return r, fmt.Errorf("datatype: duplicate TypeID %d", id)
+	}
+	next, err := r.WithDecoder(id, fn)
+	if err != nil {
+		return r, err
+	}
+	next.table.names[name] = id
+	next.table.ids[id] = name
+	return next, nil
+}
+
+// ErrCannotUnregisterBuiltin indicates that there is no override to restore.
+var ErrCannotUnregisterBuiltin = errors.New("datatype: cannot unregister a built-in TypeID")
+
+// WithoutDecoder removes a custom type or restores the original built-in.
+func (r DecoderRegistry) WithoutDecoder(id TypeID) (DecoderRegistry, error) {
+	if id < 0 {
+		return r, fmt.Errorf("datatype: negative TypeID %d", id)
+	}
+	if r.entries().custom[id] == nil {
+		if id < maxTypeID {
+			return r, ErrCannotUnregisterBuiltin
+		}
+		return r, nil
+	}
+	t := r.clone()
+	delete(t.custom, id)
+	if id < maxTypeID {
+		t.builtin[id] = builtins.builtin[id]
+	} else {
+		delete(t.names, t.ids[id])
+		delete(t.ids, id)
+	}
+	return DecoderRegistry{t}, nil
+}
+
+// Lookup returns the decoder for id.
+func (r DecoderRegistry) Lookup(id TypeID) (DecoderFunc, bool) {
+	t := r.entries()
+	if uint(id) < uint(maxTypeID) {
+		return t.builtin[id], true
+	}
+	fn, ok := t.custom[id]
+	return fn, ok
+}
+
+// Resolve looks up a case-sensitive type name.
+func (r DecoderRegistry) Resolve(name string) (TypeID, bool) {
+	id, ok := r.entries().names[name]
+	return id, ok
+}
+
+// TypeName returns the registered name, if any.
+func (r DecoderRegistry) TypeName(id TypeID) (string, bool) {
+	name, ok := r.entries().ids[id]
+	return name, ok
+}
+
+// TypeNames returns an independent copy of the name index.
+func (r DecoderRegistry) TypeNames() map[string]TypeID { return maps.Clone(r.entries().names) }
+
+// Decode dispatches a payload using this registry.
+func (r DecoderRegistry) Decode(id TypeID, b []byte) (Type, error) {
+	t := r.entries()
+	if uint(id) < uint(maxTypeID) {
+		return t.builtin[id](b)
+	}
+	if fn, ok := t.custom[id]; ok {
+		return fn(b)
+	}
+	return nil, fmt.Errorf("unknown data type: %d", id)
+}
+
+// Decode uses only the built-in decoders.
+func Decode(id TypeID, b []byte) (Type, error) { return BuiltinDecoders().Decode(id, b) }
+
+// IsCustom reports whether id uses a user-supplied decoder.
+func (r DecoderRegistry) IsCustom(id TypeID) bool { return r.entries().custom[id] != nil }

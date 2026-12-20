@@ -47,28 +47,28 @@ func prettyDumpMessage(w io.Writer, m *Message, depth int) {
 		"AVP", "Vendor", "Code", "V", "M", "P", "Type", "Value")
 
 	for _, a := range m.AVP {
-		prettyDumpAVP(w, m, a, depth)
+		prettyDumpAVP(w, snapshot, m.Header.ApplicationID, a, depth)
 	}
 }
 
-func prettyDumpGroupedAVP(w io.Writer, m *Message, a *AVP, depth int) {
+func prettyDumpGroupedAVP(w io.Writer, snapshot *dict.Snapshot, appID uint32, a *AVP, depth int) {
 	group, ok := a.Data.(*GroupedAVP)
 	if !ok || group == nil {
 		return
 	}
 	for _, ga := range group.AVP {
-		prettyDumpAVP(w, m, ga, depth)
+		prettyDumpAVP(w, snapshot, appID, ga, depth)
 	}
 }
 
-func prettyDumpAVP(w io.Writer, m *Message, a *AVP, depth int) {
+func prettyDumpAVP(w io.Writer, snapshot *dict.Snapshot, appID uint32, a *AVP, depth int) {
 	if a == nil {
 		prettyFprintf(w, "  <nil AVP>\n")
 		return
 	}
 	indent := strings.Repeat("  ", max(0, depth))
 
-	avpName, avpType, avpData, isGrouped := avpToString(m, a)
+	avpName, avpType, avpData, isGrouped := avpToString(snapshot, appID, a)
 
 	prettyFprintf(w, "  %-40s %8d %5d  %s %s %s  %-18s  %s\n",
 		indent+avpName,
@@ -81,7 +81,7 @@ func prettyDumpAVP(w io.Writer, m *Message, a *AVP, depth int) {
 		avpData)
 
 	if isGrouped {
-		prettyDumpGroupedAVP(w, m, a, depth+1)
+		prettyDumpGroupedAVP(w, snapshot, appID, a, depth+1)
 	}
 }
 
@@ -164,15 +164,15 @@ func flagsToString(header *Header) (string, string, string, string) {
 	return requestFlag, errorFlag, proxyFlag, retransmittedFlag
 }
 
-func avpToString(m *Message, a *AVP) (string, string, string, bool) {
+func avpToString(snapshot *dict.Snapshot, appID uint32, a *AVP) (string, string, string, bool) {
 
 	var avpName string
 	var avpType string
 	var avpData string
 	var isGrouped bool
 
-	if dictAVP, err := m.DictionarySnapshot().FindAVP(
-		m.Header.ApplicationID,
+	if dictAVP, err := snapshot.FindAVP(
+		appID,
 		a.Code,
 		a.VendorID,
 	); err != nil {
@@ -193,16 +193,7 @@ func avpToString(m *Message, a *AVP) (string, string, string, bool) {
 		if a.Data == nil || (reflect.ValueOf(a.Data).Kind() == reflect.Pointer && reflect.ValueOf(a.Data).IsNil()) {
 			return dictAVP.Name, "Unknown", "<nil>", false
 		}
-		if name := datatype.TypeName(a.Data.Type()); name != "" {
-			avpType = name
-		} else {
-			for k, v := range datatype.Available {
-				if v == a.Data.Type() {
-					avpType = k
-					break
-				}
-			}
-		}
+		avpType, _ = snapshot.Decoders().TypeName(a.Data.Type())
 		avpName = dictAVP.Name
 		avpData = dataValueToString(a.Data)
 		isGrouped = false

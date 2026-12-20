@@ -43,6 +43,7 @@ func decodingSnapshot(d *dict.Parser) *dict.Snapshot {
 
 // AVP is a Diameter attribute-value-pair.
 type AVP struct {
+	source   *dict.AVP     // compiled custom codec for copies detached from the message
 	Code     uint32        // Code of this AVP
 	Flags    uint8         // Flags of this AVP
 	Length   int           // Header and payload length, excluding padding
@@ -220,6 +221,7 @@ func (a *AVP) decodeFromBytes(data []byte, application uint32, dictionary *dict.
 	if len(data) < 8 {
 		return fmt.Errorf("%w: have %d need %d", errAVPHeaderTooShort, len(data), 8)
 	}
+	a.source = nil
 	a.Code = binary.BigEndian.Uint32(data[0:4])
 	a.Flags = data[4]
 	a.Length = int(uint24to32(data[5:8]))
@@ -297,7 +299,10 @@ func (a *AVP) decodeFromBytes(data []byte, application uint32, dictionary *dict.
 		}
 		a.Data = g
 	} else {
-		decoded, decodeErr := datatype.Decode(dictAVP.Data.Type, payload[:bodyLen])
+		decoded, decodeErr := dictionary.DecodeAVP(dictAVP, payload[:bodyLen])
+		if dictAVP.CustomDecoder() != nil && decodeErr == nil && isNilDatatype(decoded) {
+			decodeErr = errors.New("decoder returned nil")
+		}
 		if decodeErr != nil || decoded.Len() != bodyLen {
 			// Preserve raw bytes to prevent offset misalignment in the parent parse loop.
 			if decodeErr == nil {
@@ -305,6 +310,9 @@ func (a *AVP) decodeFromBytes(data []byte, application uint32, dictionary *dict.
 			}
 			a.Data = fallbackData(payload[:bodyLen], depth)
 			return newAVPDecodeError(a, dictAVP.Data.Type, fmt.Errorf("%s(%d): %w", dictAVP.Name, dictAVP.Code, decodeErr))
+		}
+		if dictAVP.CustomDecoder() != nil {
+			a.source = dictAVP
 		}
 		a.Data = decoded
 	}
@@ -836,4 +844,29 @@ func ownAVPData(a *AVP) {
 // unknownCopy returns b as a datatype.Unknown with its own backing array.
 func unknownCopy(b []byte) datatype.Unknown {
 	return datatype.Unknown(append([]byte(nil), b...))
+}
+
+// CloneScalarData detaches a non-nil scalar value for a message copy.
+// A nil snapshot uses the original codec of a decoded, detached AVP.
+func (a *AVP) CloneScalarData(snapshot *dict.Snapshot, appID uint32) datatype.Type {
+	raw := append([]byte(nil), a.Data.Serialize()...)
+	id := a.Data.Type()
+	var value datatype.Type
+	var err error
+	switch {
+	case snapshot != nil && id != datatype.UnknownType:
+		if def, ok := snapshot.AVP(appID, a.Code, a.VendorID); ok && def.CustomDecoder() != nil {
+			value, err = snapshot.DecodeAVP(def, raw)
+		} else {
+			value, err = snapshot.Decode(id, raw)
+		}
+	case a.source != nil:
+		value, err = a.source.CustomDecoder()(raw)
+	default:
+		value, err = datatype.Decode(id, raw)
+	}
+	if err != nil || isNilDatatype(value) {
+		return datatype.Unknown(raw)
+	}
+	return value
 }

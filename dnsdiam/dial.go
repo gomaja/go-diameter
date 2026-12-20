@@ -11,6 +11,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/peer"
 	"github.com/gomaja/go-diameter/diam/sm"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
@@ -176,7 +177,12 @@ func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, end
 			c.Close()
 			return
 		}
-		admitted := &expiryConn{Conn: c, expires: expires, now: d.cfg.Now, application: spec.ApplicationIDs[0], realm: string(spec.Realm), closedCh: make(chan struct{})}
+		// Keep authorization checks on the dictionary in effect at admission.
+		dictionary := c.Dictionary()
+		if dictionary == nil {
+			dictionary = dict.Default
+		}
+		admitted := &expiryConn{Conn: c, snapshot: dictionary.Snapshot(), expires: expires, now: d.cfg.Now, application: spec.ApplicationIDs[0], realm: string(spec.Realm), closedCh: make(chan struct{})}
 		admission.Store(&result{conn: admitted})
 		admitted.arm(cfg.Clock)
 		if ctx.Err() != nil {
@@ -280,6 +286,7 @@ func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, end
 
 type expiryConn struct {
 	diam.Conn
+	snapshot    *dict.Snapshot
 	expires     time.Time
 	now         func() time.Time
 	application uint32
@@ -434,7 +441,7 @@ func (c *expiryConn) scopeWrite(p []byte) error {
 			return ErrUnauthorized
 		}
 		frame := p[:int(header.MessageLength)]
-		message, err := diam.ReadMessage(bytes.NewReader(frame), c.Dictionary())
+		message, err := diam.ReadMessageWithSnapshot(bytes.NewReader(frame), c.Dictionary(), c.snapshot, diam.DecodeLimits{})
 		if err != nil {
 			return errors.Join(ErrInvalid, err)
 		}

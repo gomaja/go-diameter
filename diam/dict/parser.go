@@ -75,7 +75,17 @@ type appIdTypeIdx struct {
 // The files are loaded together: if one fails to load, NewParser returns
 // the error and no Parser. See Load for replacement and rule validation.
 func NewParser(filenames ...string) (*Parser, error) {
+	return NewParserWithDecoders(datatype.BuiltinDecoders(), filenames...)
+}
+
+// NewParserWithDecoders loads files using registry from the first revision.
+func NewParserWithDecoders(registry datatype.DecoderRegistry, filenames ...string) (*Parser, error) {
 	p := new(Parser)
+	initial := &Snapshot{strict: true, decoders: registry}
+	if err := initial.compileDecoders(); err != nil {
+		return nil, err
+	}
+	p.cur.Store(initial)
 	if err := p.LoadFile(filenames...); err != nil {
 		return nil, err
 	}
@@ -129,13 +139,9 @@ func (p *Parser) LoadFile(filenames ...string) error {
 // refused as well. Load either publishes all streams or, on any error,
 // nothing.
 func (p *Parser) Load(readers ...io.Reader) error {
-	files := make([]*File, 0, len(readers))
-	for _, r := range readers {
-		f, err := parseFile(r)
-		if err != nil {
-			return err
-		}
-		files = append(files, f)
+	files, err := readFiles(readers)
+	if err != nil {
+		return err
 	}
 	return p.add(files...)
 }
@@ -165,20 +171,16 @@ func (p *Parser) ReplaceFile(filenames ...string) error {
 // already identically supplied by the prior XML files was ignored as a no-op
 // and is therefore governed by the replacement XML files.
 func (p *Parser) Replace(readers ...io.Reader) error {
-	files := make([]*File, 0, len(readers))
-	for _, r := range readers {
-		f, err := parseFile(r)
-		if err != nil {
-			return err
-		}
-		files = append(files, f)
+	files, err := readFiles(readers)
+	if err != nil {
+		return err
 	}
 	return p.replace(files...)
 }
 
 func (p *Parser) replace(files ...*File) error {
 	return p.update(func(cur *Snapshot) (*Snapshot, error) {
-		return cur.replace(files)
+		return cur.replace(files, cur.decoders)
 	})
 }
 
@@ -187,6 +189,9 @@ func (p *Parser) add(files ...*File) error {
 		return nil
 	}
 	return p.update(func(cur *Snapshot) (*Snapshot, error) {
+		if err := resolveFiles(files, cur.decoders); err != nil {
+			return nil, err
+		}
 		return cur.with(files, nil)
 	})
 }
@@ -196,17 +201,39 @@ func parseFileNamed(filename string) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := parseFile(fd)
+	f, err := readXML(fd)
 	if closeErr := fd.Close(); err == nil {
 		err = closeErr
 	}
 	return f, err
 }
 
-// parseFile decodes a dictionary and resolves its data types and AVP
-// application links. It runs before the File is published, which is what
-// lets readers use the File without synchronization afterwards.
+// parseFile validates shared embedded dictionaries once with built-in types.
 func parseFile(r io.Reader) (*File, error) {
+	f, err := readXML(r)
+	if err != nil {
+		return nil, err
+	}
+	return f, resolveFiles([]*File{f}, datatype.BuiltinDecoders())
+}
+
+func readFiles(readers []io.Reader) ([]*File, error) {
+	files := make([]*File, 0, len(readers))
+	for _, r := range readers {
+		f, err := readXML(r)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, f)
+	}
+	return files, nil
+}
+
+// readXML finishes all reader I/O before taking the parser writer lock.
+func readXML(r io.Reader) (*File, error) {
+	if r == nil {
+		return nil, fmt.Errorf("dict: nil XML reader")
+	}
 	f := new(File)
 	d := xml.NewTokenDecoder(&strictDictionaryXML{source: xml.NewDecoder(r)})
 	if err := d.Decode(f); err != nil {
@@ -236,18 +263,27 @@ func parseFile(r io.Reader) (*File, error) {
 				return nil, fmt.Errorf("command %s (%d) answer: %w", cmd.Name, cmd.Code, err)
 			}
 		}
-		for _, avp := range app.AVP {
-			// Link AVP to its Application
-			avp.App = app
-			if err := updateType(avp); err != nil {
-				return nil, err
-			}
-			if err := validateAVPDefinition(avp); err != nil {
-				return nil, fmt.Errorf("AVP %s (code %d, vendor %d) in application %d: %w", avp.Name, avp.Code, avp.VendorID, app.ID, err)
+	}
+	return f, nil
+}
+
+// resolveFiles only writes to unpublished files owned by this transaction.
+func resolveFiles(files []*File, registry datatype.DecoderRegistry) error {
+	for _, f := range files {
+		for _, app := range f.App {
+			for _, avp := range app.AVP {
+				// Link AVP to its Application
+				avp.App = app
+				if err := updateType(avp, registry); err != nil {
+					return err
+				}
+				if err := validateAVPDefinition(avp); err != nil {
+					return fmt.Errorf("AVP %s (code %d, vendor %d) in application %d: %w", avp.Name, avp.Code, avp.VendorID, app.ID, err)
+				}
 			}
 		}
 	}
-	return f, nil
+	return nil
 }
 
 func validateAVPDefinition(a *AVP) error {
@@ -327,9 +363,9 @@ func isXMLAVPName(name string) bool {
 	return name != ""
 }
 
-func updateType(a *AVP) error {
-	id, exists := datatype.Available[a.Data.TypeName]
-	if !exists {
+func updateType(a *AVP, registry datatype.DecoderRegistry) error {
+	id, exists := registry.Resolve(a.Data.TypeName)
+	if !exists || id == datatype.UnknownType {
 		return fmt.Errorf("unsupported data type: %s", a.Data.TypeName)
 	}
 	a.Data.Type = id
