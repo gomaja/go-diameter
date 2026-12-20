@@ -269,6 +269,18 @@ func (s *Server) DialEndpointWithContext(ctx context.Context, ep Endpoint, dial 
 	return s.open(ctx, nil, dial, &ep, RoleClient, ep.kind)
 }
 
+func (s *Server) shutdownContext() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dialCtx == nil {
+		s.dialCtx, s.stopDials = context.WithCancel(context.Background())
+		if s.closed {
+			s.stopDials()
+		}
+	}
+	return s.dialCtx
+}
+
 func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Context) (net.Conn, error), ep *Endpoint, role Role, kind Transport) (result Conn, resultErr error) {
 	var started time.Time
 	if dial != nil {
@@ -288,7 +300,6 @@ func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Conte
 			s.emit(Event{Layer: LayerTransport, Kind: EventDialFailed, Direction: DirectionOutbound, Transport: kind, Outcome: OutcomeFailure, Reason: ClassifyReason(resultErr), Duration: time.Since(started)})
 		}
 	}()
-
 	if err := s.initRuntime(); err != nil {
 		closeInspected(raw)
 		return nil, err
@@ -301,15 +312,7 @@ func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Conte
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, limit)
 		defer cancel()
-		s.mu.Lock()
-		if s.dialCtx == nil {
-			s.dialCtx, s.stopDials = context.WithCancel(context.Background())
-			if s.closed {
-				s.stopDials()
-			}
-		}
-		shutdown := s.dialCtx
-		s.mu.Unlock()
+		shutdown := s.shutdownContext()
 		stopRuntime := context.AfterFunc(s.runtime.ctx, cancel)
 		defer stopRuntime()
 		stop := context.AfterFunc(shutdown, cancel)
@@ -328,6 +331,15 @@ func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Conte
 			a.release()
 		}
 	}()
+	if ep != nil && ep.kind == DTLSOverSCTP {
+		wait, release, admitErr := s.admitDTLS(ctx, *ep, a)
+		defer release()
+		if admitErr != nil {
+			closeInspected(raw)
+			return nil, admitErr
+		}
+		ctx = wait
+	}
 	if dial != nil {
 		raw, err = dial(ctx)
 		if err != nil {
@@ -340,6 +352,9 @@ func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Conte
 		return nil, err
 	}
 	c.accepted = role == RoleServer
+	if setup := c.owner.pendingDTLS; setup != nil {
+		setup.admitted = true
+	}
 	defer func() {
 		if !transferred {
 			_ = c.owner.abortTransport()
@@ -358,7 +373,7 @@ func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Conte
 		return nil, ErrRuntimeClosed
 	}
 	attached = true
-	if c.accepted || a != nil {
+	if c.accepted || a != nil || c.owner.pendingDTLS != nil {
 		if !s.trackConn(c) {
 			return nil, ErrServerClosed
 		}
@@ -389,13 +404,17 @@ func closeInspected(raw net.Conn) {
 }
 
 // One socket may wait on the accept loop of each busy listener. Idle listeners
-// consume no slots. The TLS deadline starts as soon as the socket is ours.
+// consume no slots. The handshake deadline starts as soon as the socket is ours.
 func (s *Server) reserveAccepted(ctx context.Context, raw net.Conn, ep *Endpoint) (*admission, error) {
 	_, secure := raw.(*tls.Conn)
-	if s.runtime == nil || !secure && (ep == nil || ep.kind != TLSOverTCP) {
+	if s.runtime == nil || !secure && (ep == nil || !ep.kind.IsSecure()) {
 		return s.reserve(ctx)
 	}
-	wait, cancel := context.WithTimeout(ctx, s.runtime.timeouts.Handshake)
+	timeout := s.runtime.timeouts.Handshake
+	if ep != nil && ep.kind == DTLSOverSCTP {
+		timeout = ep.dtlsTimeout(s.runtime)
+	}
+	wait, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	a, err := s.reserve(wait)
 	if err == nil {

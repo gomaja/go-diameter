@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam/internal/transport"
+	dtlssctp "github.com/gomaja/go-dtls-sctp"
 	"github.com/gomaja/go-sctp"
 )
 
@@ -46,6 +47,9 @@ func (e Endpoint) sctpConfig() *sctp.Config {
 }
 
 func (e Endpoint) dial(ctx context.Context) (net.Conn, error) {
+	if e.kind == DTLSOverSCTP && !nativeDTLS {
+		return nil, ErrUnsupportedPlatform
+	}
 	a := e.Address()
 	bind := len(a.LocalAddrs) > 0 || a.LocalPort != 0
 	if e.kind.IsSCTP() {
@@ -56,6 +60,9 @@ func (e Endpoint) dial(ctx context.Context) (net.Conn, error) {
 		var local *sctp.Addr
 		if bind {
 			local = &sctp.Addr{IPs: a.LocalAddrs, Port: a.LocalPort}
+		}
+		if e.kind == DTLSOverSCTP {
+			return e.dialDTLS(ctx, local, target)
 		}
 		raw, err := e.sctpConfig().Dial(ctx, e.network(), local, target)
 		if err != nil {
@@ -78,6 +85,9 @@ func (e Endpoint) dial(ctx context.Context) (net.Conn, error) {
 
 // DialEndpoint uses ctx through authorization, then transfers ownership to Conn.
 func (srv *Server) DialEndpoint(ctx context.Context, ep Endpoint) (Conn, error) {
+	if ep.kind == DTLSOverSCTP && !nativeDTLS {
+		return nil, ErrUnsupportedPlatform
+	}
 	if err := ep.validateRole(RoleClient); err != nil {
 		return srv.rejectDial(ep.kind, err)
 	}
@@ -87,33 +97,44 @@ func (srv *Server) DialEndpoint(ctx context.Context, ep Endpoint) (Conn, error) 
 // ListenAndServeEndpoint owns the listener. Host or RemoteAddrs specifies
 // its bind address. LocalAddrs and LocalPort are outbound bind options.
 func (srv *Server) ListenAndServeEndpoint(ctx context.Context, ep Endpoint) (err error) {
+	if ep.kind == DTLSOverSCTP && !nativeDTLS {
+		return ErrUnsupportedPlatform
+	}
 	if err := ep.validateRole(RoleServer); err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	var l net.Listener
-	if ep.kind.IsSCTP() {
-		addr, resolveErr := ep.sctpTarget(ctx)
-		if resolveErr != nil {
-			return resolveErr
-		}
-		raw, listenErr := ep.sctpConfig().Listen(ep.network(), addr)
-		if listenErr != nil {
-			return listenErr
-		}
-		l = sctpListener{Listener: raw}
-	} else {
-		var lc net.ListenConfig
-		l, err = lc.Listen(ctx, ep.network(), ep.target())
-		if err != nil {
-			return err
-		}
+	l, err := ep.listen(ctx)
+	if err != nil {
+		return err
 	}
 	l = &onceCloseListener{Listener: l}
 	defer closeOwnedListener(l, &err)
 	return srv.ServeEndpoint(ctx, l, ep)
+}
+
+func (e Endpoint) listen(ctx context.Context) (net.Listener, error) {
+	if !e.kind.IsSCTP() {
+		var lc net.ListenConfig
+		return lc.Listen(ctx, e.network(), e.target())
+	}
+	if e.kind == DTLSOverSCTP && !nativeDTLS {
+		return nil, ErrUnsupportedPlatform
+	}
+	addr, err := e.sctpTarget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if e.kind == DTLSOverSCTP {
+		return e.listenDTLS(ctx, addr)
+	}
+	raw, err := e.sctpConfig().Listen(e.network(), addr)
+	if err != nil {
+		return nil, err
+	}
+	return sctpListener{Listener: raw}, nil
 }
 
 // ServeEndpoint leaves l open on normal return. Cancellation closes l to
@@ -127,6 +148,9 @@ func (srv *Server) ServeEndpoint(ctx context.Context, l net.Listener, ep Endpoin
 		return err
 	}
 	if l == nil {
+		if ep.kind == DTLSOverSCTP && !nativeDTLS {
+			return ErrUnsupportedPlatform
+		}
 		return ErrInvalidEndpoint
 	}
 	if _, owned := l.(*onceCloseListener); !owned {
@@ -141,10 +165,39 @@ func (srv *Server) ServeEndpoint(ctx context.Context, l net.Listener, ep Endpoin
 	return err
 }
 
+// AdoptableConn is the common address and ownership surface of net.Conn
+// and *dtlssctp.Conn. AdoptConn accepts only those two transport types.
+type AdoptableConn interface {
+	LocalAddr() net.Addr
+	RemoteAddr() net.Addr
+	Close() error
+}
+
 // AdoptConn takes exclusive ownership, closing the transport on failure.
+// A raw DTLS socket must already have negotiated SCTP-AUTH. For a supplied
+// *dtlssctp.Conn the caller owns the engine settings and local identity.
+// Diameter verifies the peer again against the endpoint trust policy.
 // Malformed chains remain caller-owned because Close may itself recurse.
-func (srv *Server) AdoptConn(ctx context.Context, raw net.Conn, ep Endpoint, role Role) (Conn, error) {
-	return srv.open(ctx, raw, nil, &ep, role, ep.kind)
+func (srv *Server) AdoptConn(ctx context.Context, raw AdoptableConn, ep Endpoint, role Role) (Conn, error) {
+	if ep.kind == DTLSOverSCTP && !nativeDTLS {
+		if _, internal := raw.(*dtlsSCTPConn); !internal {
+			if socket, ok := raw.(net.Conn); ok {
+				closeInspected(socket)
+			}
+			return nil, ErrUnsupportedPlatform
+		}
+	}
+	switch v := raw.(type) {
+	case *dtlssctp.Conn:
+		if v == nil || !nativeDTLS {
+			return nil, ErrInvalidEndpoint
+		}
+		return srv.open(ctx, &dtlsSCTPConn{dtlsConn: v, supplied: true}, nil, &ep, role, ep.kind)
+	case net.Conn:
+		return srv.open(ctx, v, nil, &ep, role, ep.kind)
+	default:
+		return nil, ErrInvalidEndpoint
+	}
 }
 
 func (srv *Server) adoptConn(raw net.Conn) (*conn, error) {
@@ -164,7 +217,8 @@ func (srv *Server) prepareConn(original net.Conn, policy *Endpoint, role Role) (
 	fail := func(err error) (*conn, error) { _ = original.Close(); return nil, err }
 	raw, isRaw := base.(*sctp.Conn)
 	adapter, adapted := base.(*SCTPConn)
-	isSCTP := isRaw || adapted
+	_, isDTLS := base.(*dtlsSCTPConn)
+	isSCTP := isRaw || adapted || isDTLS
 	if isSCTP && (secure || ep.kind == TLSOverTCP) {
 		return fail(ErrTLSOverSCTPUnsupported)
 	}
@@ -173,9 +227,33 @@ func (srv *Server) prepareConn(original net.Conn, policy *Endpoint, role Role) (
 		return fail(fmt.Errorf("%w: opaque TLS wrapper", ErrInvalidEndpoint))
 	}
 	ev := tlsEvidence{supplied: secure}
+	if isDTLS && ep.kind != DTLSOverSCTP {
+		return fail(ErrInvalidEndpoint)
+	}
 	if policy != nil {
 		if err = ep.validateRole(role); err != nil {
 			return fail(err)
+		}
+		if ep.kind == DTLSOverSCTP {
+			d, ok := original.(*dtlsSCTPConn)
+			if ok && d.owner != nil {
+				return nil, fmt.Errorf("%w: DTLS connection already owned", ErrInvalidEndpoint)
+			}
+			if !ok {
+				socket, ok := original.(*sctp.Conn)
+				if !ok {
+					return fail(ErrInvalidEndpoint)
+				}
+				d, err = ep.adoptDTLS(socket, role)
+				if err != nil {
+					_ = socket.Abort()
+					return nil, err
+				}
+			}
+			c := srv.newConn(d)
+			c.handshakeDone = make(chan struct{})
+			c.owner.pendingDTLS = &dtlsSetup{ep: ep, role: role}
+			return c, nil
 		}
 		_, tcp := base.(*net.TCPConn)
 		if ep.kind.IsSCTP() != isSCTP || secure && ep.kind != TLSOverTCP || !tcp && !isSCTP && ep.protection != AllowUnprotectedDevelopment {
@@ -283,6 +361,11 @@ type tlsSetup struct {
 // Publish evidence before allowing Diameter callbacks or reads.
 func (c *conn) establish(ctx context.Context) (stageName string, resultErr error) {
 	p := c.owner
+	if setup := p.pendingDTLS; setup != nil {
+		p.pendingDTLS = nil
+		defer close(c.handshakeDone)
+		return c.establishDTLS(ctx, setup)
+	}
 	tc, ok := c.rwc.(*tls.Conn)
 	if !ok || p.security.Load() != nil {
 		return "", ctx.Err()

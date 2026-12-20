@@ -37,7 +37,7 @@ func (e *Endpoint) freezeX509() error {
 	if x.Authentication > AllowServerAuthenticationOnly {
 		return ErrInvalidEndpoint
 	}
-	if x.Authentication == RequireMutualX509 && (x.TrustRoots == nil || len(cert.Certificate) == 0 && id.GetCertificate == nil && id.GetClientCertificate == nil) {
+	if x.Authentication == RequireMutualX509 && (x.TrustRoots == nil || len(cert.Certificate) == 0 && id.GetCertificate == nil && id.GetClientCertificate == nil && id.GetClientCertificateContext == nil) {
 		return fmt.Errorf("%w: %w: provide trust roots and identity", ErrInvalidEndpoint, ErrMutualAuthRequired)
 	}
 	if x.ReferenceName != "" {
@@ -79,7 +79,7 @@ func (e *Endpoint) freezeX509() error {
 			return fmt.Errorf("%w: private key does not match certificate", ErrInvalidEndpoint)
 		}
 	}
-	e.advanced = id.GetCertificate != nil || id.GetClientCertificate != nil || x.TLSConfig != nil
+	e.advanced = id.GetCertificate != nil || id.GetClientCertificate != nil || id.GetClientCertificateContext != nil || x.TLSConfig != nil
 	if e.advanced || x.AuthorizePeer != nil {
 		e.revision = policyRevision.Add(1)
 	}
@@ -132,6 +132,9 @@ func (e Endpoint) peerName(role Role) string {
 	name := e.security.X509.ReferenceName
 	if name == "" && role == RoleClient {
 		name = e.address.Host
+		if name == "" && len(e.address.RemoteAddrs) == 1 {
+			name = e.address.RemoteAddrs[0].String()
+		}
 	}
 	if ip, err := netip.ParseAddr(name); err == nil {
 		return ip.WithZone("").String()
@@ -148,15 +151,15 @@ func (e Endpoint) validateRole(role Role) error {
 	if !e.Valid() || role != RoleClient && role != RoleServer {
 		return ErrInvalidEndpoint
 	}
-	if e.kind == DTLSOverSCTP {
-		return ErrDTLSSCTPUnsupported
-	}
-	if e.kind != TLSOverTCP {
+	if !e.kind.IsSecure() {
 		return nil
 	}
 	x := e.security.X509
+	if e.kind == DTLSOverSCTP && role == RoleClient && (x.TrustRoots == nil || e.peerName(role) == "") {
+		return fmt.Errorf("%w: DTLS client requires trust roots and a reference name", ErrInvalidEndpoint)
+	}
 	id := x.Identity
-	if len(id.Certificate.Certificate) == 0 && (role == RoleServer && id.GetCertificate == nil || role == RoleClient && x.Authentication == RequireMutualX509 && id.GetClientCertificate == nil) {
+	if len(id.Certificate.Certificate) == 0 && (role == RoleServer && id.GetCertificate == nil || role == RoleClient && x.Authentication == RequireMutualX509 && id.GetClientCertificate == nil && id.GetClientCertificateContext == nil) {
 		return fmt.Errorf("%w: missing identity for role: %w", ErrInvalidEndpoint, ErrCertificateMissing)
 	}
 	return nil
@@ -198,6 +201,9 @@ func (e Endpoint) wrapTLS(raw net.Conn, role Role, ev *tlsEvidence) *tls.Conn {
 	cfg.RootCAs = x.TrustRoots
 	if x.Authentication == RequireMutualX509 {
 		cfg.GetClientCertificate = func(req *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			if id.GetClientCertificateContext != nil {
+				return record(id.GetClientCertificateContext(req.Context(), req))
+			}
 			if id.GetClientCertificate != nil {
 				return record(id.GetClientCertificate(req))
 			}
@@ -222,6 +228,11 @@ func (e Endpoint) verifySupplied(cs *tls.ConnectionState, role Role, local [][]b
 			return ErrMutualAuthRequired
 		}
 	}
+	return e.verifyPeerChain(cs, role)
+}
+
+func (e Endpoint) verifyPeerChain(cs *tls.ConnectionState, role Role) error {
+	x := e.security.X509
 	needPeer := role == RoleClient || x.Authentication == RequireMutualX509
 	if !needPeer && len(cs.PeerCertificates) == 0 {
 		cs.VerifiedChains = nil
@@ -268,7 +279,12 @@ func (e Endpoint) tlsState(ctx context.Context, cs tls.ConnectionState, role Rol
 		}
 	}
 	s := SecurityStateFromTLS(cs, len(local) > 0, expiry)
-	if x.Authentication == RequireMutualX509 && !s.MutualAuth {
+	return e.authorizeSecurity(ctx, role, s)
+}
+
+func (e Endpoint) authorizeSecurity(ctx context.Context, role Role, s SecurityState) (SecurityState, error) {
+	x := e.security.X509
+	if x.Authentication == RequireMutualX509 && (!s.MutualAuth || !s.LocalCertPresented || !s.PeerVerified) {
 		return SecurityState{}, ErrMutualAuthRequired
 	}
 	if role == RoleClient && !s.PeerVerified {
