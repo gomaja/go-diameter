@@ -13,6 +13,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/internal/base"
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
 
@@ -85,6 +86,7 @@ func (s *session) hasRequestHandler(msg *diam.Message) bool {
 }
 
 type peerAppItem struct {
+	work     *resource.Work
 	msg      *diam.Message
 	workDone func()
 }
@@ -102,6 +104,7 @@ const (
 // abnormally via runtime.Goexit, a replacement worker drains remaining queued
 // items so concurrency slots and work-tracker tokens never leak.
 type peerAppExecutor struct {
+	controller *resource.Controller
 	mu         sync.Mutex
 	maxWorkers int
 	maxQueue   int
@@ -166,6 +169,14 @@ func (e *peerAppExecutor) submit(item peerAppItem) submitStatus {
 		e.mu.Unlock()
 		return submitClosed
 	}
+	if e.controller != nil {
+		work, err := e.controller.Admit(context.Background(), nil, int64(item.msg.Len()), e.running >= e.maxWorkers, true)
+		if err != nil {
+			e.mu.Unlock()
+			return submitFull
+		}
+		item.work = work
+	}
 	if e.running < e.maxWorkers {
 		e.running++
 		e.mu.Unlock()
@@ -173,6 +184,7 @@ func (e *peerAppExecutor) submit(item peerAppItem) submitStatus {
 		return submitAdmitted
 	}
 	if e.count >= e.maxQueue {
+		item.work.Release()
 		e.mu.Unlock()
 		return submitFull
 	}
@@ -264,7 +276,17 @@ func (s *session) appExecutor() *peerAppExecutor {
 	s.execMu.Lock()
 	defer s.execMu.Unlock()
 	if s.appExec == nil {
-		s.appExec = newPeerAppExecutor(s.m.handlersPerConnection(), s.m.applicationQueueCap(), s.runRequestHandler)
+		n, q := s.m.handlersPerConnection(), s.m.applicationQueueCap()
+		if s.m.cfg.Runtime != nil {
+			if c, ok := diam.ConnAs[interface{ Runtime() *diam.Runtime }](s.c); ok {
+				if nc, nq, found := transport.ConnectionDispatchLimits(c); found && nc > 0 {
+					n = min(n, nc)
+					q = min(q, nq)
+				}
+			}
+		}
+		s.appExec = newPeerAppExecutor(n, q, s.runRequestHandler)
+		s.appExec.controller = s.m.cfg.Runtime.ResourceController()
 		if s.execClosed {
 			s.appExec.closeAndDrain()
 		}
@@ -295,6 +317,7 @@ func (s *session) closeExecutors() []peerAppItem {
 	if appExec != nil {
 		droppedApp = appExec.closeAndDrain()
 		for _, item := range droppedApp {
+			item.work.Release()
 			s.finishRequest(item.workDone)
 		}
 	}
@@ -361,6 +384,10 @@ func (s *session) finishRequest(workDone func()) {
 
 func (s *session) runRequestHandler(item peerAppItem) {
 	defer s.finishRequest(item.workDone)
+	defer item.work.Release()
+	if item.work.Start(s.closed) != nil {
+		return
+	}
 	defer func() {
 		if value := recover(); value != nil {
 			stack := make([]byte, panicStackSize)

@@ -10,12 +10,14 @@ import (
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
 
 var errControlReplyQueueFull = errors.New("sm: control reply writer queue full")
 
 type appWorkItem struct {
+	work     *resource.Work
 	h        diam.Handler
 	m        *diam.Message
 	done     func()
@@ -294,6 +296,13 @@ func (s *acceptedHandshake) runControlReply(item appWorkItem) {
 func (s *acceptedHandshake) runQueuedApplication(item appWorkItem) {
 	if item.done != nil {
 		defer item.done()
+	}
+	defer item.work.Release()
+	if item.work.Start(s.aborted) != nil {
+		if item.request {
+			s.runningHandlers.Add(-1)
+		}
+		return
 	}
 	defer func() {
 		if v := recover(); v != nil {

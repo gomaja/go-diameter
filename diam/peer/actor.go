@@ -309,6 +309,9 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 	}
 	readyActive := publishedActive && a.active.securityLive() && !a.active.terminal.Load()
 	p.Eligible = (a.state == IOpen || a.state == ROpen) && readyActive && health == WatchdogOkay && !a.retiring.Load() && a.leaseLive() && !a.ownStop
+	if p.Eligible {
+		diam.MarkAuthenticated(a.active.c)
+	}
 	if d := a.discovery.Load(); d != nil {
 		p.Dynamic = true
 		p.ExpiresAt = d.expires
@@ -767,6 +770,7 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 	}
 	ready := make(chan *session, 1)
 	srv := &diam.Server{
+		Runtime:                m.cfg.Runtime,
 		SCTPPartialReliability: e.SCTPPartialReliability,
 		SCTPConfig:             cloneSCTPConfig(m.cfg.SCTPConfig),
 		SCTPWriteTimeoutPolicy: m.cfg.SCTPWriteTimeoutPolicy,
@@ -793,38 +797,35 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 			c, err = srv.AdoptConn(ctx, raw, e.Endpoint, diam.RoleClient)
 		}
 	} else if m.cfg.Dial != nil {
-		raw, dialErr := m.cfg.Dial(ctx, e)
-		if dialErr != nil {
-			return nil, dialErr
-		}
-		if e.TLSConfig != nil {
-			base, checkErr := transport.InspectTLSBase(raw)
-			if checkErr != nil {
-				return nil, checkErr
+		c, err = srv.DialWithContext(ctx, func(ctx context.Context) (net.Conn, error) {
+			raw, dialErr := m.cfg.Dial(ctx, e)
+			if dialErr != nil {
+				return nil, dialErr
 			}
-			switch base.(type) {
-			case *sctp.Conn, *diam.SCTPConn:
-				_ = raw.Close()
-				return nil, diam.ErrTLSOverSCTPUnsupported
+			if e.TLSConfig != nil {
+				base, checkErr := transport.InspectTLSBase(raw)
+				if checkErr != nil {
+					return nil, checkErr
+				}
+				switch base.(type) {
+				case *sctp.Conn, *diam.SCTPConn:
+					_ = raw.Close()
+					return nil, diam.ErrTLSOverSCTPUnsupported
+				}
+				cfg := e.TLSConfig.Clone()
+				if cfg.ServerName == "" {
+					cfg.ServerName, _, _ = net.SplitHostPort(e.Address)
+				}
+				raw = transport.TLSClient(raw, e.Address, cfg)
 			}
-			cfg := e.TLSConfig.Clone()
-			if cfg.ServerName == "" {
-				cfg.ServerName, _, _ = net.SplitHostPort(e.Address)
-			}
-			client := transport.TLSClient(raw, e.Address, cfg)
-			if err := client.HandshakeContext(ctx); err != nil {
-				_ = raw.Close()
+			if err := ctx.Err(); err != nil {
+				if _, _, checkErr := transport.InspectConn(raw); checkErr == nil {
+					_ = raw.Close()
+				}
 				return nil, err
 			}
-			raw = client
-		}
-		if err := ctx.Err(); err != nil {
-			if _, _, checkErr := transport.InspectConn(raw); checkErr == nil {
-				_ = raw.Close()
-			}
-			return nil, err
-		}
-		c, err = srv.NewConn(raw)
+			return raw, nil
+		})
 	} else {
 		srv.LocalAddr, err = endpointLocalAddr(e)
 		if err != nil {

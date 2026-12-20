@@ -103,17 +103,18 @@ func (srv *Server) dialContext(ctx context.Context, laddr net.Addr, timeout time
 		network = "tcp"
 	}
 	addr := defaultTransportAddress(srv.Addr, false)
-	var rw net.Conn
-	var err error
+
 	dialer, err := getMultistreamDialer(network, timeout, laddr, srv.SCTPPartialReliability, srv.SCTPConfig)
 	if err != nil {
 		return nil, err
 	}
-	rw, err = dialer.DialContext(ctx, network, addr)
-	if err != nil {
-		return nil, dialContextError(ctx, err)
-	}
-	return srv.NewConn(rw)
+	return srv.DialWithContext(ctx, func(ctx context.Context) (net.Conn, error) {
+		rw, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, dialContextError(ctx, err)
+		}
+		return rw, nil
+	})
 }
 
 // DialTLS is the same as Dial, but for TLS. A blank address uses port 5868
@@ -200,6 +201,18 @@ func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string,
 	}
 
 	dialer := net.Dialer{Timeout: timeout, LocalAddr: srv.LocalAddr}
+	if err := srv.initRuntime(); err != nil {
+		return nil, err
+	}
+	if srv.runtime != nil {
+		return srv.DialWithContext(ctx, func(ctx context.Context) (net.Conn, error) {
+			rw, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, dialContextError(ctx, err)
+			}
+			return transport.TLSClient(rw, addr, config), nil
+		})
+	}
 	rw, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, dialContextError(ctx, err)
@@ -334,12 +347,7 @@ func (srv *Server) NewConn(rw net.Conn) (Conn, error) {
 	if rw == nil {
 		return nil, errNilConn
 	}
-	c, err := srv.adoptConn(rw)
-	if err != nil {
-		return nil, err
-	}
-	go c.serve()
-	return c.writer, nil
+	return srv.open(context.Background(), rw, nil, nil, RoleClient)
 }
 
 // NewConn is the same as Dial, but using an already open net.Conn.

@@ -79,6 +79,7 @@ var testHookClientBeforeStart func(*acceptedHandshake)
 // causes the capability exchange handshake to fail. Configure Settings.HostIPAddresses
 // explicitly when the transport cannot supply usable IP addresses.
 type Client struct {
+	Runtime            *diam.Runtime
 	Dict               *dict.Parser  // Selected parser; nil uses the shared, initially base-only dict.Default
 	Handler            *StateMachine // Message handler
 	MaxRetransmits     uint          // Maximum CER handshake retransmissions before aborting
@@ -347,6 +348,7 @@ func (cli *Client) server(network, addr string, laddr net.Addr, activity *watchd
 		handler = activityHandler{StateMachine: cli.Handler, activity: activity}
 	}
 	return &diam.Server{
+		Runtime:                cli.Runtime,
 		SCTPPartialReliability: cli.SCTPPartialReliability,
 		SCTPConfig:             cli.SCTPConfig,
 		SCTPWriteTimeoutPolicy: cli.SCTPWriteTimeoutPolicy,

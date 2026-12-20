@@ -1,8 +1,11 @@
 package diam
 
 import (
+	"context"
 	"errors"
 	"sync"
+
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 )
 
 // ErrConnectionClosing rejects requests whose write call acquires the
@@ -34,6 +37,7 @@ type hopLease struct {
 // reservation, and Closing are serialized under the same lock, without holding
 // that lock during transport I/O.
 type PendingRequests struct {
+	budgets     map[requestKey]*pendingBudget
 	mu          sync.Mutex
 	closing     bool
 	closed      chan struct{}
@@ -50,6 +54,7 @@ type PendingRequests struct {
 // It owns no answer until the native connection acquires its write gate.
 // Cancel and Release may run concurrently with that acquisition.
 type RequestWrite struct {
+	managed   bool
 	tracker   *PendingRequests
 	key       requestKey
 	done      chan struct{}
@@ -105,7 +110,7 @@ func isBaseControlHeader(h *Header) bool {
 // owns h.HopByHopID, PrepareWrite does not overwrite that owner and marks the
 // returned RequestWrite so gate admission rejects it with ErrDuplicateHopByHop.
 func (p *PendingRequests) PrepareWrite(h *Header) *RequestWrite {
-	return p.prepareWrite(h, false)
+	return p.prepareWrite(h, false, false)
 }
 
 // PrepareControlWrite reserves a selected base-protocol control request
@@ -114,10 +119,14 @@ func (p *PendingRequests) PrepareWrite(h *Header) *RequestWrite {
 // tuple so uncoordinated application writes or unrelated control writes cannot
 // reuse the leased identifier (RFC 6733 §3).
 func (p *PendingRequests) PrepareControlWrite(h *Header) *RequestWrite {
-	return p.prepareWrite(h, true)
+	return p.prepareWrite(h, true, false)
 }
 
-func (p *PendingRequests) prepareWrite(h *Header, control bool) *RequestWrite {
+// PrepareManagedWrite shares the manager's logical reservation across retries.
+func (p *PendingRequests) PrepareManagedWrite(h *Header, permit *resource.Permit) *RequestWrite {
+	return p.prepareWrite(h, false, permit != nil)
+}
+func (p *PendingRequests) prepareWrite(h *Header, control, managed bool) *RequestWrite {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.reserved == nil {
@@ -127,7 +136,7 @@ func (p *PendingRequests) prepareWrite(h *Header, control bool) *RequestWrite {
 		p.hopReserved = make(map[uint32]requestKey)
 	}
 	key := keyForRequest(h)
-	r := &RequestWrite{tracker: p, key: key, done: make(chan struct{}), control: control, dpr: isDPRHeader(h)}
+	r := &RequestWrite{managed: managed, tracker: p, key: key, done: make(chan struct{}), control: control, dpr: isDPRHeader(h)}
 	if owner, ok := p.hopPending[key.hop]; ok && owner != key {
 		r.duplicate = true
 		return r
@@ -167,6 +176,7 @@ func (r *RequestWrite) Cancel() {
 	}
 	if p.pending[r.key] == r {
 		delete(p.pending, r.key)
+		p.releaseBudgetLocked(r.key)
 		if owner, ok := p.hopPending[r.key.hop]; ok && owner == r.key {
 			delete(p.hopPending, r.key.hop)
 		}
@@ -326,6 +336,7 @@ func (t *pendingTicket) finish(delivery DeliveryState) {
 			}
 			if previous == nil {
 				delete(p.pending, r.key)
+				p.releaseBudgetLocked(r.key)
 				if owner, ok := p.hopPending[r.key.hop]; ok && owner == r.key {
 					delete(p.hopPending, r.key.hop)
 				}
@@ -418,6 +429,7 @@ func (p *PendingRequests) BeginWrite(b []byte) func(bool) {
 			}
 			if previous == nil {
 				delete(p.pending, key)
+				p.releaseBudgetLocked(key)
 				if owner, ok := p.hopPending[key.hop]; ok && owner == key {
 					delete(p.hopPending, key.hop)
 				}
@@ -558,6 +570,7 @@ func (p *PendingRequests) MatchAnswer(m *Message, consume bool) bool {
 	}
 	if consume {
 		delete(p.pending, key)
+		p.releaseBudgetLocked(key)
 		if owner, ok := p.hopPending[key.hop]; ok && owner == key {
 			delete(p.hopPending, key.hop)
 		}
@@ -582,4 +595,57 @@ func (w *response) requestPublication(b []byte) *RequestWrite {
 		return p.publication(b)
 	}
 	return nil
+}
+
+// A retransmission shares its key's budget while any writer or answer
+// ownership remains. Never wait for capacity under the tracker or gate lock.
+type pendingBudget struct {
+	permit  *resource.Permit
+	writers int
+}
+
+func (r *RequestWrite) reservePending(c *resource.Controller, ctx context.Context, fence, closing <-chan struct{}) (func(), error) {
+	p := r.tracker
+	p.mu.Lock()
+	b := p.budgets[r.key]
+	if b == nil {
+		p.mu.Unlock()
+		permit, err := c.AcquireUntil(ctx, fence, closing, r.done, resource.Pending, 1, resource.Policy)
+		if err != nil {
+			return nil, err
+		}
+		p.mu.Lock()
+		b = p.budgets[r.key]
+		if b == nil {
+			b = &pendingBudget{permit: permit}
+			if p.budgets == nil {
+				p.budgets = make(map[requestKey]*pendingBudget)
+			}
+			p.budgets[r.key] = b
+		} else {
+			permit.Release()
+		}
+	}
+	b.writers++
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		b.writers--
+		p.releaseBudgetLocked(r.key)
+		p.mu.Unlock()
+	}, nil
+}
+func (p *PendingRequests) releaseBudgetLocked(k requestKey) {
+	if b := p.budgets[k]; b != nil && b.writers == 0 && p.pending[k] == nil {
+		b.permit.Release()
+		delete(p.budgets, k)
+	}
+}
+func (p *PendingRequests) releaseBudgets() {
+	p.mu.Lock()
+	for _, b := range p.budgets {
+		b.permit.Release()
+	}
+	p.budgets = nil
+	p.mu.Unlock()
 }

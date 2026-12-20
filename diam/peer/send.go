@@ -14,6 +14,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 )
 
 var (
@@ -42,6 +43,7 @@ type pendingAttempt struct {
 	write        *diam.RequestWrite
 }
 type pendingRequest struct {
+	permit                      *resource.Permit
 	msg                         *diam.Message
 	ctx                         context.Context
 	directHost                  string // configured final destination selected on any leg (RFC 6733 §5.5.4)
@@ -265,8 +267,16 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		return nil, ErrDraining
 	}
 	defer m.finishAppWork(&m.activeSends)
-	copy, err := m.cloneRequest(msg)
+	permit, err := m.cfg.Runtime.ResourceController().Acquire(ctx, m.closingCh, resource.Pending, 1, resource.Policy)
 	if err != nil {
+		return nil, err
+	}
+	defer permit.Release()
+	copy, err := m.cloneAdmitted(ctx, msg)
+	if err != nil {
+		if errors.Is(err, diam.ErrLimitReached) || errors.Is(err, diam.ErrRuntimeClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	copy.SetContext(ctx)
@@ -299,7 +309,7 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		return nil, err
 	}
 	copy.Header.EndToEndID = id
-	p := &pendingRequest{msg: copy, ctx: ctx, attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
+	p := &pendingRequest{permit: permit, msg: copy, ctx: ctx, attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
 	// The selected actor is immutable. A match proves that the locked lookup
 	// selected a configured final destination, even if it has since disappeared.
 	if host == identity(a.cfg.Host) {
@@ -920,4 +930,19 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 		}
 		return
 	}
+}
+
+func (m *Manager) cloneAdmitted(ctx context.Context, msg *diam.Message) (*diam.Message, error) {
+	if r := m.cfg.Runtime; r != nil {
+		size, err := msg.SerializedLength()
+		if err != nil {
+			return nil, err
+		}
+		buffer, err := r.ResourceController().Acquire(ctx, m.closingCh, resource.Buffered, int64(size), resource.Policy)
+		if err != nil {
+			return nil, err
+		}
+		defer buffer.Release()
+	}
+	return m.cloneRequest(msg)
 }

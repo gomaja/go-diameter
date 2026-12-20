@@ -80,11 +80,7 @@ func (srv *Server) DialEndpoint(ctx context.Context, ep Endpoint) (Conn, error) 
 	if err := ep.validateRole(RoleClient); err != nil {
 		return nil, err
 	}
-	raw, err := ep.dial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return srv.AdoptConn(ctx, raw, ep, RoleClient)
+	return srv.open(ctx, nil, ep.dial, &ep, RoleClient)
 }
 
 // ListenAndServeEndpoint owns the listener. Host or RemoteAddrs specifies
@@ -147,27 +143,7 @@ func (srv *Server) ServeEndpoint(ctx context.Context, l net.Listener, ep Endpoin
 // AdoptConn takes exclusive ownership, closing the transport on failure.
 // Malformed chains remain caller-owned because Close may itself recurse.
 func (srv *Server) AdoptConn(ctx context.Context, raw net.Conn, ep Endpoint, role Role) (Conn, error) {
-	c, err := srv.prepareConn(raw, &ep, role)
-	if err != nil {
-		return nil, err
-	}
-	c.accepted = role == RoleServer
-	if c.accepted && !srv.trackConn(c) {
-		_ = c.owner.abortTransport()
-		return nil, ErrServerClosed
-	}
-	if _, err = c.establish(ctx); err != nil {
-		_ = c.owner.abortTransport()
-		if c.accepted {
-			c.finishInit(false)
-			c.finishGeneration()
-			srv.untrackConn(c)
-			close(c.owner.done)
-		}
-		return nil, err
-	}
-	go c.serve()
-	return c.writer, nil
+	return srv.open(ctx, raw, nil, &ep, role)
 }
 
 func (srv *Server) adoptConn(raw net.Conn) (*conn, error) {

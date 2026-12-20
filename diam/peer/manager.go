@@ -42,6 +42,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
+	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
 	"github.com/gomaja/go-diameter/diam/sm"
@@ -158,6 +159,7 @@ type PeerConfig struct {
 	ClosingTimeout time.Duration
 }
 type Config struct {
+	Runtime *diam.Runtime
 	// Settings supplies local capabilities and decoding policy. HostIPAddresses
 	// defaults to the connection's resolved TCP/SCTP addresses. Custom transports
 	// must configure HostIPAddresses explicitly when no usable address can be
@@ -254,6 +256,7 @@ type PeerEvent struct {
 }
 
 type Manager struct {
+	abortPool *resource.Pool
 	transport.ProtocolControlMarker
 	transport.DictionarySnapshot
 	handlerMux       *diam.ServeMux
@@ -294,6 +297,9 @@ type Manager struct {
 }
 
 func New(cfg Config) (*Manager, error) {
+	if cfg.Runtime != nil && cfg.Runtime.ResourceController() == nil {
+		return nil, diam.ErrInvalidLimits
+	}
 	for _, hook := range []struct {
 		name     string
 		set      bool
@@ -435,6 +441,10 @@ func New(cfg Config) (*Manager, error) {
 		cfg.Limits.PendingPerPeer = 1024
 	}
 	m := &Manager{handlerMux: diam.NewServeMux(), cfg: cfg, dynamicRoutes: make(map[routeKey][]dynamicRoute), peers: make(map[string]*actor), sessions: make(map[diam.Conn]*session), retiredSessions: make(map[diam.Conn]*session), done: make(chan struct{}), closed: make(chan struct{}), callbackQ: make(chan PeerEvent, cfg.Limits.ObserverQueue), pending: make(map[*session]map[uint32]*pendingRequest), controls: make(map[*session]map[uint32]struct{}), localApps: make(map[uint32]struct{})}
+	m.abortPool = resource.NewPool(diam.DefaultServerLimits().MaxAbortWorkers)
+	if cfg.Runtime != nil {
+		m.abortPool = cfg.Runtime.AbortPool()
+	}
 	m.closingCh = make(chan struct{})
 	if opts := cfg.DuplicateSuppression; opts != nil {
 		m.duplicates = &duplicateSuppressor{cfg: *opts, entries: make(map[duplicateKey]*duplicateEntry)}
@@ -766,8 +776,14 @@ func (m *Manager) BindServer(s *diam.Server) error {
 	if managerDict != serverDict { // RFC 6733 §5.3: validate CER and advertise CEA applications from one dictionary.
 		return errors.New("peer: Server dictionary differs from manager dictionary")
 	}
+	if m.cfg.Runtime != nil && (s.Runtime != nil && s.Runtime != m.cfg.Runtime || s.Limits != (diam.ServerLimits{})) {
+		return errors.New("peer: conflicting server runtime")
+	}
 	if err := s.ConfigureHandlerBeforeServe(m, nil, m.shutdownConnection); err != nil {
 		return err
+	}
+	if m.cfg.Runtime != nil {
+		s.Runtime = m.cfg.Runtime
 	}
 	if s.WriteTimeout <= 0 || s.WriteTimeout > m.cfg.Timers.Write {
 		s.WriteTimeout = m.cfg.Timers.Write
@@ -1028,7 +1044,7 @@ func (m *Manager) forceClose() {
 	}
 	m.failoverAllPending()
 	for _, s := range ss {
-		go s.closeTransport(true)
+		s.scheduleAbort()
 	}
 }
 func (m *Manager) report(s *session, msg *diam.Message, err error) {
