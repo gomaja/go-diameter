@@ -230,6 +230,7 @@ func TestDuplicateRegistration(t *testing.T) {
 			t.Helper()
 			write(t, c, duplicateRequest(hop, 123, duplicateClient))
 			checkDuplicateAnswer(t, read(t, c), hop, 123, result)
+			synctest.Wait()
 		}
 		roundTrip(c, 1, diam.Success)
 		_ = c.Close()
