@@ -1066,11 +1066,11 @@
             </data>
         </avp>
         <avp name="Trace-Collection-Entity" code="1452" vendor-id="10415" must="V" may-encrypt="N" may="" must-not="M">
-            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V19.6.0 §7.3.98. -->
+            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V20.0.0 §7.3.98. -->
             <data type="Address" />
         </avp>
         <avp name="Trace-Data" code="1458" vendor-id="10415" must="V" may-encrypt="N" may="" must-not="M">
-            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1; TS 29.272 V19.6.0 §7.3.63. -->
+            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1; TS 29.272 V20.0.0 §7.3.63. -->
             <data type="Grouped">
                 <rule avp="Trace-Reference" required="true" max="1" />
                 <rule avp="Trace-Depth" required="true" max="1" />
@@ -1086,11 +1086,11 @@
             </data>
         </avp>
         <avp name="Trace-Reference" code="1459" vendor-id="10415" must="V" may-encrypt="N" may="" must-not="M">
-            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1; TS 29.272 V19.6.0 §7.3.64. -->
+            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1; TS 29.272 V20.0.0 §7.3.64. -->
             <data type="OctetString" />
         </avp>
         <avp name="Trace-Depth" code="1462" vendor-id="10415" must="V" may-encrypt="N" may="" must-not="M">
-            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V19.6.0 §7.3.67. -->
+            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V20.0.0 §7.3.67. -->
             <data type="Enumerated">
                 <item code="0" name="Minimum" />
                 <item code="1" name="Medium" />
@@ -1104,19 +1104,19 @@
             </data>
         </avp>
         <avp name="Trace-NE-Type-List" code="1463" vendor-id="10415" must="V" may-encrypt="N" may="" must-not="M">
-            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V19.6.0 §7.3.68. -->
+            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V20.0.0 §7.3.68. -->
             <data type="OctetString" />
         </avp>
         <avp name="Trace-Interface-List" code="1464" vendor-id="10415" must="V" may-encrypt="N" may="" must-not="M">
-            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V19.6.0 §7.3.69. -->
+            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V20.0.0 §7.3.69. -->
             <data type="OctetString" />
         </avp>
         <avp name="Trace-Event-List" code="1465" vendor-id="10415" must="V" may-encrypt="N" may="" must-not="M">
-            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V19.6.0 §7.3.70. -->
+            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V20.0.0 §7.3.70. -->
             <data type="OctetString" />
         </avp>
         <avp name="OMC-Id" code="1466" vendor-id="10415" must="V" may-encrypt="N" may="" must-not="M">
-            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V19.6.0 §7.3.71. -->
+            <!-- 3GPP TS 29.212 V20.0.0 Table 5.4.0.1 Note 5; Gx nested M-bit override. TS 29.272 V20.0.0 §7.3.71. -->
             <data type="OctetString" />
         </avp>
         <avp name="AN-Trusted" code="1503" must="V" vendor-id="10415" may="" must-not="M,P">

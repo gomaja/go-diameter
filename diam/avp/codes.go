@@ -501,6 +501,7 @@ const (
 	InitialIMSChargingIdentifier                      = 2321
 	InstanceID                                        = 3402
 	IntegrityKey                                      = 626
+	InterCountryInterPLMNHORestrictedIndicator        = 1731
 	InterfaceID                                       = 2003
 	InterfacePort                                     = 2004
 	InterfaceText                                     = 2005
@@ -508,6 +509,7 @@ const (
 	InterOperatorIdentifier                           = 838
 	InterUETransfer                                   = 3902
 	Interworking5GSIndicator                          = 1706
+	IntraCountryInterPLMNHORestrictedIndicator        = 1732
 	IPAddress                                         = 518
 	IPAddressEnd                                      = 521
 	IPAddressMask                                     = 522

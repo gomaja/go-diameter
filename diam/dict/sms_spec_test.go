@@ -78,7 +78,7 @@ func smsCheckRules(t *testing.T, got []*dict.Rule, want []smsRuleSpec) {
 	}
 }
 
-// TS 29.338 V19.3.0 Tables 5.3.3.1/1–2 and 6.3.3.1/1–2.
+// TS 29.338 V20.0.0 Tables 5.3.3.1/1–2 and 6.3.3.1/1–2.
 // Source clauses in the fixtures pin reused grammars and their full closure.
 func TestSMSApplicationSpec(t *testing.T) {
 	reference := newAllTestParser(t)
@@ -170,7 +170,7 @@ func TestSMSApplicationSpec(t *testing.T) {
 	}
 }
 
-// TS 29.338 V19.3.0 §4.7 and RFC 6733 §5.3.6: advertise supported AVP vendors.
+// TS 29.338 V20.0.0 §4.7 and RFC 6733 §5.3.6: advertise supported AVP vendors.
 func TestSMSVendorDeclarations(t *testing.T) {
 	reference := newAllTestParser(t)
 

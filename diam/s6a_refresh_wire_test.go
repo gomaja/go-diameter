@@ -16,7 +16,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 )
 
-// TS 29.272 V19.6.0 §§7.3.151, 7.3.162, 7.3.175, 7.3.177,
+// TS 29.272 V20.0.0 §§7.3.151, 7.3.162, 7.3.175, 7.3.177,
 // 7.3.186, 7.3.201–7.3.202 and Table 7.3.1/1.
 func TestS6aRefreshAVPWireRoundTrip(t *testing.T) {
 	testDict := newTestDictionary(s6a.Dictionary(), s13.Dictionary())
@@ -61,7 +61,7 @@ func TestS6aRefreshAVPWireRoundTrip(t *testing.T) {
 	}
 }
 
-// TS 29.272 V19.6.0 Table 7.3.1/2 overrides the reused definitions' M bit.
+// TS 29.272 V20.0.0 Table 7.3.1/2 overrides the reused definitions' M bit.
 func TestS6aS13RefreshMBitWire(t *testing.T) {
 	testDict := newTestDictionary(s6a.Dictionary(), s13.Dictionary())
 
@@ -98,7 +98,7 @@ func TestS6aS13RefreshMBitWire(t *testing.T) {
 				t.Fatalf("Table 7.3.1/2 flags = %#x forbidden=%q, want %#x/%q", flags, d.MustNot, tc.flags, tc.mustNot)
 			}
 			// Carry each AVP in a command of its application: ULR (316) for
-			// S6a, ECR (324) for S13 (TS 29.272 V19.6.0 Tables 7.2.2/1-2).
+			// S6a, ECR (324) for S13 (TS 29.272 V20.0.0 Tables 7.2.2/1-2).
 			code := uint32(316)
 			if tc.app == 16777252 {
 				code = 324
@@ -160,5 +160,82 @@ func assertRefreshWire(t *testing.T, m *Message, code uint32, flags uint8, vendo
 	again, err := decoded.Serialize()
 	if err != nil || !bytes.Equal(wire, again) {
 		t.Fatalf("round trip differs: %x, err=%v", again, err)
+	}
+}
+
+// TS 29.272 V20.0.0 §7.3.2, §§7.3.256–7.3.257 and Table 7.3.1/1.
+func TestS6aSubscriptionDataHORestrictions(t *testing.T) {
+	testDict := newTestDictionary(s6a.Dictionary(), s13.Dictionary())
+	ula := func(indicators ...*AVP) *Message {
+		children := []*AVP{s6a3GPP(avp.SubscriberStatus, datatype.Enumerated(0))}
+		sub := s6a3GPP(avp.SubscriptionData, &GroupedAVP{AVP: append(children, indicators...)})
+		return s6aWireMessage(316, 16777251, false, []*AVP{sub}, testDict)
+	}
+	roundTrip := func(t *testing.T, indicators ...*AVP) {
+		t.Helper()
+		m := ula(indicators...)
+		if err := m.ValidateOutgoing(); err != nil {
+			t.Fatal(err)
+		}
+		wire, err := m.Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := ReadMessage(bytes.NewReader(wire), testDict)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decoded.DecodeErr != nil {
+			t.Fatal(decoded.DecodeErr)
+		}
+		if err := decoded.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		sub, err := decoded.FindAVP(avp.SubscriptionData, 10415)
+		if err != nil {
+			t.Fatal(err)
+		}
+		group, ok := sub.Data.(*GroupedAVP)
+		if !ok || len(group.AVP) != 1+len(indicators) || group.AVP[0].Code != avp.SubscriberStatus {
+			t.Fatalf("unexpected Subscription-Data: %v", sub)
+		}
+		for i, want := range indicators {
+			got := group.AVP[i+1]
+			if got.Code != want.Code || got.VendorID != 10415 || got.Flags != avp.Vbit || got.Data != want.Data {
+				t.Errorf("decoded indicator %v, want %v", got, want)
+			}
+		}
+		again, err := decoded.Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(again, wire) {
+			t.Fatal("wire bytes changed after round trip")
+		}
+	}
+
+	const inter = avp.InterCountryInterPLMNHORestrictedIndicator
+	const intra = avp.IntraCountryInterPLMNHORestrictedIndicator
+	indicator := func(code uint32, value datatype.Enumerated) *AVP {
+		return NewAVP(code, avp.Vbit, 10415, value)
+	}
+	t.Run("Release19", func(t *testing.T) { roundTrip(t) })
+	t.Run("both", func(t *testing.T) { roundTrip(t, indicator(inter, 0), indicator(intra, 1)) })
+	for _, code := range []uint32{inter, intra} {
+		t.Run(strconv.Itoa(int(code)), func(t *testing.T) {
+			roundTrip(t, indicator(code, 0))
+			roundTrip(t, indicator(code, 1))
+			// Structural validation preserves unknown Enumerated values.
+			roundTrip(t, indicator(code, 2))
+
+			duplicate := ula(indicator(code, 0), indicator(code, 1))
+			if err := duplicate.ValidateOutgoing(); err == nil || err.ResultCode != AVPOccursTooManyTimes {
+				t.Errorf("duplicate indicator: got %v, want AVPOccursTooManyTimes", err)
+			}
+			mandatory := ula(s6a3GPP(code, datatype.Enumerated(1)))
+			if err := mandatory.ValidateOutgoing(); err == nil || err.ResultCode != InvalidAVPBits {
+				t.Errorf("M bit set: got %v, want InvalidAVPBits", err)
+			}
+		})
 	}
 }

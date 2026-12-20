@@ -15,7 +15,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 )
 
-// TS 29.272 V19.6.0 §§7.2.3–7.2.20: nine S6a/S6d and S13 command pairs.
+// TS 29.272 V20.0.0 §§7.2.3–7.2.20: nine S6a/S6d and S13 command pairs.
 // The AVP codes and minimum command bodies are transcribed independently of
 // the dictionary's command rules. The values exercise real AVP decoding.
 var s6aS13WireCommands = []struct {
@@ -105,7 +105,7 @@ func s6aWireMessage(code, app uint32, request bool, extras []*AVP, parsers ...*d
 	return m
 }
 
-// RFC 8583 §§6.1.1–6.1.2, 7.1–7.5 Load grammar; TS 29.272 V19.6.0 §§7.2.4, 7.2.6,
+// RFC 8583 §§6.1.1–6.1.2, 7.1–7.5 Load grammar; TS 29.272 V20.0.0 §§7.2.4, 7.2.6,
 // 7.2.14, and 7.2.18 permit multiple Load AVPs in these answers.
 func s6aLoadAVP(loadType, loadValue uint32) *AVP {
 	return NewAVP(650, 0, 0, &GroupedAVP{AVP: []*AVP{
@@ -163,7 +163,7 @@ func TestS6aS13CommandWireRoundTrip(t *testing.T) {
 	}
 }
 
-// TS 29.272 V19.6.0 §§7.2.3 and 7.2.19: Session-Id is fixed first,
+// TS 29.272 V20.0.0 §§7.2.3 and 7.2.19: Session-Id is fixed first,
 // Terminal-Information is required in ECR, and User-Name is optional with max 1.
 func TestS6aS13CommandValidationBoundaries(t *testing.T) {
 	testDict := newTestDictionary(s6a.Dictionary(), s13.Dictionary())
@@ -204,7 +204,7 @@ func TestS6aS13CommandValidationBoundaries(t *testing.T) {
 	})
 }
 
-// TS 29.272 V19.6.0 Table 7.3.1/2 NOTE 1 delegates this flag policy to
+// TS 29.272 V20.0.0 Table 7.3.1/2 NOTE 1 delegates this flag policy to
 // TS 29.061 V20.1.0 Table 9a: V required, M forbidden.
 func TestS6aChargingCharacteristicsFlags(t *testing.T) {
 	testDict := newTestDictionary(s6a.Dictionary(), s13.Dictionary())

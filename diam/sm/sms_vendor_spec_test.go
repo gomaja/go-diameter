@@ -10,7 +10,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/datatype"
 )
 
-// TS 29.338 V19.3.0 §4.7; RFC 6733 §5.3.6. S6c and SGd use vendor
+// TS 29.338 V20.0.0 §4.7; RFC 6733 §5.3.6. S6c and SGd use vendor
 // 10415. Their bundled charging dependency also advertises 5535 and 13019.
 func TestSMSCERSupportedVendors(t *testing.T) {
 	for _, bundle := range testDictionaryDescriptors() {

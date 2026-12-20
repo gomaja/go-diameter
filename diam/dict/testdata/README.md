@@ -2,10 +2,10 @@ The S6a/S13 fixtures were machine extracted from the specification documents,
 with AVP names normalized to the dictionary's established spelling. They are
 independent inputs to the tests, not generated from the bundled XML.
 
-- `s6a_enums_spec.json`: 54 Enumerated AVPs and 280 named values from
-  TS 29.272 V19.6.0, with reused values from TS 29.212 V20.0.0,
+- `s6a_enums_spec.json`: 56 Enumerated AVPs and 284 named values from
+  TS 29.272 V20.0.0, with reused values from TS 29.212 V20.0.0,
   TS 32.299 V19.0.0 and TS 32.422 V20.3.0. Each entry records its clause.
-- `s6a_grouped_spec.json`: 61 Grouped AVP grammars from TS 29.272 V19.6.0,
+- `s6a_grouped_spec.json`: 61 Grouped AVP grammars from TS 29.272 V20.0.0,
   including its S6a/S6d-specific definitions of reused AVPs. Each entry records
   its clause and ordered member rules.
 
@@ -14,7 +14,7 @@ and cardinality. RAT-dependent Report-Interval labels are checked by code;
 TS 32.422 V20.3.0 §5.10.5 assigns different durations for different RATs.
 The base overload/load definitions are pinned separately by
 `overload_spec_test.go`, and the S6a overrides by `s6a_rfc_spec_test.go`.
-TS 29.272 V19.6.0 Table 7.3.1/2 prints `Battery-Indicator` in the M-bit cell
+TS 29.272 V20.0.0 Table 7.3.1/2 prints `Battery-Indicator` in the M-bit cell
 of the Battery-Indicator row instead of a setting. That is not one of the
 table's values, so NOTE 1's rule for a blank cell applies and the defining
 TS 29.336 V20.0.0 Table 8.4.1-1 governs: V set, M not set.
@@ -34,7 +34,7 @@ the enclosed `29212-K00.docx` SHA-256 is
 The extraction tooling is not part of the repository. It reads each
 document's Word XML directly, never the dictionary XML. Source-table metadata
 for the reused AVPs comes from TS 29.214 V20.0.0, TS 29.061 V20.1.0, TS 29.229 V19.1.0,
-TS 29.272 V19.6.0, TS 29.273 V19.2.0, TS 32.299 V19.0.0,
+TS 29.272 V20.0.0, TS 29.273 V19.2.0, TS 32.299 V19.0.0,
 and the existing RFC 8506 source-table fixture. The 3GPP archive listings were
 checked for these versions during the refresh. Seven RFC rows and two ETSI
 ES 283 034 V2.2.0 rows are explicit transcriptions from their defining tables
@@ -78,7 +78,7 @@ It also exercises all four commands and cardinality/position/header boundaries.
 86 definitions in their named-member closure. They are extracted from the
 TS 29.214 V20.0.0 and TS 29.229 V19.1.0 grammars, the TS 32.299 V19.0.0
 grammars and metadata, the RFC 8581/8583 grammars and the existing
-TS 29.272 V19.6.0 Grouped fixture, never from dictionary XML. RFC scalar
+TS 29.272 V20.0.0 Grouped fixture, never from dictionary XML. RFC scalar
 metadata and the usage-unit restriction from TS 29.212 Table 5.4.0.1 are
 explicit transcriptions. The lowercase `v` for Event-Threshold-RSRQ in
 TS 29.272 Table 7.3.1/1 is normalized to `V`. Each descendant has its source
@@ -299,14 +299,14 @@ include RFC 6733 4209/4462/4463/4473/4931/6833, RFC 5234
 5277/5278 and RFC 6733 6832 remain unverified.
 
 
-`s6c_spec.json` and `sgd_spec.json` cover TS 29.338 V19.3.0 (2025-09),
+`s6c_spec.json` and `sgd_spec.json` cover TS 29.338 V20.0.0 (2026-12),
 confirmed as the latest published version on the
 [3GPP portal](https://portal.3gpp.org/desktopmodules/Specifications/SpecificationDetails.aspx?specificationId=1714).
 The
-[source archive](https://www.3gpp.org/ftp/Specs/archive/29_series/29.338/29338-j30.zip)
-SHA-256 is `d996894136580cf53f7451cb24ceffbcaa1c41bc985a078fe18724cc465160e0`;
+[source archive](https://www.3gpp.org/ftp/Specs/archive/29_series/29.338/29338-k00.zip)
+SHA-256 is `37edb59ce4f8fe37ca93c775b1f0f481630dee2ec979cae5c9466eea4c406694`;
 the DOCX SHA-256 is
-`abf8edd2b0aad6b279291f6436d1f10c2da10e003e799e79f398bbe808857226`.
+`679fb34d90fb4c679fc0a6e53d4b5f48c3191f10df06d45e32e4bf292f482880`.
 
 The fixtures contain 33 S6c and 16 SGd specific AVPs, seven enumerations,
 11 specific Grouped grammars, 24 and 13 reused table rows, and six and four
@@ -334,7 +334,7 @@ versions. Their archive hashes are:
 | [3GPP TS 29.212 V20.0.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.212/29212-k00.zip) | `2a18b6817f72e7f52961e939142497e1cd5ec0c90f52a2057c57374ea5a00958` |
 | [3GPP TS 29.173 V19.0.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.173/29173-j00.zip) | `8eee10735b41a304f5c2aca65a502dfa5f03607e9a545fff77e333f7bde895b3` |
 | [3GPP TS 29.336 V20.0.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.336/29336-k00.zip) | `038bbadbcdc3a6715a06371f30aa31846cba37d4687f1379df1b0bdd29d044ac` |
-| [3GPP TS 29.272 V19.6.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.272/29272-j60.zip) | `c40fd1834046f87655f4c7c1acd137b0f8f658a91f6cc83a215592ca8326a4b1` |
+| [3GPP TS 29.272 V20.0.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.272/29272-k00.zip) | `11990fa6d0083a331af75066404e1809dbd234db7e5002251be43a774e20d0d0` |
 | [3GPP TS 29.229 V19.1.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.229/29229-j10.zip) | `376b8793234f2f952a9f52a37771c56e51677e160160e5d48b1bf29585ac3b1e` |
 | [3GPP TS 29.217 V19.0.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.217/29217-j00.zip) | `801543a65e9405e401c389245d4d9cc6ac6e82af5cb108ec5f985f4d1cb6ed19` |
 | [3GPP TS 32.299 V19.0.0](https://www.3gpp.org/ftp/Specs/archive/32_series/32.299/32299-j00.zip) | `afabe3636ed612045a13916bc30bc7ceaa63364c2d8098b98d60d5893b09ce02` |
@@ -397,7 +397,7 @@ S6a and SWx effective views. Its `swx_local_definitions` additionally pins
 the complete definitions of the four SWx overrides: types, encryption metadata,
 exact flag sets, enumeration labels and values, and ordered member rules.
 S6a locally clears M for MME-Number-for-MT-SMS
-(TS 29.272 V19.6.0 Table 7.3.1/1, §7.3.159) and External-Identifier
+(TS 29.272 V20.0.0 Table 7.3.1/1, §7.3.159) and External-Identifier
 (Table 7.3.1/2, §§7.3.2, 7.3.195). MME-Realm is absent from those S6a
 tables; its local override preserves the defining TS 29.173 V19.0.0
 Table 6.4.1/1, §6.4.12 policy for an optional inherited extension. These
@@ -463,7 +463,7 @@ Additional source archives and their SHA-256 digests:
 | Source | Archive SHA-256 |
 | --- | --- |
 | [TS 29.229 V19.1.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.229/29229-j10.zip) | `376b8793234f2f952a9f52a37771c56e51677e160160e5d48b1bf29585ac3b1e` |
-| [TS 29.272 V19.6.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.272/29272-j60.zip) | `c40fd1834046f87655f4c7c1acd137b0f8f658a91f6cc83a215592ca8326a4b1` |
+| [TS 29.272 V20.0.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.272/29272-k00.zip) | `11990fa6d0083a331af75066404e1809dbd234db7e5002251be43a774e20d0d0` |
 | [TS 29.061 V20.1.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.061/29061-k10.zip) | `848ae9641136231195f7e8c1d045c8ad8ac7bab22541ba860b7851fdaa936f8f` |
 | [TS 29.336 V20.0.0](https://www.3gpp.org/ftp/Specs/archive/29_series/29.336/29336-k00.zip) | `038bbadbcdc3a6715a06371f30aa31846cba37d4687f1379df1b0bdd29d044ac` |
 | [TS 32.299 V19.0.0](https://www.3gpp.org/ftp/Specs/archive/32_series/32.299/32299-j00.zip) | `afabe3636ed612045a13916bc30bc7ceaa63364c2d8098b98d60d5893b09ce02` |
@@ -703,7 +703,7 @@ Corrections and interpretation:
 Application 4 supplies the definitions to Rx, Gx, Sy, S6c, SGd, S6a and SWx.
 S6a's three local time-field copies are removed: Time-Of-Day-Start,
 Time-Of-Day-End and Day-Of-Week-Mask now inherit from application 4, including
-in SWx. TS 29.272 V19.6.0 does not mention these AVPs or RFC 5777, so the
+in SWx. TS 29.272 V20.0.0 does not mention these AVPs or RFC 5777, so the
 defining specification governs. TS 29.336 V20.0.0 §8.4.30 imports them for
 Scheduled-Communication-Time. S6a declares CreditControl as a direct member
 provider; its transitive bundle selection and CER vendor advertisements are
@@ -920,11 +920,11 @@ The input archive digests are:
 | TS 29.214 V20.0.0 | `29214-k00.zip` | `639cbcba519539918c8965fdf6399307094b16d87306878d0ed588ac6335659c` |
 | TS 29.217 V19.0.0 | `29217-j00.zip` | `801543a65e9405e401c389245d4d9cc6ac6e82af5cb108ec5f985f4d1cb6ed19` |
 | TS 29.229 V19.1.0 | `29229-j10.zip` | `376b8793234f2f952a9f52a37771c56e51677e160160e5d48b1bf29585ac3b1e` |
-| TS 29.272 V19.6.0 | `29272-j60.zip` | `c40fd1834046f87655f4c7c1acd137b0f8f658a91f6cc83a215592ca8326a4b1` |
+| TS 29.272 V20.0.0 | `29272-k00.zip` | `11990fa6d0083a331af75066404e1809dbd234db7e5002251be43a774e20d0d0` |
 | TS 29.273 V19.2.0 | `29273-j20.zip` | `9ca4a7c8de3ce7fa82ac5ed6c39088ca69799137944df0d90ba6caf4697b1531` |
 | TS 29.329 V19.1.0 | `29329-j10.zip` | `4ca3f84834a42780785b09a6227b2755392d01bb61fa85c5ed347e2df298fd5c` |
 | TS 29.336 V20.0.0 | `29336-k00.zip` | `038bbadbcdc3a6715a06371f30aa31846cba37d4687f1379df1b0bdd29d044ac` |
-| TS 29.338 V19.3.0 | `29338-j30.zip` | `d996894136580cf53f7451cb24ceffbcaa1c41bc985a078fe18724cc465160e0` |
+| TS 29.338 V20.0.0 | `29338-k00.zip` | `37edb59ce4f8fe37ca93c775b1f0f481630dee2ec979cae5c9466eea4c406694` |
 | TS 29.343 V19.0.0 | `29343-j00.zip` | `b876659d814bc7c1cc7692110d344eed88131994eb32c9c00fc2f0c1ae920c37` |
 | TS 29.345 V19.0.0 | `29345-j00.zip` | `2ee31cc8cd34eee634c2b4f3926498b9948cb8fa3a5ac24f738cbbf1eb920907` |
 | TS 29.368 V19.0.0 | `29368-j00.zip` | `c16f41e806bd03ba704f36c77da14ada8ce5e4fa1e559f3ab7075d132ee310ac` |
@@ -1014,7 +1014,7 @@ rule exactly; the charging tests independently pin the complete union.
 Integration applies local M-clearing definitions in Gx (Selection-Mode and
 Charging-Characteristics, TS 29.212 V20.0.0 Table 5.4.0.1), Rx (SGSN-MCC-MNC,
 User-Location-Info and MS-TimeZone, TS 29.214 V20.0.0 Table 5.4.0.1), and S6a
-(Charging-Characteristics). TS 29.272 V19.6.0 Table 7.3.1/2 NOTE 1 delegates
+(Charging-Characteristics). TS 29.272 V20.0.0 Table 7.3.1/2 NOTE 1 delegates
 to TS 29.061 V20.1.0 Table 9a and §16.4.7.2: V required, M forbidden.
 SWx inherits this identical S6a definition; TS 29.273 V19.2.0 Table 8.2.3.0/2
 supplies no override. Ro's §7.2.0 policy does not govern S6a or SWx. Event-Timestamp,

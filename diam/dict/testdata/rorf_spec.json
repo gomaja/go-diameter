@@ -197,7 +197,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.9"
+      "section": "TS 29.272 V20.0.0 §7.3.9"
     },
     {
       "name": "VCS-Information",
@@ -837,7 +837,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.79"
+      "section": "TS 29.272 V20.0.0 §7.3.79"
     },
     {
       "name": "Usage-Information-Report-Sequence-Number",
@@ -997,7 +997,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.188"
+      "section": "TS 29.272 V20.0.0 §7.3.188"
     },
     {
       "name": "Maximum-Response-Time",
@@ -2618,7 +2618,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.118"
+      "section": "TS 29.272 V20.0.0 §7.3.118"
     },
     {
       "name": "Total-Number-Of-Messages-Sent",
@@ -3030,7 +3030,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.3",
+      "section": "TS 29.272 V20.0.0 §7.3.3",
       "rules": [
         {
           "name": "IMEI",
@@ -3067,7 +3067,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.5"
+      "section": "TS 29.272 V20.0.0 §7.3.5"
     },
     {
       "name": "3GPP2-MEID",
@@ -3078,7 +3078,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.6"
+      "section": "TS 29.272 V20.0.0 §7.3.6"
     },
     {
       "name": "IMEI",
@@ -3089,7 +3089,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.4"
+      "section": "TS 29.272 V20.0.0 §7.3.4"
     },
     {
       "name": "TDF-IP-Address",
@@ -4060,7 +4060,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.134"
+      "section": "TS 29.272 V20.0.0 §7.3.134"
     },
     {
       "name": "Submission-Time",
@@ -4587,7 +4587,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.102"
+      "section": "TS 29.272 V20.0.0 §7.3.102"
     },
     {
       "name": "Reference-Number",
@@ -5198,7 +5198,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.116",
+      "section": "TS 29.272 V20.0.0 §7.3.116",
       "rules": [
         {
           "name": "Cell-Global-Identity",
@@ -5271,7 +5271,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.126"
+      "section": "TS 29.272 V20.0.0 §7.3.126"
     },
     {
       "name": "Current-Location-Retrieved",
@@ -5282,7 +5282,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.125",
+      "section": "TS 29.272 V20.0.0 §7.3.125",
       "items": {
         "0": "ACTIVE-LOCATION-RETRIEVAL"
       }
@@ -5296,7 +5296,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.124"
+      "section": "TS 29.272 V20.0.0 §7.3.124"
     },
     {
       "name": "Geographical-Information",
@@ -5307,7 +5307,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.123"
+      "section": "TS 29.272 V20.0.0 §7.3.123"
     },
     {
       "name": "Routing-Area-Identity",
@@ -5318,7 +5318,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.120"
+      "section": "TS 29.272 V20.0.0 §7.3.120"
     },
     {
       "name": "Service-Area-Identity",
@@ -5329,7 +5329,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.122"
+      "section": "TS 29.272 V20.0.0 §7.3.122"
     },
     {
       "name": "Location-Area-Identity",
@@ -5340,7 +5340,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.121"
+      "section": "TS 29.272 V20.0.0 §7.3.121"
     },
     {
       "name": "Cell-Global-Identity",
@@ -5351,7 +5351,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.119"
+      "section": "TS 29.272 V20.0.0 §7.3.119"
     },
     {
       "name": "SGi-PtP-Tunnelling-Method",
@@ -10997,7 +10997,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.159"
+      "section": "TS 29.272 V20.0.0 §7.3.159"
     },
     {
       "name": "NBIFOM-Support",
@@ -12854,7 +12854,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.62",
+      "section": "TS 29.272 V20.0.0 §7.3.62",
       "items": {
         "0": "IPv4",
         "1": "IPv6",
@@ -12944,7 +12944,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.205"
+      "section": "TS 29.272 V20.0.0 §7.3.205"
     },
     {
       "name": "Non-IP-PDN-Type-Indicator",
@@ -12955,7 +12955,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.204",
+      "section": "TS 29.272 V20.0.0 §7.3.204",
       "items": {
         "0": "FALSE",
         "1": "TRUE"
@@ -13011,7 +13011,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.189",
+      "section": "TS 29.272 V20.0.0 §7.3.189",
       "rules": [
         {
           "name": "Group-Service-Id",
@@ -13048,7 +13048,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.192"
+      "section": "TS 29.272 V20.0.0 §7.3.192"
     },
     {
       "name": "Group-PLMN-Id",
@@ -13059,7 +13059,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.191"
+      "section": "TS 29.272 V20.0.0 §7.3.191"
     },
     {
       "name": "Group-Service-Id",
@@ -13070,7 +13070,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.190"
+      "section": "TS 29.272 V20.0.0 §7.3.190"
     },
     {
       "name": "EPS-Location-Information",
@@ -13081,7 +13081,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.111",
+      "section": "TS 29.272 V20.0.0 §7.3.111",
       "rules": [
         {
           "name": "MME-Location-Information",
@@ -13112,7 +13112,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.115",
+      "section": "TS 29.272 V20.0.0 §7.3.115",
       "rules": [
         {
           "name": "E-UTRAN-Cell-Global-Identity",
@@ -13207,7 +13207,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.117"
+      "section": "TS 29.272 V20.0.0 §7.3.117"
     },
     {
       "name": "Number-Of-UE-Per-Location-Configuration",
@@ -13676,7 +13676,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.215",
+      "section": "TS 29.272 V20.0.0 §7.3.215",
       "rules": [
         {
           "name": "RAT-Type",
@@ -13707,7 +13707,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.272 V19.6.0 §7.3.216"
+      "section": "TS 29.272 V20.0.0 §7.3.216"
     },
     {
       "name": "Active-Time",
@@ -13762,7 +13762,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "TS 29.338 V19.3.0 §5.3.3.22"
+      "section": "TS 29.338 V20.0.0 §5.3.3.22"
     },
     {
       "name": "IMEI-Change",

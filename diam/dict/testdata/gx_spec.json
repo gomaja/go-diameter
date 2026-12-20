@@ -5830,7 +5830,7 @@
         "must": "V",
         "may": "",
         "must_not": "M",
-        "source": "TS 29.272 V19.6.0 §7.3.63",
+        "source": "TS 29.272 V20.0.0 §7.3.63",
         "may_encrypt": "N"
       }
     },
@@ -5846,7 +5846,7 @@
         "must": "V",
         "may": "",
         "must_not": "M",
-        "source": "TS 29.272 V19.6.0 §7.3.64",
+        "source": "TS 29.272 V20.0.0 §7.3.64",
         "may_encrypt": "N"
       }
     },

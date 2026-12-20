@@ -13,7 +13,7 @@ import (
 )
 
 // TS 29.173 V19.0.0 §§6.4.5, 6.4.13–6.4.14 define the inherited
-// node identities. TS 29.272 V19.6.0 Table 7.3.1/2 reuses Supported-Features
+// node identities. TS 29.272 V20.0.0 Table 7.3.1/2 reuses Supported-Features
 // and Feature-List-ID. Identical definitions resolve to their Ro/Rf owner.
 func TestS6aRefreshInheritedAVPs(t *testing.T) {
 	reference := newAllTestParser(t)
@@ -50,7 +50,7 @@ func TestS6aRefreshInheritedAVPs(t *testing.T) {
 
 // RFC 5777 §§4.2.2–4.2.4; TS 29.336 V20.0.0 §8.4.30 imports these
 // fields for Scheduled-Communication-Time, used by S6a communication patterns.
-// TS 29.272 V19.6.0 has no override: inherit the defining application-4 AVPs.
+// TS 29.272 V20.0.0 has no override: inherit the defining application-4 AVPs.
 func TestS6aRefreshInheritedTimeAVPs(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -76,7 +76,7 @@ func TestS6aRefreshInheritedTimeAVPs(t *testing.T) {
 	}
 }
 
-// TS 29.272 V19.6.0 Table 7.3.1/2 applies the same M-bit policy to S13/S13'.
+// TS 29.272 V20.0.0 Table 7.3.1/2 applies the same M-bit policy to S13/S13'.
 func TestS13RefreshDRMP(t *testing.T) {
 	d := newTestParser(t, dict.Base(), s13.Dictionary())
 	a, err := d.FindAVPByName(16777252, "DRMP")
@@ -97,7 +97,7 @@ func TestS13RefreshDRMP(t *testing.T) {
 	}
 }
 
-// TS 29.229 V19.1.0 §6.3.29; reused by TS 29.272 V19.6.0 Table 7.3.1/2.
+// TS 29.229 V19.1.0 §6.3.29; reused by TS 29.272 V20.0.0 Table 7.3.1/2.
 func TestS6aRefreshSupportedFeaturesGrammar(t *testing.T) {
 	reference := newAllTestParser(t)
 

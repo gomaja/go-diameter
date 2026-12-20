@@ -36,7 +36,7 @@ func TestRATTypeSpec(t *testing.T) {
 		app                         uint32
 		must, may, mustNot, encrypt string
 	}{
-		// TS 29.272 V19.6.0 Table 7.3.1/2 overrides the defining M bit.
+		// TS 29.272 V20.0.0 Table 7.3.1/2 overrides the defining M bit.
 		{s6a.Dictionary(), 16777251, "M,V", "P", "", "Y"},
 		// TS 29.214 V20.0.0 §5.4 retains TS 29.212 Table 5.3.0.1 flags.
 		{rx.Dictionary(), 16777236, "V", "P", "M", "Y"},

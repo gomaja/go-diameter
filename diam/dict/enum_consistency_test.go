@@ -138,7 +138,7 @@ func TestSWxReusedEnumerationsInheritDefinitions(t *testing.T) {
 	}{
 		// TS 29.212 V20.0.0 Table 5.3.0.1; TS 29.273 V19.2.0 §8.2.3.0.
 		{"QoS-Class-Identifier", 1028, 4, "M,V", "P", "", "Y"},
-		// TS 29.272 V19.6.0 Table 7.3.1/1; TS 29.273 V19.2.0 §8.2.3.0.
+		// TS 29.272 V20.0.0 Table 7.3.1/1; TS 29.273 V19.2.0 §8.2.3.0.
 		{"Trace-Depth", 1462, 16777251, "M,V", "", "", "N"},
 		{"SIPTO-Permission", 1613, 16777251, "V", "", "M", "N"},
 		{"LIPA-Permission", 1618, 16777251, "V", "", "M", "N"},
@@ -194,7 +194,7 @@ func TestReusedEnumNameTypography(t *testing.T) {
 			t.Errorf("application %d RAT-Type 2 = %q, want TRUSTED-N3GA", app, item.Name)
 		}
 	}
-	// TS 29.272 V19.6.0 §7.3.135 prints an accidental space before
+	// TS 29.272 V20.0.0 §7.3.135 prints an accidental space before
 	// the underscore; names in the dictionary are stable tokens.
 	for code, want := range map[int32]string{0: "SIPTO_above_RAN_ALLOWED", 1: "SIPTO_above_RAN_NOTALLOWED"} {
 		item, err := reference.Enum(16777251, 1613, 10415, code)

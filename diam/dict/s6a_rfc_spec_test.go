@@ -8,7 +8,7 @@ import (
 )
 
 // RFC 7683 §§7.1–7.8, updated by RFC 8581 §§7.1–7.4; RFC 8583 §7.
-// TS 29.272 V19.6.0 Table 7.3.1/2 clears M for the enclosing S6a AVPs.
+// TS 29.272 V20.0.0 Table 7.3.1/2 clears M for the enclosing S6a AVPs.
 func TestS6aOverloadAndLoadSpec(t *testing.T) {
 	reference := newAllTestParser(t)
 

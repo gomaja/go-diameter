@@ -30,10 +30,10 @@
       "docx_sha256": "0e5fe2d61424e589a73cabbc35661cf2c65a0d96ac5e96f316a14a9bf806c603"
     },
     {
-      "document": "3GPP TS 29.272 V19.6.0",
-      "source": "https://www.3gpp.org/ftp/Specs/archive/29_series/29.272/29272-j60.zip",
-      "archive_sha256": "c40fd1834046f87655f4c7c1acd137b0f8f658a91f6cc83a215592ca8326a4b1",
-      "docx_sha256": "1971ddf58ac66eec71425f58f915526964cbaab73c2ac7c262debd198b21426e"
+      "document": "3GPP TS 29.272 V20.0.0",
+      "source": "https://www.3gpp.org/ftp/Specs/archive/29_series/29.272/29272-k00.zip",
+      "archive_sha256": "11990fa6d0083a331af75066404e1809dbd234db7e5002251be43a774e20d0d0",
+      "docx_sha256": "ac2f2e9a1a9d603ab36258a7114689c7d274370cb0d76b7dba331a2ee78d4936"
     },
     {
       "document": "3GPP TS 29.229 V19.1.0",
@@ -71,9 +71,9 @@
       "must_not": "M",
       "may_encrypt": "N",
       "section": "3GPP TS 29.173 V19.0.0 §6.4.12",
-      "flag_source": "3GPP TS 29.173 V19.0.0 Table 6.4.1/1; TS 29.272 V19.6.0 §7.3.1 (not listed)",
+      "flag_source": "3GPP TS 29.173 V19.0.0 Table 6.4.1/1; TS 29.272 V20.0.0 §7.3.1 (not listed)",
       "source_row": "MME-Realm | 2408 | 6.4.12 | DiameterIdentity | V | | | M | No",
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     },
     {
@@ -85,10 +85,10 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.159",
-      "flag_source": "3GPP TS 29.272 V19.6.0 Table 7.3.1/1, §7.3.159",
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.159",
+      "flag_source": "3GPP TS 29.272 V20.0.0 Table 7.3.1/1, §7.3.159",
       "source_row": "MME-Number-for-MT-SMS | 1645 | 7.3.159 | OctetString | V | | | M | No",
-      "s6a_applicability": "Specified in TS 29.272 V19.6.0 §7.3.159, Table 7.3.1/1",
+      "s6a_applicability": "Specified in TS 29.272 V20.0.0 §7.3.159, Table 7.3.1/1",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     },
     {
@@ -101,9 +101,9 @@
       "must_not": "M",
       "may_encrypt": "N",
       "section": "3GPP TS 29.336 V20.0.0 §6.4.11",
-      "flag_source": "3GPP TS 29.272 V19.6.0 Table 7.3.1/2, §§7.3.2, 7.3.195",
+      "flag_source": "3GPP TS 29.272 V20.0.0 Table 7.3.1/2, §§7.3.2, 7.3.195",
       "source_row": "External-Identifier | TS 29.336 [54] | | Must not set",
-      "s6a_applicability": "Specified in TS 29.272 V19.6.0 §§7.3.2, 7.3.195, Table 7.3.1/2",
+      "s6a_applicability": "Specified in TS 29.272 V20.0.0 §§7.3.2, 7.3.195, Table 7.3.1/2",
       "swx_applicability": "TS 29.273 V19.2.0 §8.2.3.0 has no override; TS 29.336 V20.0.0 Table 6.4.1/1 requires M,V. S6a-specific M-clear policy does not apply.",
       "application_flags": {
         "16777265": {
@@ -195,7 +195,7 @@
           "abnf": "*[AVP]"
         }
       ],
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support.",
       "grammar_source": "3GPP TS 29.173 V19.0.0 §6.4.3",
       "scope_note": "The SMS-specific grammar in TS 29.338 §5.3.3 applies only to S6c; the defining TS 29.173 grammar applies here."
@@ -282,7 +282,7 @@
           "abnf": "*[AVP]"
         }
       ],
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support.",
       "grammar_source": "3GPP TS 29.173 V19.0.0 §6.4.8",
       "scope_note": "The SMS-specific grammar in TS 29.338 §5.3.3 applies only to S6c; the defining TS 29.173 grammar applies here."
@@ -334,13 +334,13 @@
           "abnf": "*[AVP]"
         }
       ],
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     },
     {
       "name": "SM-Delivery-Failure-Cause",
       "code": 3303,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.5",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.5",
       "type": "Grouped",
       "vendor": 10415,
       "must": "M,V",
@@ -373,13 +373,13 @@
           "abnf": "*[ AVP ]"
         }
       ],
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     },
     {
       "name": "SM-Delivery-Outcome",
       "code": 3316,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.14",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.14",
       "type": "Grouped",
       "vendor": 10415,
       "must": "M,V",
@@ -440,13 +440,13 @@
           "abnf": "*[AVP]"
         }
       ],
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     },
     {
       "name": "SMSMI-Correlation-ID",
       "code": 3324,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.13",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.13",
       "type": "Grouped",
       "vendor": 10415,
       "must": "V",
@@ -486,13 +486,13 @@
           "abnf": "*[ AVP ]"
         }
       ],
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     },
     {
       "name": "SMSF-3GPP-Address",
       "code": 3344,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.35",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.35",
       "type": "Grouped",
       "vendor": 10415,
       "must": "V",
@@ -539,13 +539,13 @@
           "abnf": "*[AVP]"
         }
       ],
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     },
     {
       "name": "SMSF-Non-3GPP-Address",
       "code": 3345,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.36",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.36",
       "type": "Grouped",
       "vendor": 10415,
       "must": "V",
@@ -592,13 +592,13 @@
           "abnf": "*[AVP]"
         }
       ],
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     },
     {
       "name": "SM-Enumerated-Delivery-Failure-Cause",
       "code": 3304,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.6",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.6",
       "type": "Enumerated",
       "vendor": 10415,
       "must": "M,V",
@@ -616,7 +616,7 @@
         "5": "INVALID_SME-ADDRESS",
         "6": "USER_NOT_SC-USER"
       },
-      "s6a_applicability": "Not specified or reused by TS 29.272 V19.6.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
+      "s6a_applicability": "Not specified or reused by TS 29.272 V20.0.0 §7.3.1; optional inherited dictionary extension, not required S6a support.",
       "swx_applicability": "Not defined or reused by TS 29.273 V19.2.0 §8.2.3.0 Tables 8.2.3.0/1–2; optional inherited dictionary extension, not required SWx support."
     }
   ],

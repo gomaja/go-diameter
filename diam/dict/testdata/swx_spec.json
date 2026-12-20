@@ -1583,7 +1583,7 @@
           "2003": "EHRPD"
         },
         "source": "TS 29.212 V20.0.0 \u00a75.3.31",
-        "values_source": "TS 29.212 V20.0.0 \u00a75.3.31; reused in TS 29.272 V19.6.0 Table 7.3.1/2"
+        "values_source": "TS 29.212 V20.0.0 \u00a75.3.31; reused in TS 29.272 V20.0.0 Table 7.3.1/2"
       }
     },
     {
@@ -1975,7 +1975,7 @@
         "must": "M,V",
         "may": "",
         "must_not": "",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.35",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.35",
         "may_encrypt": "N",
         "rules": [
           {
@@ -2147,7 +2147,7 @@
             "fixed": false
           }
         ],
-        "grammar_source": "TS 29.272 V19.6.0 \u00a77.3.35"
+        "grammar_source": "TS 29.272 V20.0.0 \u00a77.3.35"
       }
     },
     {
@@ -2164,7 +2164,7 @@
         "must": "M,V",
         "may": "",
         "must_not": "",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.27",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.27",
         "may_encrypt": "N"
       }
     },
@@ -2182,7 +2182,7 @@
         "must": "M,V",
         "may": "",
         "must_not": "",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.3",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.3",
         "may_encrypt": "N",
         "rules": [
           {
@@ -2210,7 +2210,7 @@
             "fixed": false
           }
         ],
-        "grammar_source": "TS 29.272 V19.6.0 \u00a77.3.3"
+        "grammar_source": "TS 29.272 V20.0.0 \u00a77.3.3"
       }
     },
     {
@@ -2227,7 +2227,7 @@
         "must": "M,V",
         "may": "",
         "must_not": "",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.41",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.41",
         "may_encrypt": "N",
         "rules": [
           {
@@ -2261,7 +2261,7 @@
             "fixed": false
           }
         ],
-        "grammar_source": "TS 29.272 V19.6.0 \u00a77.3.41"
+        "grammar_source": "TS 29.272 V20.0.0 \u00a77.3.41"
       }
     },
     {
@@ -2278,7 +2278,7 @@
         "must": "M,V",
         "may": "",
         "must_not": "",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.32",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.32",
         "may_encrypt": "N"
       }
     },
@@ -2296,7 +2296,7 @@
         "must": "M,V",
         "may": "",
         "must_not": "",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.64",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.64",
         "may_encrypt": "N"
       }
     },
@@ -2314,7 +2314,7 @@
         "must": "M,V",
         "may": "",
         "must_not": "",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.63",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.63",
         "may_encrypt": "N",
         "rules": [
           {
@@ -2384,7 +2384,7 @@
             "fixed": false
           }
         ],
-        "grammar_source": "TS 29.272 V19.6.0 \u00a77.3.63"
+        "grammar_source": "TS 29.272 V20.0.0 \u00a77.3.63"
       }
     },
     {
@@ -2401,7 +2401,7 @@
         "must": "V",
         "may": "",
         "must_not": "M",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.127",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.127",
         "may_encrypt": "N",
         "rules": [
           {
@@ -2441,7 +2441,7 @@
             "fixed": false
           }
         ],
-        "grammar_source": "TS 29.272 V19.6.0 \u00a77.3.127"
+        "grammar_source": "TS 29.272 V20.0.0 \u00a77.3.127"
       }
     },
     {
@@ -2529,7 +2529,7 @@
         "must": "V",
         "may": "",
         "must_not": "M",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.156",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.156",
         "may_encrypt": "N",
         "rules": [
           {
@@ -2551,7 +2551,7 @@
             "fixed": false
           }
         ],
-        "grammar_source": "TS 29.272 V19.6.0 \u00a77.3.156"
+        "grammar_source": "TS 29.272 V20.0.0 \u00a77.3.156"
       }
     },
     {
@@ -2714,7 +2714,7 @@
         "must": "V",
         "may": "",
         "must_not": "M",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.210",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.210",
         "may_encrypt": "N",
         "rules": [
           {
@@ -2730,7 +2730,7 @@
             "fixed": false
           }
         ],
-        "grammar_source": "TS 29.272 V19.6.0 \u00a77.3.210"
+        "grammar_source": "TS 29.272 V20.0.0 \u00a77.3.210"
       }
     },
     {
@@ -2795,7 +2795,7 @@
         "must": "V",
         "may": "",
         "must_not": "M",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.202",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.202",
         "may_encrypt": "N"
       }
     },
@@ -2813,7 +2813,7 @@
         "must": "V",
         "may": "",
         "must_not": "M",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.230",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.230",
         "may_encrypt": "N"
       }
     },
@@ -2831,7 +2831,7 @@
         "must": "V",
         "may": "",
         "must_not": "M",
-        "source": "TS 29.272 V19.6.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.131",
+        "source": "TS 29.272 V20.0.0 Table 7.3.1/1: S6a/S6d, S7a/S7d and S13/S13' specific DiameterAVPs, \u00a77.3.131",
         "may_encrypt": "N",
         "flag_source": "TS 29.273 V19.2.0 Table 8.2.3.0/2"
       }

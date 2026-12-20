@@ -17,8 +17,8 @@ type s6aEnumExpectation struct {
 	Source string            `json:"source"`
 }
 
-// The fixture was machine extracted from TS 29.272 V19.6.0 Table 7.3.1/1 and
-// §§7.3.21–7.3.255, with deferred values from TS 32.422 V20.3.0
+// The fixture was machine extracted from TS 29.272 V20.0.0 Table 7.3.1/1 and
+// §§7.3.21–7.3.257, with deferred values from TS 32.422 V20.3.0
 // §§5.3, 5.9a, 5.10.5–5.10.34. Reused enum values come from TS 29.212
 // V20.0.0 §§5.3.17, 5.3.31, 5.3.46–5.3.47; transitive CSG enums
 // follow TS 32.299 V19.0.0 §§7.2.46A–7.2.46B.
@@ -33,8 +33,8 @@ func TestS6aS13EnumeratedSpec(t *testing.T) {
 	if err := json.Unmarshal(b, &expected); err != nil {
 		t.Fatal(err)
 	}
-	if len(expected) != 54 { // 48 own + 4 directly reused + 2 transitive Enumerated AVPs.
-		t.Fatalf("fixture has %d enums, want 54", len(expected))
+	if len(expected) != 56 { // 50 own + 4 directly reused + 2 transitive Enumerated AVPs.
+		t.Fatalf("fixture has %d enums, want 56", len(expected))
 	}
 	for name, want := range expected {
 		t.Run(name, func(t *testing.T) {
@@ -115,8 +115,8 @@ func sortedCodes(m map[string]string) []string {
 	return out
 }
 
-// TS 29.272 V19.6.0 Table 7.3.1/1, §§7.3.151, 7.3.162, 7.3.175,
-// 7.3.177, 7.3.186, 7.3.201–7.3.202, 7.3.254–7.3.255.
+// TS 29.272 V20.0.0 Table 7.3.1/1, §§7.3.151, 7.3.162, 7.3.175,
+// 7.3.177, 7.3.186, 7.3.201–7.3.202, 7.3.254–7.3.257.
 func TestS6aS13NewAVPMetadataSpec(t *testing.T) {
 	reference := newAllTestParser(t)
 
@@ -133,6 +133,8 @@ func TestS6aS13NewAVPMetadataSpec(t *testing.T) {
 		{"UE-Usage-Type", "Unsigned32", 1680},
 		{"SF-ULR-Timestamp", "Time", 1729},
 		{"SF-Provisional-Indication", "Enumerated", 1730},
+		{"Inter-Country-Inter-PLMN-HO-Restricted-Indicator", "Enumerated", 1731},
+		{"Intra-Country-Inter-PLMN-HO-Restricted-Indicator", "Enumerated", 1732},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			avp, err := reference.FindAVPByName(16777251, tc.name)

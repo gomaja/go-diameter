@@ -281,10 +281,10 @@ The dictionary descriptors and the documents they follow:
 | `sy.Dictionary()` | 16777302 | 3GPP TS 29.219 V19.0.0 |
 | `cx.Dictionary()` | 16777216 Cx/Dx | 3GPP TS 29.229 V19.1.0 |
 | `sh.Dictionary()` | 16777217 | 3GPP TS 29.329 V19.1.0 |
-| `s6a.Dictionary()` | 16777251 S6a/S6d | 3GPP TS 29.272 V19.6.0 |
-| `s13.Dictionary()` | 16777252 S13/S13' | 3GPP TS 29.272 V19.6.0 |
-| `s6c.Dictionary()` | 16777312 | 3GPP TS 29.338 V19.3.0 |
-| `sgd.Dictionary()` | 16777313 SGd/Gdd | 3GPP TS 29.338 V19.3.0 |
+| `s6a.Dictionary()` | 16777251 S6a/S6d | 3GPP TS 29.272 V20.0.0 |
+| `s13.Dictionary()` | 16777252 S13/S13' | 3GPP TS 29.272 V20.0.0 |
+| `s6c.Dictionary()` | 16777312 | 3GPP TS 29.338 V20.0.0 |
+| `sgd.Dictionary()` | 16777313 SGd/Gdd | 3GPP TS 29.338 V20.0.0 |
 | `swx.Dictionary()` | 16777265 | 3GPP TS 29.273 V19.2.0 |
 
 Import only the application packages you need and construct a parser explicitly:

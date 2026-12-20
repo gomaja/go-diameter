@@ -6,8 +6,8 @@ import (
 )
 
 // The defining table governs unless the current application's reuse table
-// overrides it: TS 29.338 V19.3.0 Tables 5.3.3.1/2 and 6.3.3.1/2;
-// TS 29.272 V19.6.0 Table 7.3.1/2; TS 29.273 V19.2.0 Table 8.2.3.0/2.
+// overrides it: TS 29.338 V20.0.0 Tables 5.3.3.1/2 and 6.3.3.1/2;
+// TS 29.272 V20.0.0 Table 7.3.1/2; TS 29.273 V19.2.0 Table 8.2.3.0/2.
 func TestSMSApplicationFlagScope(t *testing.T) {
 	reference := newAllTestParser(t)
 
