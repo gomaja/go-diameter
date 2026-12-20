@@ -74,7 +74,6 @@ type Message struct {
 	snapshot             *dict.Snapshot // immutable dictionary snapshot pinned at decode time, if any
 	transport            MessageInfo
 	local                bool // locally constructed messages have no inbound stream
-	buffered             *resource.Permit
 	ctx                  context.Context
 }
 
@@ -403,9 +402,6 @@ func readFrame(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapsho
 	m, err := decodeFrame(raw, dictionary, snapshot, limits)
 	if m != nil {
 		m.transport = info
-		if err == nil {
-			m.buffered, permit = permit, nil
-		}
 	}
 	return m, err
 }

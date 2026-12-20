@@ -439,13 +439,8 @@ func (c *conn) serveContext(ctx context.Context) {
 		cb(c.writer)
 	}
 	c.finishInit(true)
-	var undelivered *resource.Permit
-	defer func() { undelivered.Release() }()
 	for {
 		m, err := c.readMessage()
-		if m != nil {
-			undelivered = m.buffered
-		}
 		if err != nil {
 			var restart *TransportRestartError
 			if errors.As(err, &restart) {
@@ -531,7 +526,6 @@ func (c *conn) serveContext(ctx context.Context) {
 				p.admission.authenticate(c)
 			}
 		}
-		undelivered = nil
 		c.dispatch(m)
 	}
 }
@@ -787,14 +781,6 @@ func isBaseControlMessage(m *Message) bool {
 // via a per-connection semaphore; a negative value is unbounded (bounded by
 // shutdownWorkerLimit during Shutdown drainage).
 func (c *conn) dispatch(m *Message) {
-	permit := m.buffered
-	m.buffered = nil
-	handedOff := false
-	defer func() {
-		if !handedOff {
-			permit.Release()
-		}
-	}()
 	if c.retirement.Load() != 0 {
 		return
 	}
@@ -822,6 +808,7 @@ func (c *conn) dispatch(m *Message) {
 		return
 	}
 	var work *resource.Work
+	handedOff := false
 	defer func() {
 		if !handedOff {
 			work.Release()
@@ -972,7 +959,6 @@ func (c *conn) dispatch(m *Message) {
 	c.hwg.Add(1)
 	go func() {
 		defer c.hwg.Done()
-		defer permit.Release()
 		defer work.Release()
 		defer c.finishDispatch()
 		defer m.releaseDispatch()

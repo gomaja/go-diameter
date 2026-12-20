@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -195,19 +196,32 @@ func TestMessageTransportAdmissionLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw.records <- syntheticRecord{frame: frame, info: MessageInfo{PPID: 47}}
-	srv := &Server{Runtime: r, Handler: HandlerFunc(func(_ Conn, _ *Message) {
-		if got := r.Stats().BufferedBytes; got != 16384 {
-			t.Errorf("during dispatch: %d", got)
+	replied := make(chan error, 1)
+	srv := &Server{Runtime: r, Handler: HandlerFunc(func(c Conn, m *Message) {
+		// The inbound frame buffer permit must be released before ServeDIAM runs
+		// so a handler replying to a max-sized request under MaxBufferedBytes=16384
+		// does not block or fail against its own inbound reservation.
+		if got := r.Stats().BufferedBytes; got != 0 {
+			replied <- fmt.Errorf("during handler: BufferedBytes=%d, want 0", got)
+			return
 		}
+		_, err := m.Answer(Success).WriteToContext(t.Context(), c)
+		replied <- err
 	})}
+	raw.records <- syntheticRecord{frame: frame, info: MessageInfo{PPID: 47}}
 	c := srv.newConn(raw)
 	m, err := c.readMessage()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := r.Stats().BufferedBytes; got != 0 {
+		t.Fatalf("after readMessage: %d", got)
+	}
 	c.dispatch(m)
 	c.hwg.Wait()
+	if err := <-replied; err != nil {
+		t.Fatalf("handler reply under exact MaxBufferedBytes failed: %v", err)
+	}
 	if got := r.Stats().BufferedBytes; got != 0 {
 		t.Fatalf("after dispatch: %d", got)
 	}
