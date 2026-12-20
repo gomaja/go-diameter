@@ -62,6 +62,7 @@ type lifecycleMetrics struct {
 	mu                     sync.Mutex
 	totals, live           samples
 	counts                 map[bucket]progress
+	dropCredits            int64
 	dtlsRecords, dtlsBytes int64
 	hasDTLS, tainted       bool
 }
@@ -219,10 +220,12 @@ func (m *lifecycleMetrics) observe(ctx context.Context, e diam.Event) {
 		op := strings.TrimPrefix(e.Kind.String(), "duplicate_")
 		m.event(DuplicateOperationsMetric, op, 1, OutcomeKey.String(op))
 	case diam.EventObserverDropped:
+		n := max(e.Current, 1)
 		m.mu.Lock()
 		m.tainted = true
+		m.dropCredits += n
 		m.mu.Unlock()
-		m.event(ObserverDroppedMetric, e.Layer.String(), max(e.Current, 1), LayerKey.String(e.Layer.String()))
+		m.event(ObserverDroppedMetric, e.Layer.String(), n, LayerKey.String(e.Layer.String()))
 	case diam.EventObserverFailed:
 		m.event(ObserverFailuresMetric, e.Layer.String(), max(e.Current, 1), LayerKey.String(e.Layer.String()))
 	default:

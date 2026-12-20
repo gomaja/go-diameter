@@ -96,14 +96,42 @@ func (i *Instrumentation) collect(ctx context.Context, o metric.Observer) error 
 func (m *lifecycleMetrics) merge(s *snapshot) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// First account for any newly observed permanent dispatcher drops so their
+	// credit can restore detailed event attribution for reconciled buckets.
 	for b, v := range s.totals {
+		if b.name != ObserverDroppedMetric {
+			continue
+		}
 		p := m.counts[b]
 		if v.value > p.published {
-			if b.name == ObserverDroppedMetric {
-				m.tainted = true
-			}
-			m.totals.add(b.name, v.value-p.published, v.attrs)
+			gap := v.value - p.published
+			m.tainted = true
+			m.dropCredits += gap
+			m.totals.add(b.name, gap, v.attrs)
 			p.published = v.value
+			p.delivered = max(p.delivered, v.value)
+			m.counts[b] = p
+		} else if p.published == 0 {
+			m.totals.add(b.name, 0, v.attrs)
+		}
+	}
+	for b, v := range s.totals {
+		if b.name == ObserverDroppedMetric {
+			continue
+		}
+		p := m.counts[b]
+		if v.value > p.published {
+			gap := v.value - p.published
+			m.totals.add(b.name, gap, v.attrs)
+			p.published = v.value
+			// Permanently dropped notifications will never arrive on the FIFO;
+			// advance delivered up to the drop credit so subsequent events
+			// keep their transport, security, and reason labels.
+			if m.dropCredits > 0 && p.delivered < p.published {
+				credit := min(p.published-p.delivered, m.dropCredits)
+				p.delivered += credit
+				m.dropCredits -= credit
+			}
 			m.counts[b] = p
 		} else if p.published == 0 {
 			m.totals.add(b.name, 0, v.attrs)

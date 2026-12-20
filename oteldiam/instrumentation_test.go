@@ -747,3 +747,19 @@ func TestInstrumentationTaintedActiveBreakdownFallsBackAfterDrop(t *testing.T) {
 	ms = collectMetrics(t, reader)
 	checkPoint(t, ms, ConnectionsActiveMetric, 1, TransportKey.String("tls_tcp"), DirectionKey.String("outbound"), SecurityKindKey.String("tls"))
 }
+
+func TestInstrumentationRestoresAttributionAfterDrop(t *testing.T) {
+	i, reader, _ := newScope(t)
+	// Simulate 1 dropped handshake failure followed by reconciliation, then a
+	// normal detailed handshake failure. The subsequent failure must retain its
+	// detailed security/reason labels instead of being discarded into fallbacks.
+	i.Observer().Observe(diam.Event{Kind: diam.EventObserverDropped, Layer: diam.LayerObservation, Current: 1})
+	s := snapshot{points: make(samples), totals: make(map[bucket]sample)}
+	s.total(HandshakesMetric, "failure", 1, SecurityKindKey.String("unknown"), OutcomeKey.String("failure"), ReasonKey.String("unknown"))
+	i.metrics.merge(&s)
+	i.Observer().Observe(diam.Event{Kind: diam.EventHandshakeFailed, Transport: diam.TLSOverTCP, Security: diam.SecuritySummary{Kind: diam.SecurityTLS}, Outcome: diam.OutcomeFailure, Reason: diam.ReasonIdentityMismatch})
+
+	ms := collectMetrics(t, reader)
+	checkPoint(t, ms, HandshakesMetric, 1, SecurityKindKey.String("unknown"), OutcomeKey.String("failure"), ReasonKey.String("unknown"))
+	checkPoint(t, ms, HandshakesMetric, 1, SecurityKindKey.String("tls"), OutcomeKey.String("failure"), ReasonKey.String("identity_mismatch"))
+}
