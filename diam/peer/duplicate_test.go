@@ -947,6 +947,7 @@ func TestDuplicateQueuedRetrySlowLeader(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		write(t, c, duplicateRequest(3, 123, duplicateClient))
 		checkDuplicateAnswer(t, read(t, c), 3, 123, diam.Success)
+		synctest.Wait()
 		if calls.Load() != 2 {
 			t.Fatal("completed entry did not expire")
 		}
@@ -988,6 +989,7 @@ func TestDuplicateRemovePeer(t *testing.T) {
 		}
 		close(release)
 		checkDuplicateAnswer(t, read(t, leader), 1, 123, diam.Success)
+		synctest.Wait()
 		if calls.Load() != 1 {
 			t.Fatal("duplicate handler execution")
 		}
