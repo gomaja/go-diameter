@@ -160,10 +160,7 @@ func TestTracerWrapHandlerUnderPeerManagerTracesFullExecutionAndPanics(t *testin
 		}
 	})))
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln := testListener(t)
 	srv := &diam.Server{Dict: testDict}
 	if err := srvMgr.BindServer(srv); err != nil {
 		t.Fatal(err)
@@ -185,6 +182,7 @@ func TestTracerWrapHandlerUnderPeerManagerTracesFullExecutionAndPanics(t *testin
 		AuthApplicationID: []*diam.AVP{diam.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(4))},
 	}
 	cliMgr, err := peer.New(peer.Config{
+		Dial:     peerDial(ln),
 		Settings: cliSettings,
 		Timers:   peer.Timers{Request: 2 * time.Second, Closing: 200 * time.Millisecond},
 	})
@@ -387,10 +385,7 @@ func TestTracerSendMetricsPropagationAndProtocolErrors(t *testing.T) {
 		_, _ = ans.WriteTo(c)
 	})))
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln := testListener(t)
 	srv := &diam.Server{Dict: testDict}
 	if err := srvMgr.BindServer(srv); err != nil {
 		t.Fatal(err)
@@ -412,6 +407,7 @@ func TestTracerSendMetricsPropagationAndProtocolErrors(t *testing.T) {
 		AuthApplicationID: []*diam.AVP{diam.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(4))},
 	}
 	cliMgr, err := peer.New(peer.Config{
+		Dial:     peerDial(ln),
 		Settings: cliSettings,
 		Timers:   peer.Timers{Request: 2 * time.Second, Closing: 200 * time.Millisecond},
 	})
@@ -952,10 +948,7 @@ func TestTracerWithRecordAnswerWritePreservesPeerManagerIdentity(t *testing.T) {
 		_, _ = ans.WriteTo(c)
 	}))
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln := testListener(t)
 	srv := &diam.Server{Dict: testDict}
 	if err := srvMgr.BindServer(srv); err != nil {
 		t.Fatal(err)
@@ -972,6 +965,7 @@ func TestTracerWithRecordAnswerWritePreservesPeerManagerIdentity(t *testing.T) {
 	})
 
 	cliMgr, err := peer.New(peer.Config{
+		Dial: peerDial(ln),
 		Settings: sm.Settings{
 			OriginHost:        "cli-id.example.net",
 			OriginRealm:       "example.net",
