@@ -555,7 +555,7 @@ func (m *Manager) forgetRetiredActor(a *actor) {
 // and bind checks it under the session binding lock. Any earlier attachment is
 // visible to this scan, including sessions not yet assigned to the actor's legs.
 func (a *actor) closeOwnedSessions() {
-	a.retiring.Store(true)
+	a.markRetiring()
 	forced := a.m.forced.Load()
 	deadline := time.Now().Add(a.closingTimeout())
 	seen := make(map[*session]bool)

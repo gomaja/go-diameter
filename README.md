@@ -882,8 +882,36 @@ does not advertise.
 A request reaches a handler only after protocol validation; one with an error gets
 its error answer, and one received while Closing or in the watchdog's REOPEN state
 is dropped. On a discovered peer, a request outside its live lease has no route.
-Like `sm.StateMachine`, Manager does not check Destination-Host or Destination-Realm,
-forward requests or detect duplicates; the handler sees the T bit.
+Manager leaves destination checks and forwarding to the application. By default
+the handler sees every request, including retries with the T bit set.
+
+To suppress inbound duplicates, set
+`cfg.DuplicateSuppression = &peer.DuplicateSuppressionConfig{}` before `peer.New`.
+The first request for an Origin-Host and End-to-End Identifier runs the handler
+regardless of T. As elsewhere in the Manager, host names compare case-insensitively
+and a trailing root dot remains significant. Matching retries wait for or replay
+the answer with their own Hop-by-Hop Identifier, stream and Proxy-Info path
+([RFC 6733 §3](https://www.rfc-editor.org/rfc/rfc6733.html#section-3),
+[§5.5.4](https://www.rfc-editor.org/rfc/rfc6733.html#section-5.5.4) and
+[§6.2](https://www.rfc-editor.org/rfc/rfc6733.html#section-6.2)).
+
+Direct and relayed requests share answers only within one peer registration,
+including its reconnects. To allow alternate relays, use `Authorize` to check
+the peer and origin on every arrival and return the same trusted scope for
+approved paths. The callback runs synchronously on the request worker. Return
+promptly, respect `request.Context()` and never call `Manager.Close` or
+`RemovePeer` synchronously from it. A denied request gets 5003. Conflicting
+scopes or application content for a retained identifier get 5012 without
+executing the handler again.
+
+With suppression enabled, write one answer synchronously through the supplied
+connection. Unwrapping it for writes bypasses capture. A missing or oversized
+answer, or one discarded under byte pressure, leaves the identifier reserved
+without a replayable result. Full entry or waiter limits trigger the normal
+overload response. Running handlers stay pinned until they return.
+Retention then runs for `TTL` (four minutes by default). Reusing the same
+identifier during that window still counts as a retry or conflict. State is
+local to the Manager and does not survive a restart.
 
 `smpeer.FromContext(c.Context())` identifies the peer. `req.Answer` supplies the
 identifiers, stream, Proxy-Info and Result-Code; the handler adds Session-Id and the

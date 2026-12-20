@@ -33,9 +33,10 @@ import (
 // request reaches a handler only after protocol validation: one with an error
 // gets its error answer, and one received while Closing or in the watchdog's
 // REOPEN state is dropped. On a discovered peer, a request outside its live
-// lease has no route. Like StateMachine, Manager does not check Destination-Host
-// or Destination-Realm, forward requests or detect duplicates; the handler sees
-// the T bit.
+// lease has no route. Manager does not check Destination-Host or Destination-Realm
+// or forward requests. By default the handler sees every retry, including its
+// T bit. With Config.DuplicateSuppression it must answer synchronously through
+// c and may write only one matching answer. Unwrapped writes bypass capture.
 //
 // smpeer.FromContext(c.Context()) identifies the peer. The handler answers by
 // writing to c: Message.Answer supplies the identifiers, stream, Proxy-Info and
@@ -376,6 +377,10 @@ func (s *session) runRequestHandler(item peerAppItem) {
 		}
 	}()
 	if handler, found := s.m.handlerMux.Handler(item.msg); found {
+		if d := s.m.duplicates; d != nil {
+			d.serve(s, handler, item.msg)
+			return
+		}
 		handler.ServeDIAM(s.handlerConn, item.msg)
 	}
 }
@@ -465,19 +470,7 @@ func (s *session) rejectOverloadedRequest(m *diam.Message) {
 		code = diam.TooBusy
 		protocolError = true
 	}
-	cfg := s.m.baseSettings(s.c)
-	answer, err := base.BuildErrorAnswer(m, cfg, code, nil, protocolError)
-	if err != nil && !protocolError {
-		// Custom application commands registered via HandleIdx may lack a
-		// dictionary definition altogether. Only fall back when the command is
-		// absent from the dictionary; never silently bypass validation for a
-		// declared command whose answer grammar BuildErrorAnswer could not
-		// satisfy (RFC 6733 §7.1.5).
-		if _, findErr := m.DictionarySnapshot().FindCommand(m.Header.ApplicationID, m.Header.CommandCode); findErr != nil {
-			answer = buildMinimalPermanentErrorAnswer(m, cfg, code)
-			err = nil
-		}
-	}
+	answer, err := s.requestErrorAnswer(m, code, nil, protocolError)
 	if err != nil {
 		s.m.logFailure(s, m, "", slog.LevelWarn, "peer: overloaded request error answer failed", err)
 		return
@@ -487,6 +480,26 @@ func (s *session) rejectOverloadedRequest(m *diam.Message) {
 	if _, err := answer.WriteTo(s.c); err != nil {
 		s.m.logFailure(s, m, "", slog.LevelDebug, "peer: overloaded request error answer write failed", err)
 	}
+}
+
+func (s *session) requestErrorAnswer(m *diam.Message, code uint32, failed []*diam.AVP, protocolError bool) (*diam.Message, error) {
+	cfg := s.m.baseSettings(s.c)
+	answer, err := base.BuildErrorAnswer(m, cfg, code, failed, protocolError)
+	if err != nil && !protocolError {
+		// Custom application commands registered via HandleIdx may lack a
+		// dictionary definition altogether. Only fall back when the command is
+		// absent from the dictionary; never silently bypass validation for a
+		// declared command whose answer grammar BuildErrorAnswer could not
+		// satisfy (RFC 6733 §7.1.5).
+		if _, findErr := m.DictionarySnapshot().FindCommand(m.Header.ApplicationID, m.Header.CommandCode); findErr != nil {
+			answer = buildMinimalPermanentErrorAnswer(m, cfg, code)
+			if len(failed) != 0 {
+				answer.AddAVP(diam.NewAVP(avp.FailedAVP, avp.Mbit, 0, &diam.GroupedAVP{AVP: failed}))
+			}
+			err = nil
+		}
+	}
+	return answer, err
 }
 
 // buildMinimalPermanentErrorAnswer builds an E-clear RFC 6733 §7.1.5
