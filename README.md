@@ -636,6 +636,42 @@ blocked.
 
 ## Logging and Tracing
 
+### Lifecycle events and local diagnostics
+
+Set `Observer` on a `diam.Server`, `diam.Runtime` or `peer.Config` before use.
+Each owner delivers events in order on one worker. A shared runtime observes
+its servers independently of their own observers. Registering the same
+callback on both can therefore deliver the same transition twice.
+
+The queue holds 4096 events. Saturation drops new events and increments
+`ObserverDrops`. An `EventObserverDropped` reports the accumulated count in
+`Current` when delivery resumes. Callback panics increment `ObserverFailures`.
+Shutdown seals the queue and lets the worker drain asynchronously. A blocked
+callback must return for its worker to exit. Leave `Observer` nil to avoid
+allocating a queue or starting a worker.
+
+Use `Server.Stats()` for independently sampled atomic gauges and totals.
+`Runtime.Stats()` describes the shared resource budgets. `Manager.Stats()`
+includes peer and session counts and duplicate suppression under `Duplicates`.
+For privileged diagnostics, `Server.Connections()`, `diam.Snapshot(conn)`
+and `Manager.Peers()` include local and remote addresses. Keep these snapshots
+private and avoid connection IDs, generations and peer names as metric labels.
+
+### Structured logging
+
+Set `LogMode` on `diam.Server` or `peer.Config` to `diam.SafeStructuredLog`
+for allowlisted records. This mode is selected automatically with a typed
+observer. `diam.DiagnosticLog` adds correlation IDs, stream numbers and
+capacity details. Both modes exclude raw errors, panic values, stacks,
+addresses, certificates and AVP contents. Repeated failures with the same
+event kind and reason are logged at most once per second per event logger.
+This limit leaves counters and observer delivery unchanged.
+
+### Legacy logging
+
+With neither option set, the existing logging contract applies. It can
+include sensitive addresses, error values and panic details.
+
 `diam.Server`, `sm.Client` and `peer.Config` each expose a `Logger *slog.Logger`.
 Connection handlers use `Conn.Logger()`, which adds network and address attributes.
 A nil logger resolves `slog.Default()` for each call; use
@@ -656,6 +692,8 @@ are Warn, and local failures or recovered panics are Error. Transport read
 failures and close failures are Debug; bare EOF and errors wrapping
 `net.ErrClosed` are quiet. A wrapped EOF still records a truncated read at Debug.
 Peer event-queue overflow produces a Warn record.
+
+### Watchdog supervision
 
 Accepted connections opt into RFC 3539 §3.4.1 and Appendix A watchdog supervision
 with `sm.Settings.EnableWatchdog` or per-peer policy via

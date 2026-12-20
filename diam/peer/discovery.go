@@ -390,7 +390,12 @@ func (a *actor) validateDiscovery(spec Discovery, c diam.Conn, security diam.Sec
 	}
 	return expires, nil
 }
-func (a *actor) admitSession(s *session, meta *smpeer.Metadata) error {
+func (a *actor) admitSession(s *session, meta *smpeer.Metadata) (err error) {
+	defer func() {
+		if err != nil {
+			s.observe(diam.EventAdmissionRejected, diam.LayerAdmission, diam.OutcomeRejected, peerReason(err))
+		}
+	}()
 	if !s.securityLive() {
 		return ErrLeaseExpired
 	}
@@ -444,6 +449,7 @@ func (a *actor) handleDiscovery(e event) bool {
 		return true
 	case discoveryExpire:
 		if a.discovery.Load() == e.leaseState && !a.leaseLive() {
+			a.m.emit(diam.Event{Kind: diam.EventPeerIneligible, Layer: diam.LayerPeer, Reason: diam.ReasonTimeout, Generation: a.nextGen})
 			a.revokeDiscovery()
 		}
 		return true

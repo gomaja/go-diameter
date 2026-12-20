@@ -13,6 +13,7 @@ import (
 // Its state transition can be made under the request tracker's Closing lock
 // without holding either lock over I/O.
 type writeGate struct {
+	stats      *serverCounters
 	controller *resource.Controller
 	mu         sync.Mutex
 	held       bool
@@ -40,6 +41,9 @@ func (g *writeGate) enqueueLocked(w *writeWaiter) {
 	}
 	g.tail = w
 	w.enqueued = true
+	if g.stats != nil {
+		g.stats.waiters.Add(1)
+	}
 }
 
 func (g *writeGate) removeLocked(w *writeWaiter) {
@@ -59,6 +63,9 @@ func (g *writeGate) removeLocked(w *writeWaiter) {
 	w.prev = nil
 	w.next = nil
 	w.enqueued = false
+	if g.stats != nil {
+		g.stats.waiters.Add(-1)
+	}
 }
 
 func (g *writeGate) tryAcquire(r *RequestWrite, check func() error) (bool, *pendingTicket, error) {

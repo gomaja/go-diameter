@@ -317,6 +317,7 @@ func readFrame(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapsho
 		defer cancel()
 		var err error
 		permit, err = c.server.runtime.controller.Acquire(wait, c.writeClosed, resource.Buffered, int64(size), resource.Policy)
+		permit.Account(&c.buffered, &c.server.counters.buffered)
 		return err
 	}
 	var raw []byte
@@ -372,7 +373,7 @@ func readFrame(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapsho
 		}
 		if k, ok := reader.(transportKind); ok && k.Transport().IsSCTP() {
 			if _, plain := mc.(*SCTPConn); !plain && info.PPID != k.Transport().PPID() {
-				return nil, fmt.Errorf("diam: invalid %s PPID %d", k.Transport(), info.PPID)
+				return nil, &ppidError{info, k.Transport().String()}
 			}
 		}
 		raw = raw[:n]
@@ -698,7 +699,9 @@ func frameBuffer(ctx context.Context, writer io.Writer, size int) (*bytes.Buffer
 			wait, cancel := context.WithTimeout(ctx, native.Runtime().timeouts.Write)
 			defer cancel()
 			permit, err := native.Runtime().controller.Acquire(wait, native.conn.writeClosed, resource.Buffered, int64(size), resource.Policy)
+			permit.Account(&native.conn.buffered, &native.conn.server.counters.buffered)
 			if err != nil {
+				native.conn.server.limit(err)
 				return nil, nil, &WriteError{Stage: WriteGate, Delivery: NotSent, Err: err}
 			}
 			return bytes.NewBuffer(make([]byte, size)), permit, nil
@@ -820,6 +823,7 @@ func (m *Message) writeWithOptions(ctx context.Context, writer io.Writer, stream
 	}
 	if stream != InvalidStreamID && stream != 0 {
 		if out := outboundStreamsFor(writer); stream >= 65535 || out > 0 && stream >= uint(out) {
+			observeWriteRejection(writer, ErrInvalidStream, stream, l)
 			return 0, wrapWriteError(WriteGate, NotSent, ErrInvalidStream)
 		}
 	}

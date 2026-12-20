@@ -37,6 +37,7 @@ type hopLease struct {
 // reservation, and Closing are serialized under the same lock, without holding
 // that lock during transport I/O.
 type PendingRequests struct {
+	stats       *serverCounters
 	budgets     map[requestKey]*pendingBudget
 	mu          sync.Mutex
 	closing     bool
@@ -176,6 +177,9 @@ func (r *RequestWrite) Cancel() {
 	}
 	if p.pending[r.key] == r {
 		delete(p.pending, r.key)
+		if p.stats != nil {
+			p.stats.pending.Add(-1)
+		}
 		p.releaseBudgetLocked(r.key)
 		if owner, ok := p.hopPending[r.key.hop]; ok && owner == r.key {
 			delete(p.hopPending, r.key.hop)
@@ -298,6 +302,9 @@ func (r *RequestWrite) admitTicket(acquire func()) (*pendingTicket, error) {
 		r.previous = existing
 	}
 	r.failed = false
+	if p.stats != nil && p.pending[r.key] == nil {
+		p.stats.pending.Add(1)
+	}
 	p.pending[r.key] = r
 	p.hopPending[r.key.hop] = r.key
 	return &pendingTicket{tracker: p, req: r}, nil
@@ -336,6 +343,9 @@ func (t *pendingTicket) finish(delivery DeliveryState) {
 			}
 			if previous == nil {
 				delete(p.pending, r.key)
+				if p.stats != nil {
+					p.stats.pending.Add(-1)
+				}
 				p.releaseBudgetLocked(r.key)
 				if owner, ok := p.hopPending[r.key.hop]; ok && owner == r.key {
 					delete(p.hopPending, r.key.hop)
@@ -407,6 +417,9 @@ func (p *PendingRequests) BeginWrite(b []byte) func(bool) {
 	if p.pending[key] != publication {
 		publication.previous = p.pending[key]
 	}
+	if p.stats != nil && p.pending[key] == nil {
+		p.stats.pending.Add(1)
+	}
 	p.pending[key] = publication
 	p.hopPending[key.hop] = key
 	p.mu.Unlock()
@@ -429,6 +442,9 @@ func (p *PendingRequests) BeginWrite(b []byte) func(bool) {
 			}
 			if previous == nil {
 				delete(p.pending, key)
+				if p.stats != nil {
+					p.stats.pending.Add(-1)
+				}
 				p.releaseBudgetLocked(key)
 				if owner, ok := p.hopPending[key.hop]; ok && owner == key {
 					delete(p.hopPending, key.hop)
@@ -570,6 +586,9 @@ func (p *PendingRequests) MatchAnswer(m *Message, consume bool) bool {
 	}
 	if consume {
 		delete(p.pending, key)
+		if p.stats != nil {
+			p.stats.pending.Add(-1)
+		}
 		p.releaseBudgetLocked(key)
 		if owner, ok := p.hopPending[key.hop]; ok && owner == key {
 			delete(p.hopPending, key.hop)
@@ -582,7 +601,7 @@ func (p *PendingRequests) MatchAnswer(m *Message, consume bool) bool {
 func (w *response) PendingRequests() *PendingRequests {
 	p := w.requests.Load()
 	if p == nil {
-		p = new(PendingRequests)
+		p = &PendingRequests{stats: &w.conn.server.counters}
 		if !w.requests.CompareAndSwap(nil, p) {
 			p = w.requests.Load()
 		}
@@ -645,6 +664,10 @@ func (p *PendingRequests) releaseBudgets() {
 	p.mu.Lock()
 	for _, b := range p.budgets {
 		b.permit.Release()
+	}
+	if p.stats != nil {
+		p.stats.pending.Add(-int64(len(p.pending)))
+		p.stats = nil
 	}
 	p.budgets = nil
 	p.mu.Unlock()

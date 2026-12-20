@@ -383,11 +383,16 @@ func TestManagerRenewalScriptCERPolicy(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					h := renewalScriptNew(t, mode, enabled, true, nil)
 					h.open(t)
-					before := h.m.Peers()[0]
 					ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 					defer cancel()
 					pending := sendAsync(h.m, ctx, outboundRequest("known.example.net", "example.net"))
 					request := h.message(t)
+					// Compare both snapshots with the same request outstanding.
+					synctest.Wait()
+					before := h.m.Peers()[0]
+					if before.PendingRequests != 1 {
+						t.Fatalf("pending before CER = %d", before.PendingRequests)
+					}
 					second := renewalScriptCER(t, "known.example.net", "fresh.example.net", 5, 222)
 					h.feed(t, second)
 					if enabled {

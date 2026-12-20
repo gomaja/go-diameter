@@ -869,6 +869,8 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 	}
 	excluded := maps.Clone(p.attemptedHosts)
 	m.pendingMu.Unlock()
+	m.failovers.Add(1)
+	m.emit(diam.Event{Kind: diam.EventPeerFailover, Layer: diam.LayerPeer, Reason: peerReason(cause)})
 	lastErr := cause
 	for {
 		a, s, err := m.selectAlternate(p, excluded)

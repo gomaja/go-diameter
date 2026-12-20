@@ -62,6 +62,8 @@ type actorRoutingState struct {
 }
 
 type actor struct {
+	reconnectAttempts atomic.Uint64
+	nextReconnect     atomic.Int64
 	discovery         atomic.Pointer[discoveryState]
 	retiring          atomic.Bool
 	retireCh          chan struct{}
@@ -230,7 +232,7 @@ func (a *actor) advanceFailedDialEndpoint() {
 	a.hasActiveDialIndex = false
 }
 
-func (a *actor) snapshot() PeerSnapshot {
+func (a *actor) publishedSnapshot() PeerSnapshot {
 	v := a.snapshotValue.Load().(PeerSnapshot)
 	v.Eligible = v.Eligible && !a.retiring.Load() && (v.SecurityValidUntil.IsZero() || a.m.cfg.Now().Before(v.SecurityValidUntil))
 	if d := a.discovery.Load(); d != nil {
@@ -238,6 +240,11 @@ func (a *actor) snapshot() PeerSnapshot {
 		v.ExpiresAt = d.expires
 		v.Eligible = v.Eligible && a.leaseLive()
 	}
+	return v
+}
+
+func (a *actor) snapshot() PeerSnapshot {
+	v := a.publishedSnapshot()
 	v.Applications = append([]uint32(nil), v.Applications...)
 	return v
 }
@@ -263,15 +270,30 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		gen = a.pendingGen
 	}
 	p := PeerSnapshot{Host: a.cfg.Host, State: a.state, Generation: gen, Watchdog: health}
+	p.LastAuthenticatedAt = prev.LastAuthenticatedAt
+	p.LastFailureReason = prev.LastFailureReason
+	if health == WatchdogSuspect {
+		p.LastFailureReason = diam.ReasonTimeout
+	} else if err != nil && (health == prev.Watchdog || health == WatchdogDown) {
+		p.LastFailureReason = peerReason(err)
+	}
 	publishedActive := a.active != nil && (!a.active.inbound || (a.active.ceaWritten.Load() && !a.deferRoutingPublish))
 	if a.active != nil {
+		p.ConnectionID = diam.ConnectionID(a.active.c)
+		if tc, ok := diam.ConnAs[diam.TransportConn](a.active.c); ok {
+			p.Transport = tc.Transport()
+		}
 		p.Security = a.active.security
+		p.SecuritySummary = p.Security.Summary()
 		p.SecurityValidUntil = p.Security.ValidUntil
 		p.ExpiresAt = p.SecurityValidUntil
 	}
 	readyActive := publishedActive && a.active.securityLive() && !a.active.terminal.Load()
 	p.Eligible = (a.state == IOpen || a.state == ROpen) && readyActive && health == WatchdogOkay && !a.retiring.Load() && a.leaseLive() && !a.ownStop
 	if p.Eligible {
+		if prev.ConnectionID != p.ConnectionID || prev.Generation != gen || p.LastAuthenticatedAt.IsZero() {
+			p.LastAuthenticatedAt = a.m.now()
+		}
 		diam.MarkAuthenticated(a.active.c)
 	}
 	if d := a.discovery.Load(); d != nil {
@@ -295,6 +317,7 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 	}
 	a.routing.Store(rs)
 	a.snapshotValue.Store(p)
+	a.transitions(prev, p, err)
 	if publishedActive {
 		a.activeSession.Store(a.active)
 	} else {
@@ -732,6 +755,7 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 	}
 	ready := make(chan *session, 1)
 	srv := &diam.Server{
+		Observer: m.transportObserver(), LogMode: m.cfg.LogMode,
 		Runtime:                m.cfg.Runtime,
 		SCTPPartialReliability: e.SCTPPartialReliability,
 		SCTPConfig:             cloneSCTPConfig(m.cfg.SCTPConfig),

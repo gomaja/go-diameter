@@ -9,6 +9,7 @@ import (
 	"flag"
 	"io"
 	"log"
+	"net/netip"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
@@ -26,7 +27,8 @@ var vendorID = flag.Uint("vendor", 10415, "Vendor ID")
 var appID = flag.Uint("app", 16777251, "AuthApplicationID")
 var wait = flag.Int("wait", 10, "Time to wait for completion")
 
-var sctpLAdds, localAddr *sctp.Addr
+var localAddr *sctp.Addr
+var localIP netip.Addr
 var originStateID = datatype.Unsigned32(time.Now().Unix())
 
 func main() {
@@ -59,24 +61,12 @@ func main() {
 		log.Fatal(err)
 		return
 	}
-	sctpConn := cli.Connection().(*diam.SCTPConn)
-	sctpLAdds, err = sctpConn.LocalAddrs()
-	if err != nil {
-		log.Fatal(err)
-		return
+	snapshot := diam.Snapshot(cli)
+	if len(snapshot.Local) == 0 {
+		log.Fatal("SCTP association has no local address")
 	}
-	sctpRAdds, err := sctpConn.PeerAddrs()
-	if err != nil {
-		log.Fatal(err)
-		return
-	}
-	log.Printf("SCTP Association %s -> %s", sctpLAdds, sctpRAdds)
-	primaryAddr, err := sctpConn.PrimaryAddr()
-	if err != nil {
-		log.Fatal(err)
-		return
-	}
-	log.Printf("Primary peer address: %s", primaryAddr)
+	localIP = snapshot.Local[len(snapshot.Local)-1].Addr()
+	log.Printf("SCTP association %d, streams in=%d out=%d", snapshot.ID, snapshot.Streams.Inbound, snapshot.Streams.Outbound)
 	log.Printf("Sending CER")
 	_, err = sendCER(cli, dictionary)
 	if err != nil {
@@ -104,7 +94,7 @@ func sendCER(w io.Writer, dictionary *dict.Parser) (n int64, err error) {
 		avp.HostIPAddress,
 		avp.Mbit,
 		0,
-		datatype.AddressFromIP(sctpLAdds.IPs[len(sctpLAdds.IPs)-1])); err != nil {
+		datatype.AddressFromIP(localIP)); err != nil {
 		return 0, err
 	}
 	if _, err := m.NewAVP(avp.VendorID, avp.Mbit, 0, datatype.Unsigned32(99)); err != nil {

@@ -157,7 +157,7 @@ func (e Endpoint) validateRole(role Role) error {
 	x := e.security.X509
 	id := x.Identity
 	if len(id.Certificate.Certificate) == 0 && (role == RoleServer && id.GetCertificate == nil || role == RoleClient && x.Authentication == RequireMutualX509 && id.GetClientCertificate == nil) {
-		return fmt.Errorf("%w: missing identity for role", ErrInvalidEndpoint)
+		return fmt.Errorf("%w: missing identity for role: %w", ErrInvalidEndpoint, ErrCertificateMissing)
 	}
 	return nil
 }

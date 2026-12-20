@@ -36,6 +36,9 @@ func (b *byteCountWriter) Write(p []byte) (int, error) {
 // physicalConn owns transport operations across handler-visible generations.
 // Its single reader retains TCP read-ahead during an opt-in CER renewal.
 type physicalConn struct {
+	connID                             uint64
+	establishedAt, lastRead, lastWrite atomic.Int64
+
 	admission          *admission
 	kind               Transport
 	pendingTLS         *tlsSetup
@@ -358,7 +361,14 @@ func (c *conn) cleanup() error {
 	})
 	return c.cleanupErr
 }
-func (c *conn) finishGeneration() { c.doneOnce.Do(func() { close(c.done) }) }
+func (c *conn) finishGeneration() {
+	c.doneOnce.Do(func() {
+		if c.retirement.Load() != 0 {
+			c.emit(Event{Kind: EventGenerationRetired, Layer: LayerLifecycle})
+		}
+		close(c.done)
+	})
+}
 
 func (w *response) Generation() uint64 { return w.conn.generation }
 func (w *response) RetirementReason() RetirementReason {
@@ -494,6 +504,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	c.fenceWrites()
 	c.markLocalClosed()
 	p.mu.Unlock()
+	c.emit(Event{Kind: EventGenerationRetiring, Layer: LayerLifecycle})
 	c.notifyClientGone()
 	fail := func(err error) *conn {
 		c.log(slog.LevelWarn, "diam: connection retirement failed; closing connection", slog.Any("reason", reason), slog.Any("error", err))
@@ -601,6 +612,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 			}
 			a.unauth = u
 			a.admitted = false
+			a.stats.awaiting.Add(1)
 		}
 		if a.timer != nil {
 			a.timer.Stop()

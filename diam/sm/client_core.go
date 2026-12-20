@@ -97,6 +97,7 @@ func (cli *Client) newCore(c diam.Conn, local base.Settings) (*acceptedHandshake
 	// Commit the initiator's pending handshake before publishing the core to
 	// cancellation, receive dispatch or lifecycle observation (RFC 6733 §5.3).
 	// The initial CER writer runs these effects synchronously after publication.
+	diam.ObserveCapabilities(c, diam.EventCapabilitiesStarted, diam.ReasonNone)
 	start := s.prepare(protocol.Input{Kind: protocol.Start})
 	// A Conn with no lifecycle signal owns its own core. The StateMachine
 	// must not retain such connections in an uncollectable map (§5.6).

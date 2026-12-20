@@ -84,6 +84,7 @@ func (s *session) initProtocol() error {
 	s.core = core
 	s.coreTimeouts = make(chan protocol.Input, 1)
 	s.coreWrites = make(map[uint64]protocolWrite)
+	s.observe(diam.EventCapabilitiesStarted, diam.LayerProtocol, diam.OutcomeUnknown, diam.ReasonNone)
 	s.startup = core.Handle(protocol.Input{Kind: protocol.Start, Connection: s.coreID, At: s.m.now(), DeferCER: !s.inbound})
 	return nil
 }
@@ -292,6 +293,9 @@ func (s *session) runProtocol(in protocol.Input, es []protocol.Effect, d *protoc
 	a, _ := s.binding()
 	// Diagnostics precede transport closure and observer publication.
 	for _, e := range es {
+		if e.Kind == protocol.Notify {
+			s.observation(e.Notification)
+		}
 		if e.Kind == protocol.Notify && a != nil && a.active == s {
 			if r := a.removal.Load(); r != nil {
 				n := e.Notification
@@ -872,6 +876,9 @@ func (s *session) writeProtocol(w writeRequest) bool {
 		}
 	}
 	writtenAt := s.m.now()
+	if probe && err == nil {
+		s.observe(diam.EventWatchdogRequestSent, diam.LayerWatchdog, diam.OutcomeSuccess, diam.ReasonNone)
+	}
 	if err != nil && stage != protocol.SkippedStage {
 		s.m.reportLocal(s, w.msg, "peer: write failed; closing connection", err)
 	}

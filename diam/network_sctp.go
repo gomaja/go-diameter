@@ -345,7 +345,7 @@ func (msc *SCTPConn) receiveRecord(dst []byte, grow func([]byte) ([]byte, error)
 		if n == 0 {
 			info = part
 			if info.PPID != DiameterSCTPPPID && (!msc.allowZero || info.PPID != 0) {
-				return 0, info, fmt.Errorf("diam: invalid plaintext SCTP PPID %d", info.PPID)
+				return 0, info, &ppidError{info, "plaintext SCTP"}
 			}
 		} else if part.Stream != info.Stream || part.Unordered != info.Unordered {
 			return 0, info, sctp.ErrMessageInterrupted

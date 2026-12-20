@@ -67,14 +67,30 @@ func (c *Controller) Rejections() map[string]uint64 {
 }
 
 type Permit struct {
-	b        *budget
-	n        int64
-	released atomic.Bool
+	local, total *atomic.Int64
+	b            *budget
+	n            int64
+	released     atomic.Bool
+}
+
+// Account mirrors this reservation in its connection and server gauges.
+// Call once before handing the permit to another goroutine.
+func (p *Permit) Account(local, total *atomic.Int64) {
+	if p == nil {
+		return
+	}
+	p.local, p.total = local, total
+	local.Add(p.n)
+	total.Add(p.n)
 }
 
 func (p *Permit) Release() {
 	if p == nil || !p.released.CompareAndSwap(false, true) {
 		return
+	}
+	if p.local != nil {
+		p.local.Add(-p.n)
+		p.total.Add(-p.n)
 	}
 	b := p.b
 	b.mu.Lock()

@@ -183,6 +183,8 @@ func (sr *liveSwitchReader) startPending() {
 
 // conn represents the server side of a diameter connection.
 type conn struct {
+	running, queued, buffered atomic.Int64
+
 	owner        *physicalConn
 	generation   uint64
 	retirement   atomic.Uint32
@@ -341,7 +343,8 @@ func (c *conn) notifyClientGone() {
 // newConn wraps rwc in a connection served by srv.
 func (srv *Server) newConn(rwc net.Conn) *conn {
 	_ = srv.initRuntime()
-	p := &physicalConn{server: srv, rwc: rwc, original: rwc, done: make(chan struct{}), shutdownDone: make(chan struct{})}
+	p := &physicalConn{connID: nextConnectionID.Add(1), server: srv, rwc: rwc, original: rwc, done: make(chan struct{}), shutdownDone: make(chan struct{})}
+	p.writeGate.stats = &srv.counters
 	p.kind = kindOf(rwc)
 	c := p.newGeneration(nil)
 	p.current = c
@@ -373,6 +376,19 @@ func (c *conn) readMessage() (m *Message, err error) {
 		m, err = readFrame(c.rwc, c.dictionary(), snap, c.server.DecodeLimits, c, deadline)
 	} else {
 		m, err = readFrame(c.buf.Reader, c.dictionary(), snap, c.server.DecodeLimits, c, deadline)
+	}
+	if err == nil {
+		c.owner.lastRead.Store(time.Now().UnixNano())
+	} else {
+		var info MessageInfo
+		var size int
+		if m != nil {
+			info = m.transport
+			if m.Header != nil {
+				size = int(m.Header.MessageLength)
+			}
+		}
+		c.frameFailure(err, DirectionInbound, info, size)
 	}
 	return m, err
 }
@@ -426,24 +442,40 @@ func (c *conn) serveContext(ctx context.Context) {
 		if retired != nil {
 			<-retired.done
 		}
+		if p.aborted.Load() && c.Transport().IsSCTP() {
+			c.emit(Event{Kind: EventAssociationAborted, Layer: LayerSCTP, Outcome: OutcomeFailure})
+		}
+		c.emit(Event{Kind: EventClosed, Layer: LayerTransport})
 		c.server.untrackConn(c)
 		close(p.done)
 	}()
 	if stage, err := c.establish(ctx); err != nil {
+		c.server.limit(err)
 		c.log(slog.LevelDebug, "diam: TLS handshake failed; closing connection", slog.String("stage", stage), slog.Any(logKeyError, err))
 		return
 	}
+	c.owner.establishedAt.CompareAndSwap(0, time.Now().UnixNano())
 	c.startCapabilities()
 	c.accept()
 	if cb := c.server.OnNewConnection; cb != nil {
 		cb(c.writer)
 	}
 	c.finishInit(true)
+	var streams StreamInfo
+	if c.Transport().IsSCTP() && c.server.observing() {
+		streams = c.Streams()
+	}
 	for {
 		m, err := c.readMessage()
 		if err != nil {
 			var restart *TransportRestartError
 			if errors.As(err, &restart) {
+				c.server.counters.restarts.Add(1)
+				c.emit(Event{Kind: EventAssociationRestarted, Layer: LayerSCTP, Reason: ReasonAssociationRestart})
+				if next := (StreamInfo{Inbound: restart.InboundStreams, Outbound: restart.OutboundStreams}); next != streams && next != (StreamInfo{}) {
+					c.emit(Event{Kind: EventStreamCountChanged, Layer: LayerSCTP, Reason: ReasonAssociationRestart})
+					streams = next
+				}
 				if c.accepted {
 					next := c.renew(SCTPAssociationRestart, restart)
 					if next == nil {
@@ -566,6 +598,14 @@ func (c *conn) handshakeTLS(ctx context.Context, tlsConn *tls.Conn) (string, err
 		if err := tlsConn.SetDeadline(deadline); err != nil {
 			return "set_deadline", err
 		}
+	}
+	if !c.accepted && c.server.runtime == nil {
+		// Preserve the original outbound cancellation and error precedence.
+		err, canceled := handshakeTLSContext(ctx, tlsConn)
+		if err != nil && (canceled || isTimeoutError(err)) {
+			err = dialContextError(ctx, err)
+		}
+		return "handshake", err
 	}
 	err := tlsConn.HandshakeContext(ctx)
 	if err != nil {
@@ -781,6 +821,14 @@ func isBaseControlMessage(m *Message) bool {
 // via a per-connection semaphore; a negative value is unbounded (bounded by
 // shutdownWorkerLimit during Shutdown drainage).
 func (c *conn) dispatch(m *Message) {
+	size := int64(m.Header.MessageLength)
+	c.bufferDelta(size)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			c.bufferDelta(-size)
+		}
+	}()
 	if c.retirement.Load() != 0 {
 		return
 	}
@@ -801,14 +849,21 @@ func (c *conn) dispatch(m *Message) {
 	c.drainMu.Unlock()
 	if sequential {
 		// Sequential dispatch preserves the historical Handler contract.
+		c.handlerDelta(1)
+		defer c.handlerDelta(-1)
 		defer c.finishDispatch()
 		defer c.dispatchOrder.leaveSequentialDispatch()
 		defer m.releaseDispatch()
 		serverHandler{c.server}.ServeDIAM(c.writer, m)
 		return
 	}
+	c.queueDelta(1, size)
+	defer func() {
+		if !handedOff {
+			c.queueDelta(-1, size)
+		}
+	}()
 	var work *resource.Work
-	handedOff := false
 	defer func() {
 		if !handedOff {
 			work.Release()
@@ -820,6 +875,7 @@ func (c *conn) dispatch(m *Message) {
 			var err error
 			work, err = r.controller.AdmitUntil(context.Background(), c.writeClosed, c.drainCh, int64(m.Header.MessageLength), len(c.sem) == cap(c.sem), false)
 			if err != nil {
+				c.server.limit(err)
 				select {
 				case <-c.drainCh:
 					c.drainMu.Lock()
@@ -922,6 +978,7 @@ func (c *conn) dispatch(m *Message) {
 		}
 	}
 	if err := work.StartUntil(c.writeClosed, c.drainCh); err != nil {
+		c.server.limit(err)
 		if releaseSem != nil {
 			<-releaseSem
 			releaseSem = nil
@@ -955,10 +1012,14 @@ func (c *conn) dispatch(m *Message) {
 			return
 		}
 	}
+	c.queueDelta(-1, size)
+	c.handlerDelta(1)
 	handedOff = true
 	c.hwg.Add(1)
 	go func() {
 		defer c.hwg.Done()
+		defer c.bufferDelta(-size)
+		defer c.handlerDelta(-1)
 		defer work.Release()
 		defer c.finishDispatch()
 		defer m.releaseDispatch()
@@ -1039,9 +1100,7 @@ func (c *conn) dispatchHandler() Handler {
 func (c *conn) finishDispatch() {
 	c.drainMu.Lock()
 	c.active--
-	if c.active == 0 && c.dispatchEnded {
-		c.finishGeneration()
-	}
+	finished := c.active == 0 && c.dispatchEnded
 	if c.active == 0 && c.draining {
 		select {
 		case c.idle <- struct{}{}:
@@ -1049,6 +1108,9 @@ func (c *conn) finishDispatch() {
 		}
 	}
 	c.drainMu.Unlock()
+	if finished {
+		c.finishGeneration()
+	}
 }
 
 // endDispatch publishes completion from the exact callback count. No more
@@ -1056,10 +1118,11 @@ func (c *conn) finishDispatch() {
 func (c *conn) endDispatch() {
 	c.drainMu.Lock()
 	c.dispatchEnded = true
-	if c.active == 0 {
+	finished := c.active == 0
+	c.drainMu.Unlock()
+	if finished {
 		c.finishGeneration()
 	}
-	c.drainMu.Unlock()
 }
 
 // dictionary returns the dictionary parser associated to the Server instance
@@ -1159,6 +1222,7 @@ func (w *response) writeContextWithTimeoutDeadline(ctx context.Context, b []byte
 	}
 	ticket, err := w.lockWriteRequestContext(ctx, deadline, fromTimeout, b)
 	if err != nil {
+		w.conn.server.limit(err)
 		return 0, wrapWriteError(WriteGate, NotSent, err)
 	}
 	delivery := DeliveryUnknown
@@ -1180,6 +1244,11 @@ func (w *response) writeContextWithTimeoutDeadline(ctx context.Context, b []byte
 		}
 	}()
 	n, deliv, shouldClose, shouldAbort, writeErr := w.writeLocked(ctx, deadline, fromTimeout, b, stream, explicitStream, &closeConn, &abortConn)
+	if writeErr == nil {
+		w.conn.owner.lastWrite.Store(time.Now().UnixNano())
+	} else {
+		w.conn.frameFailure(writeErr, DirectionOutbound, MessageInfo{Stream: uint16(stream)}, len(b))
+	}
 	delivery = deliv
 	closeConn = closeConn || shouldClose
 	abortConn = abortConn || shouldAbort
@@ -1865,6 +1934,15 @@ func Serve(l net.Listener, handler Handler) error {
 // Shutdown takes precedence over accepted connection renewal: a renewal in
 // progress is abandoned and its physical connection closes.
 type Server struct {
+	// Observer receives lifecycle events. Configure it before first use.
+	Observer        Observer
+	LogMode         LogMode
+	dispatcher      observerDispatcher
+	counters        serverCounters
+	events          EventLogger
+	diagnostics     map[*physicalConn]struct{}
+	shutdownStarted atomic.Bool
+
 	// Runtime and Limits are mutually exclusive. Limits creates a private runtime.
 	// Leaving both unset preserves legacy dispatch and admission.
 	Runtime     *Runtime
@@ -2041,6 +2119,8 @@ type Server struct {
 	// Shutdown begins does not receive this callback.
 	OnShutdownConnection func(ctx context.Context, c Conn)
 
+	// With LogMode or Observer set, only allowlisted event fields are logged.
+	// The descriptions below apply to legacy logging.
 	// Logger receives synchronous records about accepted and dialed connections
 	// through Conn.Logger. Error records describe recovered panics (value and stack)
 	// and failures taking responsibility for malformed messages. Warn records
@@ -2137,7 +2217,8 @@ var ErrServerClosed = fmt.Errorf("diam: Server closed")
 // naturally or their underlying connection is closed by the peer. After Close,
 // Server.Serve returns ErrServerClosed and no new connections are accepted.
 // The error joins every failure to close a listener or a connection.
-func (srv *Server) Close() error {
+func (srv *Server) Close() (result error) {
+	defer srv.observeShutdown(&result)()
 	srv.mu.Lock()
 	srv.closed = true
 	srv.closeStopChLocked()
@@ -2222,7 +2303,7 @@ func (srv *Server) shutdownSnapshot() (listeners []net.Listener, conns []*physic
 // Shutdown abandons any renewal in progress and closes its physical connection.
 // A retired generation does not receive the hook: after an association restart
 // it cannot send a DPR to the old peer (RFC 9260 §5.2.4; RFC 6733 §5.4).
-func (srv *Server) Shutdown(ctx context.Context) error {
+func (srv *Server) Shutdown(ctx context.Context) (result error) {
 	if ctx == nil {
 		return fmt.Errorf("diam: nil shutdown context")
 	}
@@ -2234,6 +2315,7 @@ func (srv *Server) Shutdown(ctx context.Context) error {
 		ctx, cancel = context.WithTimeout(ctx, r.timeouts.Shutdown)
 		defer cancel()
 	}
+	defer srv.observeShutdown(&result)()
 	listeners, conns, handshaking := srv.shutdownSnapshot()
 	var shutdownErrs []error
 	for _, l := range listeners {
@@ -2410,6 +2492,10 @@ func (srv *Server) trackConn(c *conn) bool {
 func (srv *Server) untrackConn(c *conn) {
 	srv.mu.Lock()
 	delete(srv.conns, c.owner)
+	if _, ok := srv.diagnostics[c.owner]; ok {
+		delete(srv.diagnostics, c.owner)
+		srv.counters.connections.Add(-1)
+	}
 	srv.mu.Unlock()
 }
 
@@ -2574,6 +2660,7 @@ func (srv *Server) serveListener(ctx context.Context, l net.Listener, ep *Endpoi
 		tempDelay = 0
 		a, err := srv.reserveAccepted(ctx, rw, ep)
 		if err != nil {
+			srv.rejected(err)
 			_ = abortUnderlying(rw)
 			if srv.isClosed() {
 				return ErrServerClosed
@@ -2585,6 +2672,7 @@ func (srv *Server) serveListener(ctx context.Context, l net.Listener, ep *Endpoi
 		}
 		c, err := srv.prepareConn(rw, ep, RoleServer)
 		if err != nil {
+			srv.rejected(err)
 			a.release()
 			// A failed subscription affects only the newly accepted association.
 			if raw, ok := rw.(*sctp.Conn); ok && raw != nil {
@@ -2595,15 +2683,18 @@ func (srv *Server) serveListener(ctx context.Context, l net.Listener, ep *Endpoi
 		}
 		c.accepted = true
 		if !c.attach(a) {
+			srv.rejected(ErrRuntimeClosed)
 			a.release()
 			_ = c.owner.abortTransport()
 			return ErrRuntimeClosed
 		}
 		if !srv.trackConn(c) {
+			srv.rejected(ErrServerClosed)
 			c.owner.releaseAdmission()
 			_ = c.owner.abortTransport()
 			return ErrServerClosed
 		}
+		c.registered()
 		go c.serveContext(ctx)
 	}
 }

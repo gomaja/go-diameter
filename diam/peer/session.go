@@ -84,7 +84,7 @@ func (dc *transportDeadlineConn) WriteStreamContext(ctx context.Context, b []byt
 // saturated. Manager fails over unsent application requests to another eligible
 // peer without closing the healthy connection, and returns ErrQueueFull when no
 // eligible alternate can admit the request.
-var ErrQueueFull = errors.New("peer: queue full")
+var ErrQueueFull = diam.ErrQueueFull
 
 var errQueueFull = ErrQueueFull
 
@@ -135,6 +135,7 @@ func releaseHeldInputs(held []heldInput) {
 }
 
 type session struct {
+	exchange              protocol.ExchangeObservation
 	security              diam.SecurityState
 	abortScheduled        sync.Once
 	execMu                sync.Mutex
@@ -242,7 +243,10 @@ func (m *Manager) newSession(c diam.Conn, a *actor, gen uint64, inbound bool) *s
 func (s *session) enqueue(msg *diam.Message) error {
 	return s.enqueueIncoming(incoming{msg: msg})
 }
-func (s *session) enqueueIncoming(in incoming) error {
+func (s *session) enqueueIncoming(in incoming) (result error) {
+	if s.m.cfg.Observer != nil || s.m.cfg.LogMode != 0 {
+		defer s.observeQueue(&result)
+	}
 	s.ingressMu.Lock()
 	defer s.ingressMu.Unlock()
 	if s.ingressClosed || s.isRetired() {
@@ -359,7 +363,10 @@ func (s *session) bind(a *actor, gen uint64) bool {
 func (s *session) send(msg *diam.Message, closeAfter bool) error {
 	return s.sendWrite(writeRequest{msg: msg, closeAfter: closeAfter})
 }
-func (s *session) sendWrite(w writeRequest) error {
+func (s *session) sendWrite(w writeRequest) (result error) {
+	if s.m.cfg.Observer != nil || s.m.cfg.LogMode != 0 {
+		defer s.observeQueue(&result)
+	}
 	if w.msg == nil {
 		return ErrInvalidRequest
 	}
@@ -780,6 +787,7 @@ func (s *session) watch() {
 	}
 	if !s.isRetired() {
 		if timedOut {
+			s.observe(diam.EventSecurityExpiring, diam.LayerSecurity, diam.OutcomeFailure, diam.ReasonCertificateExpired)
 			s.sealClose(true, true)
 			s.closeTransport(true)
 		} else {

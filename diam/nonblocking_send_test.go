@@ -17,14 +17,15 @@ import (
 // channel's purpose rather than source line numbers, which drift on edits.
 func TestNonblockingSendsHaveDocumentedReason(t *testing.T) {
 	allowed := map[string]string{
-		"server.go:c.idle":                  "Idle notification coalesces; the consumer reads the current activity state.",
-		"sm/disconnect.go:waiter":           "Accepted Disconnect is one-shot; a buffered writer error already completes the waiter.",
-		"sm/accepted_writer.go:waiter":      "The original DPR writer error wins; an existing buffered result already completes the one-shot waiter.",
-		"peer/session.go:s.ingress":         "Queue overflow is reported and the connection closes.",
-		"peer/session.go:s.writes":          "Queue overflow is returned to the writer for reporting and closure.",
-		"peer/manager.go:m.callbackQ":       "Dropped peer events are explicitly logged before returning.",
-		"peer/static_peer.go:a.removalWake": "Removal wake-ups coalesce because the actor rechecks pending requests and handlers.",
-		"peer/actor.go:a.stopSessionNotify": "Session-stop wake-up coalesces; targeted sessions are already appended under stopSessionMu.",
+		"internal/observe/dispatcher.go:d.queue": "Lifecycle events are best effort. Count drops and report them when delivery resumes.",
+		"server.go:c.idle":                       "Idle notification coalesces; the consumer reads the current activity state.",
+		"sm/disconnect.go:waiter":                "Accepted Disconnect is one-shot; a buffered writer error already completes the waiter.",
+		"sm/accepted_writer.go:waiter":           "The original DPR writer error wins; an existing buffered result already completes the one-shot waiter.",
+		"peer/session.go:s.ingress":              "Queue overflow is reported and the connection closes.",
+		"peer/session.go:s.writes":               "Queue overflow is returned to the writer for reporting and closure.",
+		"peer/manager.go:m.callbackQ":            "Dropped peer events are explicitly logged before returning.",
+		"peer/static_peer.go:a.removalWake":      "Removal wake-ups coalesce because the actor rechecks pending requests and handlers.",
+		"peer/actor.go:a.stopSessionNotify":      "Session-stop wake-up coalesces; targeted sessions are already appended under stopSessionMu.",
 	}
 	seen := make(map[string]bool)
 	files := token.NewFileSet()

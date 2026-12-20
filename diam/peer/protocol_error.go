@@ -17,7 +17,7 @@ func (m *Manager) ProtocolErrorEnabled() bool {
 func (m *Manager) HandleProtocolError(event diam.ProtocolErrorEvent) {
 	if callback := m.cfg.Settings.OnProtocolError; callback != nil {
 		logger := m.logger()
-		if event.Conn != nil {
+		if event.Conn != nil && m.cfg.LogMode == 0 {
 			logger = event.Conn.Logger()
 		}
 		observe.Call(logger, func() { callback(event) })

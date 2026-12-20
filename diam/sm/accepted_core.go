@@ -27,6 +27,7 @@ type contextCoreKey struct{ sm *StateMachine }
 // sockets, timers, native write tickets and callbacks never enter the core.
 // RFC 6733 §§5.3–5.6; RFC 3539 §3.4.1 and Appendix A.
 type acceptedHandshake struct {
+	exchange            protocol.ExchangeObservation
 	mu                  sync.Mutex
 	runningHandlers     atomic.Int64
 	core                *protocol.Core
@@ -201,6 +202,7 @@ func (sm *StateMachine) acceptedCoreWithAdmission(c diam.Conn, m *diam.Message, 
 	if loaded {
 		return actual.(*acceptedHandshake)
 	}
+	diam.ObserveCapabilities(c, diam.EventCapabilitiesStarted, diam.ReasonNone)
 	state.apply(protocol.Input{Kind: protocol.Start})
 	if done != nil {
 		go func() {
