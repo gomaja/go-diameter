@@ -64,7 +64,7 @@ func (i *Instrumentation) collect(ctx context.Context, o metric.Observer) error 
 	sources := maps.Clone(i.sources)
 	i.mu.Unlock()
 	s := snapshot{points: make(samples), totals: make(map[bucket]sample)}
-	for src := range sources {
+	for src, rt := range sources {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -73,7 +73,10 @@ func (i *Instrumentation) collect(ctx context.Context, o metric.Observer) error 
 			s.runtime(v.Stats())
 		case *diam.Server:
 			// Runtime connections and buffers include attached servers.
-			_, shared := sources[v.Runtime]
+			shared := false
+			if rt != nil {
+				_, shared = sources[rt]
+			}
 			s.server(v, shared)
 		case *peer.Manager:
 			s.manager(v)
@@ -96,6 +99,9 @@ func (m *lifecycleMetrics) merge(s *snapshot) {
 	for b, v := range s.totals {
 		p := m.counts[b]
 		if v.value > p.published {
+			if b.name == ObserverDroppedMetric {
+				m.tainted = true
+			}
 			m.totals.add(b.name, v.value-p.published, v.attrs)
 			p.published = v.value
 			m.counts[b] = p
@@ -115,6 +121,9 @@ func (m *lifecycleMetrics) merge(s *snapshot) {
 	}
 	m.active(s, ConnectionsActiveMetric, s.connections)
 	m.active(s, HandshakesActiveMetric, s.handshakes)
+	if s.hasActive && s.connections == 0 && s.handshakes == 0 {
+		m.tainted = false
+	}
 	if m.hasDTLS {
 		phase := PhaseKey.String("record")
 		s.gauge(DTLSRecordsBufferedMetric, m.dtlsRecords, phase)
@@ -218,8 +227,9 @@ func (m *lifecycleMetrics) activity(name string, delta int64, a ...attribute.Key
 	m.live[k] = sample{max(0, m.live[k].value+delta), attrs}
 }
 
-// Preserve the event breakdown only when it agrees with the authoritative
-// gauge. A dropped open or close must never leave a phantom connection.
+// Preserve the event breakdown only when no events were lost and it agrees
+// with the authoritative gauge. A dropped open or close must never leave a
+// stale breakdown.
 func (m *lifecycleMetrics) active(s *snapshot, name string, total int64) {
 	var observed int64
 	for key, v := range m.live {
@@ -227,13 +237,20 @@ func (m *lifecycleMetrics) active(s *snapshot, name string, total int64) {
 			observed += v.value
 		}
 	}
-	if s.hasActive && (observed != total || total == 0) {
+	if s.hasActive && (m.tainted || observed != total || total == 0) {
 		a := []attribute.KeyValue{TransportKey.String("unknown"), SecurityKindKey.String("unknown")}
 		if name == ConnectionsActiveMetric {
 			a = append(a, DirectionKey.String("unknown"))
 		}
 		s.gauge(name, total, a...)
-		if observed != total {
+		if total == 0 {
+			for key := range m.live {
+				if key.name == name {
+					delete(m.live, key)
+				}
+			}
+		}
+		if m.tainted || observed != total {
 			return
 		}
 	}

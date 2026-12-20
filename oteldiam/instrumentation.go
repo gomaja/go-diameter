@@ -24,7 +24,7 @@ type Instrumentation struct {
 	tracer       *Tracer
 	metrics      *lifecycleMetrics
 	mu           sync.Mutex
-	sources      map[any]struct{}
+	sources      map[any]*diam.Runtime
 	registration metric.Registration
 	closeOnce    sync.Once
 	closeErr     error
@@ -34,7 +34,7 @@ type Instrumentation struct {
 // collection callback. Without WithMeterProvider it only traces and logs.
 func NewInstrumentation(opts ...Option) (*Instrumentation, error) {
 	t, mp, err := newTracer(nil, opts...)
-	i := &Instrumentation{tracer: t, sources: make(map[any]struct{})}
+	i := &Instrumentation{tracer: t, sources: make(map[any]*diam.Runtime)}
 	if mp == nil {
 		return i, err
 	}
@@ -75,12 +75,13 @@ func (i *Instrumentation) ProtocolErrorObserver(next func(diam.ProtocolErrorEven
 	return i.tracer.ProtocolErrorObserver(next)
 }
 
-// RegisterServer adds s to this scope's statistics collection.
+// RegisterServer adds s to this scope's statistics collection. Callers must
+// attach s.Runtime (for example via peer.Manager.BindServer) before registering.
 func (i *Instrumentation) RegisterServer(s *diam.Server) error {
 	if s == nil {
 		return errors.New("oteldiam: nil server")
 	}
-	return i.register(s)
+	return i.register(s, s.Runtime)
 }
 
 // RegisterRuntime adds r to this scope's statistics collection.
@@ -93,7 +94,7 @@ func (i *Instrumentation) RegisterRuntime(r *diam.Runtime) error {
 		return diam.ErrRuntimeClosed
 	default:
 	}
-	return i.register(r)
+	return i.register(r, nil)
 }
 
 // RegisterManager adds m to this scope's statistics collection.
@@ -101,10 +102,10 @@ func (i *Instrumentation) RegisterManager(m *peer.Manager) error {
 	if m == nil {
 		return errors.New("oteldiam: nil manager")
 	}
-	return i.register(m)
+	return i.register(m, nil)
 }
 
-func (i *Instrumentation) register(source any) error {
+func (i *Instrumentation) register(source any, rt *diam.Runtime) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.sources == nil {
@@ -113,7 +114,7 @@ func (i *Instrumentation) register(source any) error {
 	if _, ok := i.sources[source]; ok {
 		return fmt.Errorf("oteldiam: %T already registered", source)
 	}
-	i.sources[source] = struct{}{}
+	i.sources[source] = rt
 	return nil
 }
 

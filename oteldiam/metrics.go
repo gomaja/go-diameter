@@ -63,7 +63,7 @@ type lifecycleMetrics struct {
 	totals, live           samples
 	counts                 map[bucket]progress
 	dtlsRecords, dtlsBytes int64
-	hasDTLS                bool
+	hasDTLS, tainted       bool
 }
 
 func newLifecycleMetrics(meter metric.Meter) (*lifecycleMetrics, []metric.Observable, error) {
@@ -219,6 +219,9 @@ func (m *lifecycleMetrics) observe(ctx context.Context, e diam.Event) {
 		op := strings.TrimPrefix(e.Kind.String(), "duplicate_")
 		m.event(DuplicateOperationsMetric, op, 1, OutcomeKey.String(op))
 	case diam.EventObserverDropped:
+		m.mu.Lock()
+		m.tainted = true
+		m.mu.Unlock()
 		m.event(ObserverDroppedMetric, e.Layer.String(), max(e.Current, 1), LayerKey.String(e.Layer.String()))
 	case diam.EventObserverFailed:
 		m.event(ObserverFailuresMetric, e.Layer.String(), max(e.Current, 1), LayerKey.String(e.Layer.String()))

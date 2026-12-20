@@ -710,3 +710,40 @@ func TestInstrumentationTraceOnly(t *testing.T) {
 	}
 	wantAttrs(t, span, SecurityKindKey.String("tls"), OutcomeKey.String("rejected"), attribute.String("error.type", "identity_mismatch"))
 }
+
+func TestInstrumentationTaintedActiveBreakdownFallsBackAfterDrop(t *testing.T) {
+	i, reader, _ := newScope(t)
+	srv := &diam.Server{}
+	mustOK(t, i.RegisterServer(srv))
+
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	c, err := srv.NewConn(a)
+	mustOK(t, err)
+	// Simulate an accepted TCP connection followed by an observer drop while
+	// authoritative Connections == 1.
+	i.Observer().Observe(diam.Event{Kind: diam.EventAccepted, Transport: diam.TCP, Direction: diam.DirectionInbound})
+	i.Observer().Observe(diam.Event{Kind: diam.EventObserverDropped, Layer: diam.LayerObservation, Current: 2})
+
+	ms := collectMetrics(t, reader)
+	g, ok := ms[ConnectionsActiveMetric].Data.(metricdata.Gauge[int64])
+	if !ok || len(g.DataPoints) != 1 {
+		t.Fatalf("expected single aggregate active series while tainted, got %+v", ms[ConnectionsActiveMetric])
+	}
+	checkPoint(t, ms, ConnectionsActiveMetric, 1, TransportKey.String("unknown"), DirectionKey.String("unknown"), SecurityKindKey.String("unknown"))
+
+	c.Close()
+	_ = b.Close()
+	waitFor(t, "connections zero", func() bool { return srv.Stats().Connections == 0 })
+	// Once authoritative total reaches 0, taint clears and subsequent clean events export breakdowns again.
+	ms = collectMetrics(t, reader)
+	checkPoint(t, ms, ConnectionsActiveMetric, 0, TransportKey.String("unknown"), DirectionKey.String("unknown"), SecurityKindKey.String("unknown"))
+	a2, b2 := net.Pipe()
+	defer func() { _ = a2.Close(); _ = b2.Close() }()
+	c2, err := srv.NewConn(a2)
+	mustOK(t, err)
+	defer c2.Close()
+	i.Observer().Observe(diam.Event{Kind: diam.EventDialCompleted, Transport: diam.TLSOverTCP, Direction: diam.DirectionOutbound, Outcome: diam.OutcomeSuccess, Security: diam.SecuritySummary{Kind: diam.SecurityTLS}})
+	ms = collectMetrics(t, reader)
+	checkPoint(t, ms, ConnectionsActiveMetric, 1, TransportKey.String("tls_tcp"), DirectionKey.String("outbound"), SecurityKindKey.String("tls"))
+}
