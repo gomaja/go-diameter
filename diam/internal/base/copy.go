@@ -5,7 +5,13 @@ import (
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/dict"
 )
+
+type copyContext struct {
+	snapshot *dict.Snapshot
+	appID    uint32
+}
 
 // CloneAVP copies an AVP and its data, including nested Grouped AVPs.
 // Typed nil pointers are preserved without panicking, and pointer cycles in
@@ -15,10 +21,10 @@ func CloneAVP(a *diam.AVP) *diam.AVP {
 	if a == nil {
 		return nil
 	}
-	return cloneAVP(a, make(map[*diam.AVP]bool), make(map[*diam.GroupedAVP]bool))
+	return copyContext{}.cloneAVP(a, make(map[*diam.AVP]bool), make(map[*diam.GroupedAVP]bool))
 }
 
-func cloneAVP(a *diam.AVP, visitingAVP map[*diam.AVP]bool, visitingGroup map[*diam.GroupedAVP]bool) *diam.AVP {
+func (c copyContext) cloneAVP(a *diam.AVP, visitingAVP map[*diam.AVP]bool, visitingGroup map[*diam.GroupedAVP]bool) *diam.AVP {
 	if a == nil || visitingAVP[a] {
 		return nil
 	}
@@ -49,21 +55,13 @@ func cloneAVP(a *diam.AVP, visitingAVP map[*diam.AVP]bool, visitingGroup map[*di
 		} else {
 			visitingAVP[a] = true
 			visitingGroup[data] = true
-			copied.Data = &diam.GroupedAVP{AVP: cloneAVPs(data.AVP, visitingAVP, visitingGroup)}
+			copied.Data = &diam.GroupedAVP{AVP: c.cloneAVPs(data.AVP, visitingAVP, visitingGroup)}
 			delete(visitingGroup, data)
 			delete(visitingAVP, a)
 		}
 		return &copied
 	}
-	// Built-in datatype decoders allocate their own data. Registered custom
-	// decoders receive a copied byte slice; unregistered types keep those bytes.
-	raw := append([]byte(nil), a.Data.Serialize()...)
-	data, err := datatype.Decode(a.Data.Type(), raw)
-	if err != nil {
-		copied.Data = datatype.Unknown(raw)
-		return &copied
-	}
-	copied.Data = data
+	copied.Data = a.CloneScalarData(c.snapshot, c.appID)
 	return &copied
 }
 
@@ -72,10 +70,10 @@ func CloneAVPs(avps []*diam.AVP) []*diam.AVP {
 	if avps == nil {
 		return nil
 	}
-	return cloneAVPs(avps, make(map[*diam.AVP]bool), make(map[*diam.GroupedAVP]bool))
+	return copyContext{}.cloneAVPs(avps, make(map[*diam.AVP]bool), make(map[*diam.GroupedAVP]bool))
 }
 
-func cloneAVPs(avps []*diam.AVP, visitingAVP map[*diam.AVP]bool, visitingGroup map[*diam.GroupedAVP]bool) []*diam.AVP {
+func (c copyContext) cloneAVPs(avps []*diam.AVP, visitingAVP map[*diam.AVP]bool, visitingGroup map[*diam.GroupedAVP]bool) []*diam.AVP {
 	if avps == nil {
 		return nil
 	}
@@ -85,7 +83,7 @@ func cloneAVPs(avps []*diam.AVP, visitingAVP map[*diam.AVP]bool, visitingGroup m
 			copied = append(copied, nil)
 			continue
 		}
-		if cloned := cloneAVP(a, visitingAVP, visitingGroup); cloned != nil {
+		if cloned := c.cloneAVP(a, visitingAVP, visitingGroup); cloned != nil {
 			copied = append(copied, cloned)
 		}
 	}
@@ -102,4 +100,13 @@ func CloneAddresses(addresses []datatype.Address) []datatype.Address {
 		cloned[i] = address.Clone()
 	}
 	return cloned
+}
+
+// CloneMessageAVPs copies a message tree using one dictionary revision.
+func CloneMessageAVPs(m *diam.Message) []*diam.AVP {
+	c := copyContext{snapshot: m.DictionarySnapshot()}
+	if m.Header != nil {
+		c.appID = m.Header.ApplicationID
+	}
+	return c.cloneAVPs(m.AVP, make(map[*diam.AVP]bool), make(map[*diam.GroupedAVP]bool))
 }

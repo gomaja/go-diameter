@@ -111,6 +111,9 @@ func (s *Snapshot) lookupAVP(appid, code, vendorID uint32) (*AVP, error) {
 		return a, nil
 	}
 	if a, ok := s.avpcode[codeIdx{0, code, vendorID}]; ok {
+		if a.fallback != nil {
+			return a.fallback, nil
+		}
 		return a, nil
 	}
 	return nil, ErrNotFound

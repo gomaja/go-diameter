@@ -219,11 +219,13 @@ func (m *Manager) cloneRequest(msg *diam.Message) (*diam.Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	snap := msg.DictionarySnapshot()
-	if msg.Dictionary() == m.dictionary() && m.dictSnapshot != nil {
-		snap = m.dictSnapshot
+	// Requests on the negotiated dictionary keep its generation across retries.
+	dictionary := msg.Dictionary()
+	snap := m.dictSnapshot
+	if dictionary != m.dictionary() || snap == nil {
+		snap = msg.DictionarySnapshot()
 	}
-	return diam.ReadMessageWithSnapshot(bytes.NewReader(wire), msg.Dictionary(), snap, diam.DecodeLimits{})
+	return diam.ReadMessageWithSnapshot(bytes.NewReader(wire), dictionary, snap, diam.DecodeLimits{})
 }
 
 func ensureOrigin(msg *diam.Message, code uint32, local datatype.DiameterIdentity, name string) error {

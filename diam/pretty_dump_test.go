@@ -135,7 +135,7 @@ func TestPrettyDumpAVP(t *testing.T) {
 			msg := NewMessage(CreditControl, RequestFlag, CHARGING_CONTROL_APP_ID, 0xa8cc407d, 0xa8c1b2b4, testDict)
 
 			var b bytes.Buffer
-			prettyDumpAVP(&b, msg, tc.avp, 0)
+			prettyDumpAVP(&b, msg.DictionarySnapshot(), msg.Header.ApplicationID, tc.avp, 0)
 
 			lines := strings.Split(b.String(), "\n")
 			for i, line := range lines {

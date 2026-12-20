@@ -66,7 +66,7 @@ func BenchmarkDecodeMixed(b *testing.B) {
 	n := len(decodeCases)
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for i := 0; b.Loop(); i++ {
 		tc := decodeCases[i%n]
 		if _, err := Decode(tc.typeID, tc.payload); err != nil {
 			b.Fatal(err)
@@ -82,22 +82,15 @@ func BenchmarkDecodeMixed(b *testing.B) {
 // intentional: calling Decode would bring in the actual decoder work and
 // drown out the signal.
 //
-// BenchmarkDispatchMap uses a locally-constructed map rather than the
-// exported Decoder map: Decoder is now extension-only and starts empty,
-// so looking up built-in TypeIDs in it would measure a miss path instead
-// of a real lookup. The local map is populated with every built-in
-// TypeID so it has the same cardinality as decoderArray, keeping the
-// comparison honest.
-
 // dispatchTypes is the rotating set of TypeIDs both Dispatch* benchmarks
 // look up, so only the table mechanism differs between them.
 var dispatchTypes = []TypeID{Unsigned32Type, Integer32Type, EnumeratedType, Float32Type}
 
-// dispatchMap mirrors decoderArray's contents in map form. Built at init
+// dispatchMap mirrors builtins.builtin's contents in map form. Built at init
 // time so the benchmark timer excludes the population cost.
 var dispatchMap = func() map[TypeID]DecoderFunc {
 	m := make(map[TypeID]DecoderFunc, maxTypeID)
-	for t, f := range decoderArray {
+	for t, f := range builtins.builtin {
 		if f != nil {
 			m[TypeID(t)] = f
 		}
@@ -109,11 +102,9 @@ func BenchmarkDispatchArray(b *testing.B) {
 	var sink DecoderFunc
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for i := 0; b.Loop(); i++ {
 		t := dispatchTypes[i&3]
-		if int(t) >= 0 && int(t) < len(decoderArray) {
-			sink = decoderArray[t]
-		}
+		sink, _ = BuiltinDecoders().Lookup(t)
 	}
 	_ = sink
 }
@@ -122,7 +113,7 @@ func BenchmarkDispatchMap(b *testing.B) {
 	var sink DecoderFunc
 	b.ReportAllocs()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for i := 0; b.Loop(); i++ {
 		t := dispatchTypes[i&3]
 		sink = dispatchMap[t]
 	}

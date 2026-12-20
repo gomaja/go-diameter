@@ -9,6 +9,8 @@ package dict
 import (
 	"fmt"
 	"slices"
+
+	"github.com/gomaja/go-diameter/diam/datatype"
 )
 
 // Snapshot is the state of a Parser at one point in time: its loaded
@@ -21,9 +23,11 @@ import (
 // A Snapshot is safe for concurrent use. The applications, commands, AVPs
 // and rules it returns are shared by every reader and must not be modified.
 type Snapshot struct {
-	files   []*File             // Loaded dictionaries, in load order
-	regs    []registration      // Registered AVPs, in registration order
-	parents map[uint32][]uint32 // Declared parent union, in load order
+	decoders  datatype.DecoderRegistry
+	overrides map[AVPKey]datatype.DecoderFunc
+	files     []*File             // Loaded dictionaries, in load order
+	regs      []registration      // Registered AVPs, in registration order
+	parents   map[uint32][]uint32 // Declared parent union, in load order
 
 	appcode map[uint32]*App       // Application index by code
 	apptype map[appIdTypeIdx]*App // Application index by code and type
@@ -61,30 +65,27 @@ func (s *Snapshot) MaxGroupedDepth() int {
 // with returns a Snapshot with files loaded and regs registered in addition
 // to s's, and s's policy. s is left unchanged.
 func (s *Snapshot) with(files []*File, regs []registration) (*Snapshot, error) {
-	next := &Snapshot{
-		files:           slices.Concat(s.files, files),
-		regs:            slices.Concat(s.regs, regs),
-		strict:          s.strict,
-		maxGroupedDepth: s.maxGroupedDepth,
-		version:         s.version + 1,
-	}
-	if err := next.build(nil); err != nil {
-		return nil, err
-	}
-	return next, nil
+	next := *s
+	next.files = slices.Concat(s.files, files)
+	next.regs = slices.Concat(s.regs, regs)
+	return next.rebuild()
 }
 
-// replace returns a Snapshot built solely from files plus s's programmatic
-// registrations and policy, discarding superseded XML sources.
-func (s *Snapshot) replace(files []*File) (*Snapshot, error) {
-	next := &Snapshot{
-		files:           slices.Clone(files),
-		regs:            slices.Clone(s.regs),
-		strict:          s.strict,
-		maxGroupedDepth: s.maxGroupedDepth,
-		version:         s.version + 1,
+// replace retains programmatic registrations and policy.
+func (s *Snapshot) replace(files []*File, r datatype.DecoderRegistry) (*Snapshot, error) {
+	if err := resolveFiles(files, r); err != nil {
+		return nil, err
 	}
-	if err := next.build(nil); err != nil {
+	next := *s
+	next.files = files
+	next.decoders = r
+	return next.rebuild()
+}
+
+// rebuild is called only on a private copy. build replaces every index.
+func (next *Snapshot) rebuild() (*Snapshot, error) {
+	next.version++
+	if err := next.build(); err != nil {
 		return nil, err
 	}
 	return next, nil
@@ -100,28 +101,20 @@ func (s *Snapshot) replace(files []*File) (*Snapshot, error) {
 // The index is rebuilt from the sources for every change rather than
 // patched, so an application always sees its nearest ancestor's current
 // definition whatever the order of the changes that produced it. The
-// indexes are sized after those of prev, the Snapshot being changed.
-func (s *Snapshot) build(prev *Snapshot) error {
-	var appCap, appTypeCap, cmdCap, avpCap int
-	if prev != nil {
-		appCap = len(prev.appcode)
-		appTypeCap = len(prev.apptype)
-		cmdCap = len(prev.command)
-		avpCap = len(prev.avpcode)
-	} else {
-		avpCap = len(s.regs)
-		for _, f := range s.files {
-			appCap += len(f.App)
-			appTypeCap += len(f.App)
-			for _, app := range f.App {
-				cmdCap += len(app.Command)
-				avpCap += len(app.AVP)
-			}
+// indexes are sized from the new sources, even when replacing a large profile.
+func (s *Snapshot) build() error {
+	var appCap, cmdCap int
+	avpCap := len(s.regs)
+	for _, f := range s.files {
+		appCap += len(f.App)
+		for _, app := range f.App {
+			cmdCap += len(app.Command)
+			avpCap += len(app.AVP)
 		}
 	}
 	s.parents = make(map[uint32][]uint32)
 	s.appcode = make(map[uint32]*App, appCap)
-	s.apptype = make(map[appIdTypeIdx]*App, appTypeCap)
+	s.apptype = make(map[appIdTypeIdx]*App, appCap)
 	s.command = make(map[commandIdx]*Command, cmdCap)
 	s.avpcode = make(map[codeIdx]*AVP, avpCap)
 	s.avpname = make(map[appNameIdx]*AVP, avpCap)
@@ -146,6 +139,9 @@ func (s *Snapshot) build(prev *Snapshot) error {
 			// Resolve replacements by wire identity before considering names.
 			// A load may rename an AVP and reuse its former name in either order.
 			for _, avp := range app.AVP {
+				if err := s.checkType(avp); err != nil {
+					return err
+				}
 				s.avpcode[codeIdx{app.ID, avp.Code, avp.VendorID}] = avp
 			}
 		}
@@ -165,6 +161,9 @@ func (s *Snapshot) build(prev *Snapshot) error {
 	}
 	// Registered and loaded definitions use the same indexes.
 	for _, r := range s.regs {
+		if err := s.checkType(r.avp); err != nil {
+			return err
+		}
 		code := codeIdx{r.app, r.avp.Code, r.avp.VendorID}
 		name := appNameIdx{r.app, r.avp.Name}
 		for _, have := range []*AVP{s.avpcode[code], s.avpname[name]} {
@@ -178,7 +177,10 @@ func (s *Snapshot) build(prev *Snapshot) error {
 	if err := s.mergeInheritedAVPs(); err != nil {
 		return err
 	}
-	return s.validateRules()
+	if err := s.validateRules(); err != nil {
+		return err
+	}
+	return s.compileDecoders()
 }
 
 // validateRules checks each application's final scope, including inherited

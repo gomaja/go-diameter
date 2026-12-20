@@ -290,7 +290,7 @@ func ReadMessageWithSnapshot(reader io.Reader, dictionary *dict.Parser, snapshot
 	buf := newReaderBuffer()
 	// Safe to pool: the built-in datatype decoders copy their bytes, and an
 	// AVP that fails to decode keeps a copy (fallbackData). A decoder
-	// registered with datatype.RegisterDecoder must copy as well.
+	// registered with the parser must copy as well.
 	defer putReaderBuffer(buf)
 	if snapshot == nil {
 		snapshot = decodingSnapshot(dictionary)
@@ -1082,6 +1082,7 @@ func (m *Message) Answer(resultCode uint32) *Message {
 		m.Header.EndToEndID,
 		m.Dictionary(),
 	)
+	nm.snapshot = m.DictionarySnapshot()
 	// RFC 6733 §3: an answer copies both identifiers from its request,
 	// including zero values. NewMessage generates IDs only for new messages.
 	nm.Header.HopByHopID = m.Header.HopByHopID
@@ -1100,7 +1101,7 @@ func (m *Message) Answer(resultCode uint32) *Message {
 	// order, including for errors. Nested Proxy-Info is not a proxy hop.
 	for _, a := range m.AVP {
 		if a != nil && a.Code == avp.ProxyInfo && a.VendorID == 0 {
-			copied := cloneEchoAVP(a, make(map[*AVP]*AVP))
+			copied := cloneEchoAVP(a, make(map[*AVP]*AVP), nm.snapshot, m.Header.ApplicationID)
 			nm.AddAVP(copied)
 			// The exemption covers the echo as copied: a caller that later
 			// changes it is sending its own AVP, which the sending rules check.
@@ -1113,7 +1114,6 @@ func (m *Message) Answer(resultCode uint32) *Message {
 		}
 	}
 	nm.stream = m.stream
-	nm.snapshot = m.snapshot
 	return nm
 }
 
@@ -1223,7 +1223,7 @@ func (m *Message) SetContext(ctx context.Context) {
 
 // cloneEchoAVP preserves peer data without sharing mutable payloads. Memoizing
 // pointers also preserves in-memory cycles for the serializer to reject.
-func cloneEchoAVP(a *AVP, copies map[*AVP]*AVP) *AVP {
+func cloneEchoAVP(a *AVP, copies map[*AVP]*AVP, snapshot *dict.Snapshot, appID uint32) *AVP {
 	if a == nil {
 		return nil
 	}
@@ -1243,7 +1243,7 @@ func cloneEchoAVP(a *AVP, copies map[*AVP]*AVP) *AVP {
 			group := &GroupedAVP{AVP: make([]*AVP, len(data.AVP))}
 			copied.Data = group
 			for i, child := range data.AVP {
-				group.AVP[i] = cloneEchoAVP(child, copies)
+				group.AVP[i] = cloneEchoAVP(child, copies, snapshot, appID)
 			}
 		}
 	case datatype.Address:
@@ -1254,13 +1254,7 @@ func cloneEchoAVP(a *AVP, copies map[*AVP]*AVP) *AVP {
 			copied.Data = &address
 		}
 	default:
-		raw := append([]byte(nil), data.Serialize()...)
-		value, err := datatype.Decode(data.Type(), raw)
-		if err != nil {
-			copied.Data = datatype.Unknown(raw)
-		} else {
-			copied.Data = value
-		}
+		copied.Data = a.CloneScalarData(snapshot, appID)
 	}
 	return &copied
 }

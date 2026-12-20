@@ -10,6 +10,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/peer"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
@@ -221,5 +222,33 @@ func TestPlainDialBaseHooksCannotBypassExpiry(t *testing.T) {
 	}
 	if calls.Load() != 0 {
 		t.Fatal("expired callback received connection")
+	}
+}
+
+type scopedDictionaryConn struct {
+	diam.Conn
+	parser *dict.Parser
+}
+
+func (c scopedDictionaryConn) Dictionary() *dict.Parser { return c.parser }
+
+func TestScopeWritePinsAdmissionDictionary(t *testing.T) {
+	t.Parallel()
+	p, err := dict.New(dict.Base())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &expiryConn{Conn: scopedDictionaryConn{parser: p}, snapshot: p.Snapshot(), application: 4, realm: "example.net."}
+	m := diam.NewRequest(7777, 4, p)
+	m.AddAVP(diam.NewAVP(avp.DestinationRealm, avp.Mbit, 0, datatype.DiameterIdentity("example.net")))
+	wire, err := m.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Replace(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.scopeWrite(wire); err != nil {
+		t.Fatal(err)
 	}
 }

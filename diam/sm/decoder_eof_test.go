@@ -35,10 +35,11 @@ func (h *eofErrorObserver) HandleMessageError(c diam.Conn, m *diam.Message, err 
 // An AVP decoder's EOF is a payload failure, not an orderly transport close.
 // RFC 6733 §§7.1.5, 7.2, 7.5 and Verified Erratum 4615 require the error answer.
 func TestDecoderEOFGetsMessageErrorAnswer(t *testing.T) {
+	t.Parallel()
 	testDict := newSMTestDictionary(creditcontrol.Dictionary())
 
-	original := datatype.Decoder[datatype.Unsigned32Type]
-	if err := datatype.RegisterDecoder(datatype.Unsigned32Type, func(b []byte) (datatype.Type, error) {
+	original, _ := testDict.Decoders().Lookup(datatype.Unsigned32Type)
+	if err := testDict.RegisterDecoder(datatype.Unsigned32Type, func(b []byte) (datatype.Type, error) {
 		if len(b) != 0 {
 			return original(b)
 		}
@@ -48,11 +49,6 @@ func TestDecoderEOFGetsMessageErrorAnswer(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := datatype.RegisterDecoder(datatype.Unsigned32Type, original); err != nil {
-			t.Error(err)
-		}
-	})
 	records := logtest.New()
 	settings := testMessageErrorSettings(testDict)
 	observer := &eofErrorObserver{inner: mustNewStateMachine(t, settings, testDict)}
@@ -71,7 +67,6 @@ func TestDecoderEOFGetsMessageErrorAnswer(t *testing.T) {
 		_ = c.Close()
 		serverConn.Close()
 		srv.Close()
-		// Join every decoder reader before the earlier cleanup restores its entry.
 		<-mustConnAs[interface{ DispatchDone() <-chan struct{} }](t, serverConn).DispatchDone()
 	})
 	if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {

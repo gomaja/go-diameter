@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/gomaja/go-diameter/diam/avp"
+	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/dict/creditcontrol"
 )
 
@@ -20,4 +23,20 @@ func BenchmarkReadMessageParallel(b *testing.B) {
 			reader.Reset(testMessage)
 		}
 	})
+}
+
+func BenchmarkReadMessageAVPOverride(b *testing.B) {
+	p := newTestDictionary(creditcontrol.Dictionary())
+	if err := p.RegisterAVPDecoder(dict.AVPKey{Code: avp.OriginHost}, datatype.DecodeDiameterIdentity); err != nil {
+		b.Fatal(err)
+	}
+	reader := bytes.NewReader(testMessage)
+	snapshot := p.Snapshot()
+	b.ReportAllocs()
+	for b.Loop() {
+		reader.Reset(testMessage)
+		if _, err := ReadMessageWithSnapshot(reader, p, snapshot, DecodeLimits{}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

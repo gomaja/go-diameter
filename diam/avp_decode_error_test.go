@@ -202,20 +202,14 @@ func requirePayloadMessageError(t *testing.T, m *Message, err error, result uint
 }
 
 func TestReadMessagePayloadDecoderCause(t *testing.T) {
-	testDict := newTestDictionary(dict.Base())
-
 	cause := &payloadDecoderError{}
 	for _, typeID := range []datatype.TypeID{datatype.Unsigned32Type, datatype.OctetStringType} {
 		t.Run(fmt.Sprint(typeID), func(t *testing.T) {
-			original := datatype.Decoder[typeID]
-			if err := datatype.RegisterDecoder(typeID, func([]byte) (datatype.Type, error) { return nil, cause }); err != nil {
+			t.Parallel()
+			testDict := newTestDictionary(dict.Base())
+			if err := testDict.RegisterDecoder(typeID, func([]byte) (datatype.Type, error) { return nil, cause }); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() {
-				if err := datatype.RegisterDecoder(typeID, original); err != nil {
-					t.Error(err)
-				}
-			})
 			code := uint32(avp.InbandSecurityID)
 			if typeID == datatype.OctetStringType {
 				code = avp.ProxyState

@@ -8,8 +8,10 @@
 #
 #   scripts/check.sh            every check
 #   scripts/check.sh vet lint   the named checks
+#   scripts/check.sh modules    nested modules against local and published root
+#                               (uses installed Go unless GO_STABLE is set)
 #
-# Checks, in order: format test race vet lint vuln windows secrets codeql.
+# Checks, in order: format test modules race vet lint vuln windows secrets codeql.
 #
 # Requirements:
 #   - Linux with the sctp kernel module loaded. The tests, which open SCTP
@@ -29,7 +31,7 @@
 #   SKIP                     comma-separated checks to skip; they are reported
 set -uo pipefail
 
-checks=(format test race vet lint vuln windows secrets codeql)
+checks=(format test modules race vet lint vuln windows secrets codeql)
 
 # Pinned tools. go run builds each with the stable toolchain, so the
 # analysers read whatever that toolchain compiles; a binary built with an
@@ -56,7 +58,11 @@ for c in "${selected[@]}"; do
 	fi
 done
 
-if [ -z "${GO_STABLE:-}" ] || [ -z "${GO_OLDSTABLE:-}" ]; then
+if [[ ${selected[*]} == modules ]]; then
+	# A standalone compatibility check needs only one toolchain.
+	GO_STABLE=${GO_STABLE:-$(go env GOVERSION)}
+	GO_OLDSTABLE=$GO_STABLE
+elif [ -z "${GO_STABLE:-}" ] || [ -z "${GO_OLDSTABLE:-}" ]; then
 	# go.dev lists the supported releases, newest first, once per file.
 	mapfile -t releases < <(curl -fsSL 'https://go.dev/dl/?mode=json' |
 		grep -oE '"version": *"go[0-9.]+"' | grep -oE 'go[0-9.]+' | awk '!seen[$0]++')
@@ -86,22 +92,25 @@ sctp_loaded() {
 	return 1
 }
 
-# in_container runs a command in each module of the repository, in a
-# container of the official golang image for Go version $1. Containers share
-# the host kernel, and so its sctp module, but get their own network
-# namespace. They run as the invoking user and reuse the host's module and
-# build caches, so nothing they write is owned by root.
-in_container() {
-	local version=${1#go} m
-	shift
+# Each module gets its own network namespace and shares the host's caches.
+# Run as the invoking user so the container never leaves root-owned files.
+module_container() {
+	local version=${1#go} m=$2
+	shift 2
 	need docker "install Docker" || return 1
+	docker run --rm --user "$(id -u):$(id -g)" \
+		-e HOME=/tmp -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
+		-e GOCACHE=/gocache -e GOMODCACHE=/gomodcache \
+		-v "$root:/src" -w "/src/$m" \
+		-v "$(go env GOCACHE):/gocache" -v "$(go env GOMODCACHE):/gomodcache" \
+		"golang:$version-bookworm" "$@"
+}
+
+in_container() {
+	local version=$1 m
+	shift
 	for m in "${modules[@]}"; do
-		docker run --rm --user "$(id -u):$(id -g)" \
-			-e HOME=/tmp -e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
-			-e GOCACHE=/gocache -e GOMODCACHE=/gomodcache \
-			-v "$root:/src" -w "/src/$m" \
-			-v "$(go env GOCACHE):/gocache" -v "$(go env GOMODCACHE):/gomodcache" \
-			"golang:$version-bookworm" "$@" || return 1
+		module_container "$version" "$m" "$@" || return 1
 	done
 }
 
@@ -158,6 +167,38 @@ check_test() {
 		echo "== $v"
 		in_container "$v" go test ./... -count=1 -timeout 900s || return 1
 	done
+}
+
+# Use an alternate modfile so the pin check never edits the checkout. The
+# replacement normally suppresses the root checksum, so fetch it separately.
+check_module_modes() (
+	export GOWORK=off
+	local m=$1 temp=$2 dep=github.com/gomaja/go-diameter status=0
+	local mod="$temp/$m.mod"
+	echo "== $m (workspace)"
+	go build -mod=readonly ./... && go test -mod=readonly ./... || status=1
+
+	echo "== $m (declared pin)"
+	cp go.mod "$mod" && cp go.sum "$temp/$m.sum" || return 1
+	go mod edit -dropreplace="$dep" "$mod" || return 1
+	go mod download -modfile="$mod" "$dep" || return 1
+	go build -modfile="$mod" -mod=readonly ./... &&
+		go test -modfile="$mod" -mod=readonly ./... || status=1
+	return "$status"
+)
+
+check_modules() {
+	local m status=0
+	for m in "${modules[@]:1}"; do
+		# dnsdiam includes Linux-only SCTP integration tests.
+		if [[ $OSTYPE == linux* ]]; then
+			module_container "$GO_STABLE" "$m" bash -c \
+				"$(declare -f check_module_modes); check_module_modes \"\$1\" /tmp" bash "$m" || status=1
+		else
+			(cd "$m" && check_module_modes "$m" "$work") || status=1
+		fi
+	done
+	return "$status"
 }
 
 check_race() {
@@ -272,7 +313,11 @@ for c in "${selected[@]}"; do
 done
 
 echo
-echo "Go $GO_STABLE and $GO_OLDSTABLE"
+if [[ $GO_STABLE == "$GO_OLDSTABLE" ]]; then
+	echo "Go $GO_STABLE"
+else
+	echo "Go $GO_STABLE and $GO_OLDSTABLE"
+fi
 printf '%s\n' "${summary[@]}"
 if [ "$failed" -ne 0 ]; then
 	exit 1

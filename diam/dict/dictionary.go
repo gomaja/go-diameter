@@ -145,8 +145,13 @@ func New(dictionaries ...Dictionary) (*Parser, error) {
 		files = append(files, file)
 	}
 	p := new(Parser)
-	if err := p.add(files...); err != nil {
+	if len(files) == 0 {
+		return p, nil
+	}
+	snapshot, err := emptySnapshot.with(files, nil)
+	if err != nil {
 		return nil, fmt.Errorf("dict: selected dictionaries: %w", err)
 	}
+	p.cur.Store(snapshot)
 	return p, nil
 }

@@ -175,7 +175,7 @@ func TestPrettyDumpUnexpectedData(t *testing.T) {
 
 	addr := datatype.AddressFromIP(netip.MustParseAddr("192.0.2.1"))
 	data := []datatype.Type{&addr, (*datatype.Address)(nil), (*GroupedAVP)(nil), nil}
-	for _, typ := range datatype.Available {
+	for _, typ := range testDict.Decoders().TypeNames() {
 		data = append(data, unexpectedDumpData{typ: typ})
 	}
 	data = append(data, unexpectedDumpData{typ: GroupedAVPType})
