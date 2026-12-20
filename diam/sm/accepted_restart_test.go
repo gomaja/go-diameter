@@ -838,7 +838,9 @@ func TestAcceptedDPRAdmissionPrecedesCERRenewal(t *testing.T) {
 		_ = transport.Close()
 		_ = peer.Close()
 		_ = server.Close()
-		<-serveDone
+		if err := <-serveDone; err != nil && err != diam.ErrServerClosed {
+			t.Logf("Serve returned %v", err)
+		}
 	}()
 	transport.message(t, acceptedRestartCER(t, "first.example", 1001, 111))
 	acceptedRestartCEA(t, peer, diam.Success)

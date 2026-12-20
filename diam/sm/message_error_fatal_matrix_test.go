@@ -128,7 +128,10 @@ func observeErrorDisposition(t *testing.T, admission, stage, shape, description 
 		c.Close()
 		if disconnectDone != nil {
 			select {
-			case <-disconnectDone:
+			case err := <-disconnectDone:
+				if err != nil {
+					t.Logf("disconnect returned %v", err)
+				}
 			case <-time.After(time.Second):
 				t.Error("disconnect did not finish")
 			}

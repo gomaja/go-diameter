@@ -213,7 +213,9 @@ func TestLateNonCEAAfterHandshakeTimeout(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Error("late non-CEA blocked reader")
-		<-activity.state().handshake
+		if err := <-activity.state().handshake; err != nil {
+			t.Logf("handshake returned %v", err)
+		}
 		<-done
 	}
 }

@@ -80,7 +80,7 @@ func completionHeldGatePeer(t *testing.T) (*Manager, net.Conn, *fakeClock, *comp
 	t.Cleanup(func() { _ = c.Close() })
 	write(t, c, correlationCEA(t, read(t, c), "known.example.net"))
 	awaitState(t, m, IOpen)
-	clock.waitTimers(t, 2)
+	awaitEligible(t, m, true)
 	gate := <-ready
 	t.Cleanup(gate.unblock)
 	return m, c, clock, gate, events

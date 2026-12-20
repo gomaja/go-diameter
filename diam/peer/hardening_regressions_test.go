@@ -2384,7 +2384,10 @@ func TestNativeWriteGateContentionFailoverKeepsTClearAndPreventsDuplicate(t *tes
 			// written as a duplicate on A because CancelIfUnsent cancelled it.
 			release()
 			select {
-			case <-holderDone:
+			case err := <-holderDone:
+				if err != nil {
+					t.Logf("holder write returned %v", err)
+				}
 			case <-time.After(time.Second):
 				t.Fatal("holder write did not complete after releasing gate")
 			}
@@ -2784,7 +2787,6 @@ func TestManagerCloseDeadlineNotBlockedBySlowLogger(t *testing.T) {
 	}
 	var releaseLogOnce sync.Once
 	releaseLog := func() { releaseLogOnce.Do(func() { close(logHandler.gate) }) }
-	defer releaseLog()
 
 	m, err := New(Config{
 		Logger:   slog.New(logHandler),
@@ -2801,16 +2803,6 @@ func TestManagerCloseDeadlineNotBlockedBySlowLogger(t *testing.T) {
 		}
 	}
 
-	handlerEntered := make(chan struct{})
-	handlerRelease := make(chan struct{})
-	var releaseHandlerOnce sync.Once
-	releaseHandler := func() { releaseHandlerOnce.Do(func() { close(handlerRelease) }) }
-	defer releaseHandler()
-	m.HandleIdx(diam.CommandIndex{AppID: 4, Code: diam.ReAuth, Request: true}, diam.HandlerFunc(func(diam.Conn, *diam.Message) {
-		close(handlerEntered)
-		<-handlerRelease
-	}))
-
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -2822,7 +2814,18 @@ func TestManagerCloseDeadlineNotBlockedBySlowLogger(t *testing.T) {
 	go func() { _ = srv.Serve(l) }()
 	defer func() { _ = srv.Shutdown(context.Background()) }()
 
-	openPeer := func(host string) net.Conn {
+	handlerEntered := make(chan struct{})
+	handlerRelease := make(chan struct{})
+	var releaseHandlerOnce sync.Once
+	releaseHandler := func() { releaseHandlerOnce.Do(func() { close(handlerRelease) }) }
+	defer releaseHandler()
+	defer releaseLog()
+	m.HandleIdx(diam.CommandIndex{AppID: 4, Code: diam.ReAuth, Request: true}, diam.HandlerFunc(func(diam.Conn, *diam.Message) {
+		close(handlerEntered)
+		<-handlerRelease
+	}))
+
+	openPeer := func(host string) (net.Conn, *session) {
 		c, err := net.Dial("tcp", l.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -2837,22 +2840,30 @@ func TestManagerCloseDeadlineNotBlockedBySlowLogger(t *testing.T) {
 		if code(t, read(t, c)) != diam.Success {
 			t.Fatalf("CEA failed for %s", host)
 		}
-		return c
+		waitUntil := time.Now().Add(2 * time.Second)
+		for {
+			m.mu.RLock()
+			s := m.peers[host].activeSession.Load()
+			m.mu.RUnlock()
+			if s != nil {
+				return c, s
+			}
+			if time.Now().After(waitUntil) {
+				t.Fatalf("peer %s activeSession was not published", host)
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 
-	c1 := openPeer("peer1.example.net")
+	c1, s1 := openPeer("peer1.example.net")
 	defer func() { _ = c1.Close() }()
-	c2 := openPeer("peer2.example.net")
+	c2, s2 := openPeer("peer2.example.net")
 	defer func() { _ = c2.Close() }()
 
 	// Occupy peer1's single handler slot and queue a second request.
 	write(t, c1, handlerApplicationRequest(t))
 	<-handlerEntered
 	write(t, c1, handlerApplicationRequest(t))
-	m.mu.RLock()
-	s1 := m.peers["peer1.example.net"].activeSession.Load()
-	s2 := m.peers["peer2.example.net"].activeSession.Load()
-	m.mu.RUnlock()
 	deadline := time.Now().Add(time.Second)
 	for {
 		exec := s1.appExecutor()

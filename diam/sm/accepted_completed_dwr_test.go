@@ -113,7 +113,13 @@ func TestAcceptedCompletedDWRNativeGate(t *testing.T) {
 	}}
 	serving := make(chan error, 1)
 	go func() { serving <- server.Serve(completedDWRGateListener{ln, entered, release}) }()
-	defer func() { unblock(); _ = server.Close(); <-serving }()
+	defer func() {
+		unblock()
+		_ = server.Close()
+		if err := <-serving; err != nil && err != diam.ErrServerClosed {
+			t.Logf("Serve returned %v", err)
+		}
+	}()
 	peer, e := net.Dial("tcp", ln.Addr().String())
 	if e != nil {
 		t.Fatal(e)

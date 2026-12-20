@@ -48,7 +48,10 @@ func TestBaseValidationPermanentErrorContract(t *testing.T) {
 						}
 						if done != nil {
 							select {
-							case <-done:
+							case err := <-done:
+								if err != nil {
+									t.Logf("disconnect returned %v", err)
+								}
 							case <-time.After(time.Second):
 								t.Fatal("E-bit permanent-error DPA did not complete disconnect")
 							}
@@ -157,7 +160,10 @@ func TestBaseValidationValuesAnswerContract(t *testing.T) {
 							valid.Header.HopByHopID, valid.Header.EndToEndID = answer.Header.HopByHopID, answer.Header.EndToEndID
 							contractWrite(t, h.conn, valid)
 							select {
-							case <-done:
+							case err := <-done:
+								if err != nil {
+									t.Logf("disconnect returned %v", err)
+								}
 							case <-time.After(time.Second):
 								t.Fatal("valid replacement DPA did not complete disconnect")
 							}

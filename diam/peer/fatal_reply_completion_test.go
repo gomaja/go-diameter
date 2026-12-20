@@ -241,8 +241,8 @@ func TestFatalReplyFailurePreservesBlockedQueuedObserver(t *testing.T) {
 			t.Fatal("failure overtook Queued observer")
 		}
 		select {
-		case <-returned:
-			t.Fatal("handler bypassed Queued observer")
+		case err := <-returned:
+			t.Fatalf("handler bypassed Queued observer: %v", err)
 		default:
 		}
 		unblock()

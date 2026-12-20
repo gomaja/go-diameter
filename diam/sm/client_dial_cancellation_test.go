@@ -161,8 +161,7 @@ func TestClientTLSWriteTimeoutBeforeCER(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		closeDialTest(t, peer)
-		<-done
-		t.Fatal("TLS ClientHello write ignored Client.WriteTimeout before CER")
+		t.Fatalf("TLS ClientHello write ignored Client.WriteTimeout before CER: %v", <-done)
 	}
 }
 
@@ -192,8 +191,7 @@ func TestClientTLSAddressErrorBeforeHandshake(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		closeDialTest(t, peer)
-		<-done
-		t.Fatal("TLS handshake blocked before invalid LocalAddr could be reported")
+		t.Fatalf("TLS handshake blocked before invalid LocalAddr could be reported: %v", <-done)
 	}
 }
 

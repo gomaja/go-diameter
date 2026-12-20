@@ -104,21 +104,19 @@ func benchmarkInboundMessages(b *testing.B, side, exchange string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	var responderDone chan error
 	if exchange == "CorrelatedApplicationAnswer" {
-		responderDone = make(chan error, 1)
+		responderDone := make(chan struct{})
 		go func() {
+			defer close(responderDone)
 			for {
 				incoming, err := diam.ReadMessage(remote, dictionary)
 				if err != nil {
-					responderDone <- err
 					return
 				}
 				answer := incoming.Answer(diam.Success)
 				answer.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String("benchmark;1")))
 				addMessageCostIdentity(answer, "peer.example")
 				if _, err := answer.WriteTo(remote); err != nil {
-					responderDone <- err
 					return
 				}
 			}

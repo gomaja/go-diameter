@@ -586,7 +586,10 @@ func TestBaseValidationErrorDPAContract(t *testing.T) {
 				t.Fatalf("valid E-bit DPA was not consumed as rejection: %+v", e)
 			}
 			select {
-			case <-done:
+			case err := <-done:
+				if err != nil {
+					t.Logf("disconnect returned %v", err)
+				}
 			case <-time.After(time.Second):
 				t.Fatal("valid E-bit DPA did not complete disconnect")
 			}
@@ -739,7 +742,10 @@ func TestBaseValidationAnswerContract(t *testing.T) {
 							valid.Header.HopByHopID, valid.Header.EndToEndID = m.Header.HopByHopID, m.Header.EndToEndID
 							contractWrite(t, h.conn, valid)
 							select {
-							case <-done:
+							case err := <-done:
+								if err != nil {
+									t.Logf("disconnect returned %v", err)
+								}
 							case <-time.After(time.Second):
 								t.Fatal("valid DPA did not finish disconnect")
 							}
@@ -818,7 +824,10 @@ func TestBaseValidationErrorBitContract(t *testing.T) {
 						valid.Header.HopByHopID, valid.Header.EndToEndID = request.Header.HopByHopID, request.Header.EndToEndID
 						contractWrite(t, h.conn, valid)
 						select {
-						case <-disconnected:
+						case err := <-disconnected:
+							if err != nil {
+								t.Logf("disconnect returned %v", err)
+							}
 						case <-time.After(time.Second):
 							t.Fatal("ineligible answer consumed pending disconnect")
 						}

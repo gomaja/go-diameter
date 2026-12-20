@@ -91,8 +91,8 @@ func TestServerShutdownDrainsInFlightHandler(t *testing.T) {
 		t.Fatal("new connection accepted during shutdown")
 	}
 	select {
-	case <-done:
-		t.Fatal("Shutdown returned while handler was active")
+	case err := <-done:
+		t.Fatalf("Shutdown returned while handler was active: %v", err)
 	case <-time.After(30 * time.Millisecond):
 	}
 	close(release)
@@ -234,8 +234,8 @@ func TestServerShutdownWaitsForActionAfterPeerClose(t *testing.T) {
 	}
 	client.Close()
 	select {
-	case <-done:
-		t.Fatal("Shutdown returned before action completed")
+	case err := <-done:
+		t.Fatalf("Shutdown returned before action completed: %v", err)
 	case <-time.After(30 * time.Millisecond):
 	}
 	close(release)
