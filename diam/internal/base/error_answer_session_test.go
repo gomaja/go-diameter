@@ -1,6 +1,7 @@
 package base_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/gomaja/go-diameter/diam/dict/swx"
@@ -114,5 +115,37 @@ func TestErrorAnswerKeepsRequestVSAIVendor(t *testing.T) {
 		if len(vendors) != 1 || vendors[0].Data != datatype.Unsigned32(424242) {
 			t.Fatalf("app %d: request vendor replaced: %v", tc.app, vendors)
 		}
+	}
+}
+
+type limitedAnswerConn struct {
+	diam.Conn
+	maximum int
+}
+
+func (c limitedAnswerConn) MaxMessageSize() int { return c.maximum }
+
+func TestFitErrorAnswerOptionalEvidence(t *testing.T) {
+	r := diam.NewRequest(diam.DeviceWatchdog, 0, nil)
+	r.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String("client.example;synthetic")))
+	failed := diam.NewAVP(avp.UserName, 0, 0, datatype.UTF8String(make([]byte, 16384)))
+	a, err := base.BuildErrorAnswer(r, fixtureSettings(), diam.TooBusy, []*diam.AVP{failed}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := a.Len()
+	c := limitedAnswerConn{maximum: 16384}
+	trimmed := base.FitErrorAnswer(c, a)
+	if trimmed.Len() > c.maximum || a.Len() != size || len(trimmed.FindAVPsWithPath(diam.AVPRef{Code: avp.SessionID})) != 1 {
+		t.Fatalf("trimmed=%d original=%d", trimmed.Len(), a.Len())
+	}
+	c.maximum = trimmed.Len() - 4
+	smaller := base.FitErrorAnswer(c, a)
+	if smaller.Len() > c.maximum || len(smaller.FindAVPsWithPath(diam.AVPRef{Code: avp.SessionID})) != 0 {
+		t.Fatal("optional Session-Id retained")
+	}
+	c.maximum = diam.HeaderLength
+	if _, err := base.FitErrorAnswer(c, a).WriteTo(c); !errors.Is(err, diam.ErrMessageTooLarge) {
+		t.Fatal(err)
 	}
 }

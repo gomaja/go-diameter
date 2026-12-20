@@ -102,7 +102,7 @@ func (srv *Server) ListenAndServeEndpoint(ctx context.Context, ep Endpoint) (err
 		if listenErr != nil {
 			return listenErr
 		}
-		l = sctpListener{raw}
+		l = sctpListener{Listener: raw}
 	} else {
 		var lc net.ListenConfig
 		l, err = lc.Listen(ctx, ep.network(), ep.target())
@@ -203,9 +203,12 @@ func (srv *Server) prepareConn(original net.Conn, policy *Endpoint, role Role) (
 				return fail(err)
 			}
 		}
-		limits := srv.DecodeLimits
-		if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
-			adapter.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
+		cfg := srv.SCTPConfig
+		if ep.Valid() {
+			cfg = ep.options.Config
+		}
+		if cfg != nil {
+			adapter.allowZero = cfg.AllowUnspecifiedPPID
 		}
 	}
 	c := srv.newConn(rw)
@@ -215,7 +218,9 @@ func (srv *Server) prepareConn(original net.Conn, policy *Endpoint, role Role) (
 		p.original = rw
 	}
 	p.kind = TCP
-	if isSCTP {
+	if _, native := rw.(messageConn); native && kindOf(rw).IsSCTP() {
+		p.kind = kindOf(rw)
+	} else if isSCTP {
 		p.kind = SCTP
 	}
 	if _, ok := rw.(*tls.Conn); ok {

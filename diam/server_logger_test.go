@@ -298,16 +298,12 @@ type fakeMultistreamConn struct {
 	onError  MutistreamConnErrorHandler
 }
 
-func (c *fakeMultistreamConn) Close() error                          { _ = c.Conn.Close(); return c.closeErr }
-func (c *fakeMultistreamConn) ReadAny([]byte) (int, uint, error)     { return 0, 0, io.EOF }
-func (c *fakeMultistreamConn) ReadStream([]byte, uint) (int, error)  { return 0, io.EOF }
-func (c *fakeMultistreamConn) CurrentStream() uint                   { return 0 }
-func (c *fakeMultistreamConn) ResetCurrentStream()                   {}
-func (c *fakeMultistreamConn) SetCurrentStream(uint) uint            { return 0 }
+func (c *fakeMultistreamConn) Close() error                         { _ = c.Conn.Close(); return c.closeErr }
+func (c *fakeMultistreamConn) ReadAny([]byte) (int, uint, error)    { return 0, 0, io.EOF }
+func (c *fakeMultistreamConn) ReadStream([]byte, uint) (int, error) { return 0, io.EOF }
+
 func (c *fakeMultistreamConn) WriteStream([]byte, uint) (int, error) { return 0, io.EOF }
-func (c *fakeMultistreamConn) CurrentWriterStream() uint             { return 0 }
-func (c *fakeMultistreamConn) ResetWriterStream()                    {}
-func (c *fakeMultistreamConn) SetWriterStream(uint) uint             { return 0 }
+
 func (c *fakeMultistreamConn) ReadAtLeast([]byte, int, uint) (int, uint, error) {
 	return 0, 0, io.EOF
 }

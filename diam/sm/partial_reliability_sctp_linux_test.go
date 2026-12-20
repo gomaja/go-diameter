@@ -31,7 +31,7 @@ func TestClientSCTPPartialReliability(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				listener, err := (&sctp.Config{PartialReliability: &peerOffer}).Listen("sctp", address)
+				listener, err := (&sctp.Config{DefaultSndInfo: &sctp.SndInfo{PPID: diam.DiameterSCTPPPID}, PartialReliability: &peerOffer}).Listen("sctp", address)
 				if err != nil {
 					t.Fatal(err)
 				}

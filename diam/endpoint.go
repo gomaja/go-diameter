@@ -69,7 +69,7 @@ func (t Transport) PPID() uint32 {
 	case SCTP:
 		return DiameterPPID
 	case DTLSOverSCTP:
-		return 47
+		return DiameterDTLSSCTPPPID
 	}
 	return 0
 }

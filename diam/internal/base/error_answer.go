@@ -245,3 +245,37 @@ func findTopLevelAVP(m *diam.Message, code uint32) *diam.AVP {
 	}
 	return nil
 }
+
+// FitErrorAnswer trims optional diagnostics only on locally generated errors.
+// Preserve mandatory command fields and the entire Proxy-Info path (RFC 6733
+// §§6.2, 7.2, 7.5). Never edit a message already visible to observers.
+func FitErrorAnswer(c diam.Conn, m *diam.Message) *diam.Message {
+	maximum := diam.MaxMessageSize(c)
+	if maximum == 0 || m.Header.CommandFlags&diam.RequestFlag != 0 || m.Len() <= maximum {
+		return m
+	}
+	result := findTopLevelAVP(m, avp.ResultCode)
+	if result == nil {
+		return m
+	}
+	code, ok := result.Data.(datatype.Unsigned32)
+	if !ok || code < 3000 {
+		return m
+	}
+	candidate := *m
+	header := *m.Header
+	candidate.Header = &header
+	candidate.AVP = append([]*diam.AVP(nil), m.AVP...)
+	for _, id := range []uint32{avp.FailedAVP, avp.SessionID} {
+		if candidate.DeleteAVP(id, 0) == 0 || candidate.Len() > maximum {
+			continue
+		}
+		if _, err := candidate.DictionarySnapshot().FindCommand(header.ApplicationID, header.CommandCode); err == nil {
+			if candidate.ValidateErrorAnswer(validation.WithoutSessionID()) != nil {
+				return m
+			}
+		}
+		return &candidate
+	}
+	return m
+}

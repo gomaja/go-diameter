@@ -28,7 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
+
 	"net"
 	"runtime"
 	"slices"
@@ -653,8 +653,8 @@ func (m *Manager) validatePeerOverrides(cfg PeerConfig) (PeerConfig, error) {
 				return PeerConfig{}, fmt.Errorf("peer: Watchdog.Interval %s below RFC 3539 §3.4.1 minimum %s", wd.Interval, floor)
 			}
 		}
-		if wd.Stream > math.MaxUint16 {
-			return PeerConfig{}, fmt.Errorf("peer: Watchdog.Stream %d exceeds uint16 range: %w", wd.Stream, diam.ErrInvalidStream)
+		if err := diam.ValidateStream(nil, wd.Stream); err != nil {
+			return PeerConfig{}, err
 		}
 		cfg.Watchdog = &wd
 	}

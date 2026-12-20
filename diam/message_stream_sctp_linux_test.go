@@ -25,8 +25,8 @@ func TestMessageStreamSCTP(t *testing.T) {
 		{"one", 1, false, 3, 7},
 		{"two", 2, false, 3, 7},
 		{"opaque", -1, false, 3, 7},
-		{"reset-read", 0, true, 3, 3},
-		{"reset-default", 0, true, InvalidStreamID, 0},
+
+		{"default", 0, true, InvalidStreamID, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l, err := MultistreamListen("sctp", "127.0.0.1:0")
@@ -64,7 +64,7 @@ func TestMessageStreamSCTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			transport := client.(*SCTPConn)
-			transport.SetCurrentStream(tc.read)
+
 			response := (&Server{}).newConn(transport).writer
 			var c Conn = response
 			for range tc.depth {
@@ -84,8 +84,7 @@ func TestMessageStreamSCTP(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.reset {
-				response.SetWriterStream(7)
-				response.ResetWriterStream()
+
 				_, err = response.Write(payload)
 			} else {
 				_, err = m.WriteToStream(c, 7)

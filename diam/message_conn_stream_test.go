@@ -25,9 +25,6 @@ func (w *streamTestWriter) WriteStream(p []byte, stream uint) (int, error) {
 	}
 	return w.Buffer.Write(p)
 }
-func (*streamTestWriter) CurrentWriterStream() uint { return 0 }
-func (*streamTestWriter) ResetWriterStream()        {}
-func (*streamTestWriter) SetWriterStream(uint) uint { return 0 }
 
 type streamTestConn struct {
 	Conn
@@ -95,26 +92,6 @@ func TestMessageStreamThroughConnWrappers(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestResponseResetWriterStream(t *testing.T) {
-	// Exercise SCTP's real bookkeeping without allocating an association.
-	transport := &SCTPConn{currStream: 3, writerStream: InvalidStreamID}
-	response := (&Server{}).newConn(transport).writer
-	if old := response.SetWriterStream(7); old != InvalidStreamID {
-		t.Fatalf("old stream = %d", old)
-	}
-	response.ResetWriterStream()
-	if got := response.CurrentWriterStream(); got != InvalidStreamID {
-		t.Fatalf("writer stream = %d, want InvalidStreamID", got)
-	}
-	if got := transport.CurrentStream(); got != 3 {
-		t.Fatalf("reset changed read stream to %d", got)
-	}
-	response.ResetWriterStream()
-	if got := response.CurrentWriterStream(); got != InvalidStreamID {
-		t.Fatalf("second reset = %d", got)
 	}
 }
 

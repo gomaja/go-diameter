@@ -537,10 +537,8 @@ func TestRetirementFailureNeverCreatesGeneration(t *testing.T) {
 
 type fencedMultistream struct {
 	net.Conn
-	writerStream atomic.Uint64
-	setters      atomic.Int32
-	entered      chan struct{}
-	once         sync.Once
+	entered chan struct{}
+	once    sync.Once
 }
 
 func (c *fencedMultistream) Write(b []byte) (int, error) {
@@ -559,34 +557,22 @@ func (c *fencedMultistream) ReadAtLeast(b []byte, n int, _ uint) (int, uint, err
 	read, err := io.ReadAtLeast(c, b, n)
 	return read, 0, err
 }
-func (c *fencedMultistream) CurrentStream() uint        { return 0 }
-func (c *fencedMultistream) ResetCurrentStream()        {}
-func (c *fencedMultistream) SetCurrentStream(uint) uint { return 0 }
-func (c *fencedMultistream) CurrentWriterStream() uint  { return uint(c.writerStream.Load()) }
-func (c *fencedMultistream) ResetWriterStream()         { c.setters.Add(1); c.writerStream.Store(0) }
-func (c *fencedMultistream) SetWriterStream(s uint) uint {
-	c.setters.Add(1)
-	return uint(c.writerStream.Swap(uint64(s)))
-}
 func (c *fencedMultistream) SetErrorHandler(MutistreamConnErrorHandler) {}
 
-func TestRetiredStreamSettersAreFenced(t *testing.T) {
+func TestRetiredStreamWritesAreFenced(t *testing.T) {
 	local, remote := net.Pipe()
 	defer func() { _ = remote.Close(); _ = local.Close() }()
 	transport := &fencedMultistream{Conn: local}
 	srv := &Server{Handler: &generationHandler{}}
 	c := srv.newConn(transport)
 	c.accepted = true
-	c.writer.SetWriterStream(3)
+
 	next := c.renew(SCTPAssociationRestart, &TransportRestartError{})
 	if next == nil {
 		t.Fatal("renewal failed")
 	}
-	before := transport.setters.Load()
-	c.writer.SetWriterStream(9)
-	c.writer.ResetWriterStream()
-	if transport.setters.Load() != before || next.writer.CurrentWriterStream() != 3 {
-		t.Fatal("retired setter changed transport")
+	if _, err := c.writer.WriteStream([]byte("retired"), 9); !errors.Is(err, ErrConnectionRetired) {
+		t.Fatalf("retired write: %v", err)
 	}
 	if c.writer.Connection() != transport || next.writer.Connection() != transport {
 		t.Fatal("raw Connection compatibility")

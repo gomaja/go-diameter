@@ -239,7 +239,7 @@ func fatalMessageManagerTransport(t *testing.T, frontend parityFrontend, network
 		if err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			h.wire, err = sctp.Dial(ctx, transport, nil, address)
+			h.wire, err = (&sctp.Config{DefaultSndInfo: &sctp.SndInfo{PPID: diam.DiameterSCTPPPID}}).Dial(ctx, transport, nil, address)
 		}
 	}
 	if err != nil {

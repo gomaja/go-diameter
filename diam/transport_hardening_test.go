@@ -535,9 +535,6 @@ func (w *partialAndShortWriter) Write(p []byte) (int, error) {
 }
 
 func (w *partialAndShortWriter) WriteStream(p []byte, _ uint) (int, error) { return w.Write(p) }
-func (*partialAndShortWriter) CurrentWriterStream() uint                   { return 0 }
-func (*partialAndShortWriter) ResetWriterStream()                          {}
-func (*partialAndShortWriter) SetWriterStream(uint) uint                   { return 0 }
 
 // TestWriteToRetryNoPartialSuffixAndShortWrite verifies P2-11 and Audit 4 §2.6.
 func TestWriteToRetryNoPartialSuffixAndShortWrite(t *testing.T) {
@@ -779,54 +776,7 @@ func partialDeliveryNotification(stream uint32) []byte {
 	return b
 }
 
-// TestSCTPConnLimitsPartialDeliveryStreamValidationAndReadLock verifies:
-//   - DecodeLimits.MaxBufferedStreamBytes and MaxBufferedStreams
-//   - P3-11 empty stream buffer reclamation
-//   - P2-07 explicit PartialDelivery -> sctp.ErrMessageInterrupted
-//   - P2-08 uint > math.MaxUint16 -> ErrInvalidStream
-//   - P1-06 ReadStream errorHandler invocation
-//   - P2-06 Read does not hold mu over blocking ReadAny/ReadStream
-//   - P2-10 incompatible LocalAddr rejected on SCTP dial
-//   - Audit 4 §6.4 dialed SCTP restart closes and fences stale generation
 func TestSCTPConnLimitsPartialDeliveryStreamValidationAndReadLock(t *testing.T) {
-	t.Run("stream_buffer_byte_and_count_limits_and_cleanup", func(t *testing.T) {
-		msc := newRestartSCTPConn(nil)
-		msc.SetStreamBufferLimits(10, 2)
-
-		msc.streamBuffMu.Lock()
-		if err := msc.bufferStreamDataLocked([]byte("12345"), 1); err != nil {
-			t.Fatalf("buffer stream 1: %v", err)
-		}
-		if err := msc.bufferStreamDataLocked([]byte("67890"), 2); err != nil {
-			t.Fatalf("buffer stream 2: %v", err)
-		}
-		// Exceeding MaxBufferedStreams (2) must fail before allocating stream 3.
-		if err := msc.bufferStreamDataLocked([]byte("a"), 3); !errors.Is(err, ErrDecodeLimit) {
-			t.Fatalf("3rd stream err = %v, want ErrDecodeLimit", err)
-		}
-		// Exceeding MaxBufferedStreamBytes (10) on an existing stream must fail.
-		if err := msc.bufferStreamDataLocked([]byte("x"), 1); !errors.Is(err, ErrDecodeLimit) {
-			t.Fatalf("11th byte err = %v, want ErrDecodeLimit", err)
-		}
-		// Draining stream 1 drops its empty buffer (P3-11) and frees 5 bytes + 1 stream slot.
-		buf := make([]byte, 5)
-		n, strm, err, ready := msc.readBufferedLocked(buf, 1)
-		if !ready || err != nil || n != 5 || strm != 1 {
-			t.Fatalf("drain stream 1 = (%d, %d, %v, %v)", n, strm, err, ready)
-		}
-		if _, exists := msc.s.streamMap[1]; exists {
-			t.Fatal("empty drained stream buffer was retained in streamMap")
-		}
-		if msc.bufferedBytes != 5 {
-			t.Fatalf("bufferedBytes = %d, want 5", msc.bufferedBytes)
-		}
-		// Now buffering stream 3 with 5 bytes fits cleanly within both limits.
-		if err := msc.bufferStreamDataLocked([]byte("abcde"), 3); err != nil {
-			t.Fatalf("buffer stream 3 after drain: %v", err)
-		}
-		msc.streamBuffMu.Unlock()
-	})
-
 	t.Run("partial_delivery_notification_aborts_read", func(t *testing.T) {
 		r := restartReceiver(notificationRead(partialDeliveryNotification(7), true))
 		n, _, err := recvSCTPData(r, make([]byte, 64), true)
@@ -844,7 +794,7 @@ func TestSCTPConnLimitsPartialDeliveryStreamValidationAndReadLock(t *testing.T) 
 			t.Fatalf("WriteStreamContext overflow = %v, want ErrInvalidStream", err)
 		}
 		// Outbound stream count validation using cached outbound stream state.
-		msc.advanceOutboundStreams(4)
+		msc.publishStreams(4, 4)
 		if _, err := msc.WriteStream([]byte("x"), 4); !errors.Is(err, ErrInvalidStream) {
 			t.Fatalf("WriteStream >= OutStreams = %v, want ErrInvalidStream", err)
 		}
@@ -853,18 +803,18 @@ func TestSCTPConnLimitsPartialDeliveryStreamValidationAndReadLock(t *testing.T) 
 	t.Run("read_stream_invokes_error_handler_on_body_eof", func(t *testing.T) {
 		msc := newRestartSCTPConn(nil)
 		msc.receiver = restartReceiver(
-			sctpRestartRead{data: "hdr", info: sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: 2}}},
+			sctpRestartRead{data: "hdr", info: sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: 2, PPID: 46}}},
 			sctpRestartRead{err: io.EOF},
 		)
 		var called atomic.Int32
 		msc.SetErrorHandler(func(_ MultistreamConn, err error) {
-			if errors.Is(err, io.EOF) {
+			if errors.Is(err, io.ErrUnexpectedEOF) {
 				called.Add(1)
 			}
 		})
-		n, strm, err := msc.ReadAtLeast(make([]byte, 20), 20, InvalidStreamID)
-		if n != 3 || strm != 2 || !errors.Is(err, io.ErrUnexpectedEOF) {
-			t.Fatalf("ReadAtLeast = (%d, %d, %v), want (3, 2, ErrUnexpectedEOF)", n, strm, err)
+		n, strm, err := msc.ReadAny(make([]byte, 20))
+		if n != 0 || strm != 2 || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("ReadAny = (%d, %d, %v), want (0, 2, ErrUnexpectedEOF)", n, strm, err)
 		}
 		if called.Load() != 1 {
 			t.Fatalf("ReadStream EOF errorHandler calls = %d, want 1", called.Load())
@@ -879,7 +829,7 @@ func TestSCTPConnLimitsPartialDeliveryStreamValidationAndReadLock(t *testing.T) 
 			close(entered)
 			<-release
 			copy(b, "ok")
-			return 2, sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: 1}}, nil
+			return 2, sctp.MsgInfo{EOR: true, Rcv: sctp.RcvInfo{Stream: 1, PPID: 46}}, nil
 		}}
 		done := make(chan error, 1)
 		go func() {
@@ -887,18 +837,16 @@ func TestSCTPConnLimitsPartialDeliveryStreamValidationAndReadLock(t *testing.T) 
 			done <- err
 		}()
 		<-entered
-		// SetCurrentStream requires exclusive msc.mu.Lock() — must succeed
-		// immediately while Read is blocked inside RecvMsg!
 		setDone := make(chan struct{})
 		go func() {
-			msc.SetCurrentStream(1)
+			msc.Streams()
 			close(setDone)
 		}()
 		select {
 		case <-setDone:
 		case <-time.After(200 * time.Millisecond):
 			close(release)
-			t.Fatal("SetCurrentStream blocked behind Read holding msc.mu during RecvMsg")
+			t.Fatal("Streams blocked behind Read holding msc.mu during RecvMsg")
 		}
 		close(release)
 		if err := <-done; err != nil {
@@ -978,22 +926,18 @@ func (c *scriptedMultistreamRestartConn) ReadAny(b []byte) (int, uint, error) {
 	n := copy(b, r.data)
 	return n, uint(r.info.Rcv.Stream), r.err
 }
-func (c *scriptedMultistreamRestartConn) ReadStream(b []byte, s uint) (int, error) {
-	n, _, err := c.ReadAny(b)
-	return n, err
+func (c *scriptedMultistreamRestartConn) ReadMessage(b []byte) (int, MessageInfo, error) {
+	n, stream, e := c.ReadAny(b)
+	return n, MessageInfo{Stream: uint16(stream), PPID: 46}, e
 }
-func (c *scriptedMultistreamRestartConn) ReadAtLeast(b []byte, min int, strm uint) (int, uint, error) {
-	return c.ReadAny(b)
+func (c *scriptedMultistreamRestartConn) WriteMessage(_ context.Context, b []byte, _ MessageInfo) (int, error) {
+	return c.Write(b)
 }
-func (*scriptedMultistreamRestartConn) CurrentStream() uint        { return InvalidStreamID }
-func (*scriptedMultistreamRestartConn) ResetCurrentStream()        {}
-func (*scriptedMultistreamRestartConn) SetCurrentStream(uint) uint { return InvalidStreamID }
+
 func (c *scriptedMultistreamRestartConn) WriteStream(b []byte, _ uint) (int, error) {
 	return c.Write(b)
 }
-func (*scriptedMultistreamRestartConn) CurrentWriterStream() uint { return InvalidStreamID }
-func (*scriptedMultistreamRestartConn) ResetWriterStream()        {}
-func (*scriptedMultistreamRestartConn) SetWriterStream(uint) uint { return InvalidStreamID }
+
 func (c *scriptedMultistreamRestartConn) SetErrorHandler(h MutistreamConnErrorHandler) {
 	c.errHandler.Store(&h)
 }
@@ -1535,25 +1479,6 @@ func TestShutdownWakesAnswerBlockedOnSemaphoreBeforeShutdown(t *testing.T) {
 }
 
 func TestSCTPDecodeLimitsAndPartialDeliveryAborts(t *testing.T) {
-	t.Run("native_sctp_inherits_stream_buffer_limits", func(t *testing.T) {
-		msc := newRestartSCTPConn(nil)
-		srv := &Server{
-			DecodeLimits: DecodeLimits{
-				MaxBufferedStreamBytes: 4096,
-				MaxBufferedStreams:     3,
-			},
-		}
-		if _, err := srv.adoptConn(msc); err != nil {
-			t.Fatal(err)
-		}
-		msc.streamBuffMu.Lock()
-		gotBytes, gotStreams := msc.maxBufferedBytes, msc.maxBufferedStreams
-		msc.streamBuffMu.Unlock()
-		if gotBytes != 4096 || gotStreams != 3 {
-			t.Fatalf("SCTPConn limits = (%d, %d), want (4096, 3)", gotBytes, gotStreams)
-		}
-	})
-
 	t.Run("partial_delivery_abort_calls_transport_abort", func(t *testing.T) {
 		local, peer := net.Pipe()
 		defer func() { _ = peer.Close() }()
@@ -1592,7 +1517,7 @@ func (c *abortObservingMultistreamConn) Abort() error {
 
 func TestMessageAnswerInheritedStreamFallback(t *testing.T) {
 	req := NewRequest(DeviceWatchdog, 0, dict.Default)
-	req.stream = 7
+	req.transport.Stream = 7
 	ans := req.Answer(Success)
 
 	w := &boundedStreamConn{outStreams: 4}
@@ -1604,11 +1529,8 @@ func TestMessageAnswerInheritedStreamFallback(t *testing.T) {
 	}
 
 	// Explicit WriteToStream must NOT silently remap.
-	if _, err := ans.WriteToStream(w, 7); err != nil {
-		t.Fatalf("WriteToStream explicit failed: %v", err)
-	}
-	if w.lastStream != 7 {
-		t.Fatalf("explicit WriteToStream stream = %d, want 7", w.lastStream)
+	if _, err := ans.WriteToStream(w, 7); !errors.Is(err, ErrInvalidStream) || w.lastStream != 3 {
+		t.Fatalf("explicit write: %v, last stream %d", err, w.lastStream)
 	}
 }
 
@@ -1710,10 +1632,10 @@ func TestSCTPOutboundStreamsAtomicEpochRejectsStaleStatus(t *testing.T) {
 	<-entered
 
 	// Simulate an SCTP restart publishing 4 outbound streams in a newer epoch.
-	msc.streamBuffMu.Lock()
-	msc.pendingRestart = &TransportRestartError{AssociationID: 1, InboundStreams: 4, OutboundStreams: 4}
-	msc.advanceOutboundStreams(4)
-	msc.streamBuffMu.Unlock()
+	msc.receiveMu.Lock()
+	msc.receiveErr = &TransportRestartError{AssociationID: 1, InboundStreams: 4, OutboundStreams: 4}
+	msc.publishStreams(4, 4)
+	msc.receiveMu.Unlock()
 
 	close(release)
 	got := <-gotCh
@@ -2001,9 +1923,7 @@ func (c *failCancelOrClearMultistreamConn) ReadAtLeast([]byte, int, uint) (int, 
 	<-c.closed
 	return 0, 0, io.EOF
 }
-func (*failCancelOrClearMultistreamConn) CurrentStream() uint        { return InvalidStreamID }
-func (*failCancelOrClearMultistreamConn) ResetCurrentStream()        {}
-func (*failCancelOrClearMultistreamConn) SetCurrentStream(uint) uint { return InvalidStreamID }
+
 func (c *failCancelOrClearMultistreamConn) Write(b []byte) (int, error) {
 	return c.WriteStream(b, 0)
 }
@@ -2018,9 +1938,7 @@ func (c *failCancelOrClearMultistreamConn) WriteStream(b []byte, _ uint) (int, e
 	}
 	return len(b), nil
 }
-func (*failCancelOrClearMultistreamConn) CurrentWriterStream() uint                  { return InvalidStreamID }
-func (*failCancelOrClearMultistreamConn) ResetWriterStream()                         {}
-func (*failCancelOrClearMultistreamConn) SetWriterStream(uint) uint                  { return InvalidStreamID }
+
 func (*failCancelOrClearMultistreamConn) SetErrorHandler(MutistreamConnErrorHandler) {}
 
 type failCancelOrClearConn struct {

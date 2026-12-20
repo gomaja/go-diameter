@@ -95,7 +95,7 @@ func TestSCTPConfigAsymmetricStreamsAndAnswerFallback(t *testing.T) {
 	}
 }
 
-func TestSCTPDecodeLimitsStreamBufferingLinux(t *testing.T) {
+func TestSCTPDecodeLimitsRecordLinux(t *testing.T) {
 	requireSCTP(t)
 
 	ln, err := MultistreamListen("sctp4", "127.0.0.1:0")
@@ -128,25 +128,14 @@ func TestSCTPDecodeLimitsStreamBufferingLinux(t *testing.T) {
 		t.Fatal("accept timed out")
 	}
 	defer func() { _ = receiver.Close() }()
-	receiver.SetStreamBufferLimits(32, 1)
-
-	// Trigger buffering by asking receiver for stream 0 while sender sends 64 bytes on stream 1.
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := receiver.ReadStream(make([]byte, 128), 0)
-		errCh <- err
-	}()
-	time.Sleep(25 * time.Millisecond)
-	if _, err := sender.WriteStream(bytes.Repeat([]byte{'A'}, 64), 1); err != nil {
+	if _, err := sender.WriteStream(testMessage, 1); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case err := <-errCh:
-		if !errors.Is(err, ErrDecodeLimit) {
-			t.Fatalf("ReadStream exceeding MaxBufferedStreamBytes = %v, want ErrDecodeLimit", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("ReadStream did not report ErrDecodeLimit")
+	if err := receiver.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadMessageWithLimits(receiver, nil, DecodeLimits{MaxMessageBytes: 32}); !errors.Is(err, ErrDecodeLimit) {
+		t.Fatal(err)
 	}
 }
 
@@ -331,7 +320,7 @@ func TestNativeSCTPAdoptionDecodeLimitsLinux(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{DecodeLimits: DecodeLimits{MaxBufferedStreamBytes: 256}}
+	srv := &Server{DecodeLimits: DecodeLimits{MaxMessageBytes: 256}}
 	c, err := srv.adoptConn(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -343,7 +332,7 @@ func TestNativeSCTPAdoptionDecodeLimitsLinux(t *testing.T) {
 	if _, err := sender.WriteStream(bytes.Repeat([]byte{'Z'}, 512), 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := receiver.ReadStream(make([]byte, 1024), 0); !errors.Is(err, ErrDecodeLimit) {
-		t.Fatalf("ReadStream = %v, want ErrDecodeLimit", err)
+	if _, err := c.readMessage(); !errors.Is(err, ErrDecodeLimit) {
+		t.Fatalf("readMessage = %v, want ErrDecodeLimit", err)
 	}
 }

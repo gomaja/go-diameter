@@ -29,8 +29,8 @@ def checkpoints(log, early=False):
     result = []
     for index, line in enumerate(log):
         result.append(line)
-        if index in (8, 13, 16, 19):
-            count = (8, 13, 16, 19).index(index)
+        if index in (8, 12, 14, 16):
+            count = (8, 12, 14, 16).index(index)
             hop, end = ('81000002', '82000002') if count == 0 else (
                 f'{16 + count:08x}', f'{32 + count:08x}')
             eligible = count >= (2 if early else 3)
@@ -82,7 +82,7 @@ def fixture():
            'TRANSPORT_READ index=3 bytes=0 restart=true head=',
            'RESTART_HOOK old_generation=1 new_generation=2',
            'ACCEPT_HOOK generation=2',
-           'TRANSPORT_READ index=4 bytes=20 restart=false '
+           'TRANSPORT_READ index=4 bytes=128 restart=false '
            'head=0100008080000101000000008100000282000002',
            event(2, 'REOPEN', False),
            'OLD_CLOSE_FENCE closed_match=true new_closed=false',
@@ -92,9 +92,8 @@ def fixture():
         packet(request='1', command='280', hop=hop, end=end)
         packet(request='0', command='280', hop=hop, end=end, result='2001',
                src='43868', dst='3868', host='client1.example')
-        log.extend([f'TRANSPORT_READ index={4 + 2*n} bytes=20 restart=false '
+        log.extend([f'TRANSPORT_READ index={4 + n} bytes=72 restart=false '
                     f'head=010000480000011800000000{hop[2:]}{end[2:]}',
-                    f'TRANSPORT_READ index={5 + 2*n} bytes=52 restart=false head=0000010c',
                     event(2, 'OKAY' if n == 3 else 'REOPEN', n == 3)])
     return rows, log
 
@@ -213,7 +212,7 @@ class AnalyzerRecoveryTest(unittest.TestCase):
         rows, log = fixture()
         observed = checkpoints(log)
         delayed = []
-        for callback in (log[14], log[17], log[20]):
+        for callback in (log[13], log[15], log[17]):
             observed.remove(callback)
             delayed.append(callback)
         observed.extend(delayed)
@@ -265,7 +264,7 @@ class AnalyzerRecoveryTest(unittest.TestCase):
 
     def test_capture_dwa_requires_ordered_transport_delivery(self):
         rows, log = fixture()
-        log[15] = log[15].replace('0000001200000022', '00000012000000ff')
+        log[14] = log[14].replace('0000001200000022', '00000012000000ff')
         result = self.analyze(rows, log)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('matching recovery DWA transport read missing', result.stderr)

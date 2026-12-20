@@ -107,7 +107,7 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 		Aborter:          transport.Aborter(c.abort),
 	}
 	c.writer.TransportDeadlineWriter = transport.TransportDeadlineWriter(c.writer.writeContextWithTimeoutDeadline)
-	if _, multi := p.rwc.(MultistreamConn); !multi {
+	if !isMessageTransport(p.rwc) {
 		if p.reader == nil {
 			p.sr = &c.sr
 			p.sr.r = p.rwc
@@ -516,7 +516,7 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 			p.writeGate.unlock()
 		}
 	}()
-	if _, multi := p.rwc.(MultistreamConn); !multi && p.writeFailed.Load() {
+	if !isMessageTransport(p.rwc) && p.writeFailed.Load() {
 		return fail(fmt.Errorf("interrupted write may contain a partial frame"))
 	}
 	if err := p.rwc.SetWriteDeadline(time.Time{}); err != nil {
@@ -677,6 +677,9 @@ func (p *physicalConn) monitor(c *conn) {
 					current.log(slog.LevelDebug, "diam: close connection after read error", slog.Any(logKeyError, closeErr), slog.Any(logKeyReadError, err))
 				}
 			})
+			return
+		}
+		if _, ok := p.rwc.(messageConn); ok {
 			return
 		}
 		p.sr.Lock()

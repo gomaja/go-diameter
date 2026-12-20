@@ -85,7 +85,7 @@ func TestServerDialContextConnectCancellation(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Error("transport connect ignored context for 1s")
 					closeListener()
-					<-done
+					t.Logf("late result after listener close: %v", <-done)
 				}
 			})
 		}

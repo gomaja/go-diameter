@@ -51,7 +51,7 @@ func TestAcceptedRequestHandlerSCTPDPR(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	wire, err := sctp.Dial(ctx, "sctp", nil, address)
+	wire, err := (&sctp.Config{DefaultSndInfo: &sctp.SndInfo{PPID: diam.DiameterSCTPPPID}}).Dial(ctx, "sctp", nil, address)
 	if err != nil {
 		t.Fatal(err)
 	}

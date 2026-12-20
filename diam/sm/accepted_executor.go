@@ -382,6 +382,7 @@ func (s *acceptedHandshake) rejectOverloadedRequest(m *diam.Message) {
 		logMessage(s.conn, m, slog.LevelWarn, "sm: overloaded request error answer failed", err)
 		return
 	}
+	answer = base.FitErrorAnswer(s.conn, answer)
 	if _, err := answer.WriteTo(s.conn); err != nil {
 		logMessage(s.conn, m, slog.LevelDebug, "sm: overloaded request error answer write failed", err)
 	}

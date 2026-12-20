@@ -139,6 +139,9 @@ func (m *Manager) selectPeerLocked(msg *diam.Message, excluded map[string]bool) 
 		// configured final destination.
 		if !excluded[host] && a.discoveryRealm(realm) && a.discoveryMessageIdentities(msg) {
 			if s := m.usable(a, msg.Header.ApplicationID); s != nil {
+				if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
+					return nil, nil, err
+				}
 				return a, s, nil
 			}
 		}
@@ -175,11 +178,19 @@ func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message,
 		}
 	}
 
+	var sizeErr error
 	candidate := func(a *actor) *session {
 		if a == nil || excluded[identity(a.cfg.Host)] || !a.discoveryRealm(realm) || (msg != nil && !a.discoveryMessageIdentities(msg)) {
 			return nil
 		}
-		return m.usable(a, app)
+		s := m.usable(a, app)
+		if s != nil && msg != nil {
+			if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
+				sizeErr = err
+				return nil
+			}
+		}
+		return s
 	}
 	for _, name := range peers {
 		a := m.peers[name]
@@ -193,6 +204,9 @@ func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message,
 				return r.actor, s, nil
 			}
 		}
+	}
+	if sizeErr != nil {
+		return nil, nil, sizeErr
 	}
 	return nil, nil, ErrUnableToDeliver
 }
@@ -267,11 +281,6 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		return nil, ErrDraining
 	}
 	defer m.finishAppWork(&m.activeSends)
-	permit, err := m.cfg.Runtime.ResourceController().Acquire(ctx, m.closingCh, resource.Pending, 1, resource.Policy)
-	if err != nil {
-		return nil, err
-	}
-	defer permit.Release()
 	copy, err := m.cloneAdmitted(ctx, msg)
 	if err != nil {
 		if errors.Is(err, diam.ErrLimitReached) || errors.Is(err, diam.ErrRuntimeClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -302,8 +311,20 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 	}
 	a, s, err := m.selectPeer(copy, nil)
 	if err != nil {
+		// Preserve reject-immediately admission precedence for unroutable
+		// traffic without consuming a pending slot on an impossible route.
+		if !errors.Is(err, diam.ErrMessageTooLarge) {
+			if full := m.cfg.Runtime.ResourceController().RejectIfFull(resource.Pending); full != nil {
+				return nil, full
+			}
+		}
 		return nil, err
 	}
+	permit, err := m.cfg.Runtime.ResourceController().Acquire(ctx, m.closingCh, resource.Pending, 1, resource.Policy)
+	if err != nil {
+		return nil, err
+	}
+	defer permit.Release()
 	id, err := m.nextEndToEndID(ctx, m.cfg.Timers.Request, nil, nil)
 	if err != nil {
 		return nil, err
@@ -336,7 +357,7 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		if err == nil {
 			break
 		}
-		if errors.Is(err, ErrQueueFull) {
+		if errors.Is(err, ErrQueueFull) || errors.Is(err, diam.ErrMessageTooLarge) {
 			lastUnsentErr = err
 		} else if !errors.Is(err, ErrFailover) {
 			m.complete(p, nil, err)
@@ -349,6 +370,9 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		m.pendingMu.Unlock()
 		a, s, err = m.selectAlternate(p, excluded)
 		if err != nil {
+			if errors.Is(err, diam.ErrMessageTooLarge) {
+				lastUnsentErr = err
+			}
 			if lastUnsentErr != nil {
 				m.complete(p, nil, lastUnsentErr)
 			} else {
@@ -376,6 +400,10 @@ func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retran
 	if m.usable(a, p.msg.Header.ApplicationID) != s {
 		m.pendingMu.Unlock()
 		return ErrFailover
+	}
+	if err := diam.CheckMessageSize(s.c, p.msg.Len()); err != nil {
+		m.pendingMu.Unlock()
+		return err
 	}
 	if a.pendingCount >= m.cfg.Limits.PendingPerPeer {
 		m.pendingMu.Unlock()
@@ -421,6 +449,9 @@ func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retran
 			// Concurrent failover or completion already claimed this request
 			// (for example, s.close() ran between reservation and sendWrite).
 			return nil
+		}
+		if errors.Is(err, diam.ErrMessageTooLarge) {
+			return err
 		}
 		if errors.Is(err, ErrQueueFull) {
 			m.logFailure(s, &attempt, "", slog.LevelWarn, "peer: outbound write queue full; failing over request", err)
@@ -843,6 +874,9 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 		a, s, err := m.selectAlternate(p, excluded)
 		if err != nil {
 			m.pendingMu.Lock()
+			if errors.Is(err, diam.ErrMessageTooLarge) {
+				lastErr = err
+			}
 			everSent := p.everSent
 			p.failovering = false
 			waiting := p.done || p.finishRemovalTransferLocked(false)
@@ -862,7 +896,7 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 			return
 		}
 		if err := m.reserveAndSend(p, a, s, true, true); err != nil {
-			if errors.Is(err, ErrPendingFull) || errors.Is(err, ErrQueueFull) {
+			if errors.Is(err, ErrPendingFull) || errors.Is(err, ErrQueueFull) || errors.Is(err, diam.ErrMessageTooLarge) {
 				lastErr = err
 			}
 			excluded[identity(a.cfg.Host)] = true

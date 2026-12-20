@@ -80,7 +80,7 @@ func TestClientDialContextTransportDeadline(t *testing.T) {
 					t.Error(err)
 				}
 				fd = -1
-				<-result
+				t.Logf("late result after listener close: %v", <-result)
 				return
 			}
 			if !errors.Is(err, context.DeadlineExceeded) {

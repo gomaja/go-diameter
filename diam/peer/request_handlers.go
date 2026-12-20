@@ -524,6 +524,9 @@ func (s *session) requestErrorAnswer(m *diam.Message, code uint32, failed []*dia
 			err = nil
 		}
 	}
+	if err == nil {
+		answer = base.FitErrorAnswer(s.c, answer)
+	}
 	return answer, err
 }
 

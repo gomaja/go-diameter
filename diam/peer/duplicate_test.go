@@ -230,6 +230,7 @@ func TestDuplicateRegistration(t *testing.T) {
 			t.Helper()
 			write(t, c, duplicateRequest(hop, 123, duplicateClient))
 			checkDuplicateAnswer(t, read(t, c), hop, 123, result)
+			synctest.Wait()
 		}
 		roundTrip(c, 1, diam.Success)
 		_ = c.Close()
@@ -722,16 +723,17 @@ func TestDuplicateConfig(t *testing.T) {
 func (*duplicateTestConn) OutboundStreams() uint16 { return 3 }
 
 type duplicateReader struct {
-	diam.MultistreamReader
+	io.Reader
 	r *bytes.Reader
 }
 
-func (r *duplicateReader) ReadAtLeast(b []byte, n int, _ uint) (int, uint, error) {
-	got, err := io.ReadAtLeast(r.r, b, n)
-	return got, 5, err
+func (r *duplicateReader) ReadMessage(b []byte) (int, diam.MessageInfo, error) {
+	n, e := r.r.Read(b)
+	return n, diam.MessageInfo{Stream: 5, PPID: 46}, e
 }
-func (*duplicateReader) SetCurrentStream(stream uint) uint { return stream }
-func (*duplicateReader) ResetCurrentStream()               {}
+func (*duplicateReader) WriteMessage(context.Context, []byte, diam.MessageInfo) (int, error) {
+	panic("unexpected write")
+}
 
 func TestDuplicateCaptureAndRecovery(t *testing.T) {
 	m, err := New(Config{Settings: testSettings("server.example.test"), DuplicateSuppression: &DuplicateSuppressionConfig{}})
