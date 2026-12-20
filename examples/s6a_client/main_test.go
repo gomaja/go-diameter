@@ -12,7 +12,7 @@ import (
 )
 
 // TestS6aRequestsCarryRAndPAndValidate guards the AIR and ULR this client
-// sends: their headers are "REQ, PXY" (3GPP TS 29.272 V19.6.0 §§7.2.3,
+// sends: their headers are "REQ, PXY" (3GPP TS 29.272 V20.0.0 §§7.2.3,
 // 7.2.5), and each must pass Message.Validate, which checks the P bit
 // against the dictionary.
 func TestS6aRequestsCarryRAndPAndValidate(t *testing.T) {

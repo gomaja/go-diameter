@@ -17,7 +17,7 @@ import (
 func TestSMSApplicationsAndCommands(t *testing.T) {
 	reference := newAllTestParser(t)
 
-	// 3GPP TS 29.338 V19.3.0 §§4.1, 5.3.2.2, 6.3.2.2; Tables 5.3.2.2/1, 6.3.2.2/1.
+	// 3GPP TS 29.338 V20.0.0 §§4.1, 5.3.2.2, 6.3.2.2; Tables 5.3.2.2/1, 6.3.2.2/1.
 	for _, tc := range []struct {
 		app      uint32
 		commands []uint32
@@ -39,7 +39,7 @@ func TestSMSApplicationsAndCommands(t *testing.T) {
 func TestSMSRequiredRules(t *testing.T) {
 	reference := newAllTestParser(t)
 
-	// 3GPP TS 29.338 V19.3.0 §§5.3.2.3-5.3.2.8, 6.3.2.3-6.3.2.6.
+	// 3GPP TS 29.338 V20.0.0 §§5.3.2.3-5.3.2.8, 6.3.2.3-6.3.2.6.
 	commonRequest := []string{"Session-Id", "Auth-Session-State", "Origin-Host", "Origin-Realm", "Destination-Realm"}
 	commonAnswer := []string{"Session-Id", "Auth-Session-State", "Origin-Host", "Origin-Realm"}
 	for _, tc := range []struct {
@@ -77,7 +77,7 @@ func TestSMSRequiredRules(t *testing.T) {
 func TestSMSAVPCodesAndTypes(t *testing.T) {
 	reference := newAllTestParser(t)
 
-	// 3GPP TS 29.338 V19.3.0 Tables 5.3.3.1/1, 6.3.3.1/1-2.
+	// 3GPP TS 29.338 V20.0.0 Tables 5.3.3.1/1, 6.3.3.1/1-2.
 	for _, tc := range []struct {
 		name      string
 		code      uint32
@@ -142,7 +142,7 @@ func TestSMSFlagRuleFormat(t *testing.T) {
 			normalized++
 		}
 	}
-	// TS 29.338 V19.3.0 Table 5.3.3.1/2 requires M for both MME AVPs;
+	// TS 29.338 V20.0.0 Table 5.3.3.1/2 requires M for both MME AVPs;
 	// External-Identifier retains TS 29.336 V20.0.0 Table 6.4.1/1 M,V;
 	// eNodeB-ID retains TS 29.217 V19.0.0 Table 5.3.1.1 M,V.
 	if normalized != 34 {
@@ -150,7 +150,7 @@ func TestSMSFlagRuleFormat(t *testing.T) {
 	}
 }
 
-// TS 29.338 V19.3.0 §6.3.2.2: Alert-Service-Centre is used over SGd/Gdd too,
+// TS 29.338 V20.0.0 §6.3.2.2: Alert-Service-Centre is used over SGd/Gdd too,
 // but "the Application-ID field shall be set to 16777312" for ALR/ALA, the S6c
 // application. The SGd application must not define the command, so a request
 // built for it cannot borrow a definition under the wrong Application-ID.

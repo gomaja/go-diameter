@@ -24,7 +24,7 @@ type s6aGroupedAVPSpec struct {
 	Rules   []s6aGroupedRuleSpec `json:"rules"`
 }
 
-// The fixture contains all machine-extracted 61 grouped ABNF blocks in TS 29.272 V19.6.0
+// The fixture contains all machine-extracted 61 grouped ABNF blocks in TS 29.272 V20.0.0
 // §7.3, including the S6a/S6d-specific forms of reused AVPs.
 func TestS6aGroupedABNFSpec(t *testing.T) {
 	reference := newAllTestParser(t)
@@ -61,7 +61,7 @@ func checkS6aGroupedGrammar(t *testing.T, reference *dict.Parser, appID uint32, 
 	}
 	avp, err := reference.FindAVPByName(appID, name)
 	if err != nil {
-		t.Fatalf("TS 29.272 V19.6.0 %s app %d: %v", tc.Section, appID, err)
+		t.Fatalf("TS 29.272 V20.0.0 %s app %d: %v", tc.Section, appID, err)
 	}
 	if avp.Data.TypeName != "Grouped" {
 		t.Fatalf("app %d %s: type %s, want Grouped", appID, name, avp.Data.TypeName)

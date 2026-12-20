@@ -10,7 +10,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 )
 
-// Transcribed from 3GPP TS 29.272 V19.6.0 §§7.2.3–7.2.20.
+// Transcribed from 3GPP TS 29.272 V20.0.0 §§7.2.3–7.2.20.
 // The spec prints "IDR- Flags" in §7.2.9; the registered AVP spelling is IDR-Flags.
 // A bare angle bracket is fixed only for the initial Session-Id here.
 var s6aS13CommandABNF = []struct {

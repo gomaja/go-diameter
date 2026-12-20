@@ -304,6 +304,18 @@
         "fixed": false
       },
       {
+        "name": "Inter-Country-Inter-PLMN-HO-Restricted-Indicator",
+        "min": 0,
+        "max": 1,
+        "fixed": false
+      },
+      {
+        "name": "Intra-Country-Inter-PLMN-HO-Restricted-Indicator",
+        "min": 0,
+        "max": 1,
+        "fixed": false
+      },
+      {
         "name": "AVP",
         "min": 0,
         "max": null,
@@ -361,6 +373,8 @@
       "[ Subscribed-ARPI ]",
       "[ IAB-Operation-Permission ]",
       "[ PLMN-RAT-Usage-Control ]",
+      "[ Inter-Country-Inter-PLMN-HO-Restricted-Indicator ]",
+      "[ Intra-Country-Inter-PLMN-HO-Restricted-Indicator ]",
       "*[ AVP ]"
     ]
   },

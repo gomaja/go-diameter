@@ -75,7 +75,7 @@
 		<avp name="3GPP2-BSID" code="9010" vendor-id="5535" must="M,V" may="P" may-encrypt="N">
 			<data type="UTF8String"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.6. -->
+		<!-- TS 29.272 V20.0.0 §7.3.6. -->
 		<avp name="3GPP2-MEID" code="1471" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -214,7 +214,7 @@
 				<rule avp="Flows" required="false"/>
 			</data>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.126. -->
+		<!-- TS 29.272 V20.0.0 §7.3.126. -->
 		<avp name="Age-Of-Location-Information" code="1611" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
@@ -540,7 +540,7 @@
 		<avp name="Cause-Type" code="4301" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.119. -->
+		<!-- TS 29.272 V20.0.0 §7.3.119. -->
 		<avp name="Cell-Global-Identity" code="1604" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -731,7 +731,7 @@
 				<item code="1" name="Hybrid Mode"/>
 			</data>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.79. -->
+		<!-- TS 29.272 V20.0.0 §7.3.79. -->
 		<avp name="CSG-Id" code="1437" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
@@ -746,7 +746,7 @@
 		<avp name="CUG-Information" code="2304" vendor-id="10415" must="M,V">
 			<data type="OctetString"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.125. -->
+		<!-- TS 29.272 V20.0.0 §7.3.125. -->
 		<avp name="Current-Location-Retrieved" code="1610" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Enumerated">
 				<item code="0" name="ACTIVE-LOCATION-RETRIEVAL"/>
@@ -815,7 +815,7 @@
 		<avp name="Discoverer-UE-VPLMN-Identifier" code="4405" vendor-id="10415" must="M,V">
 			<data type="UTF8String"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.188. -->
+		<!-- TS 29.272 V20.0.0 §7.3.188. -->
 		<avp name="DL-Buffering-Suggested-Packet-Count" code="1674" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Integer32"/>
 		</avp>
@@ -848,7 +848,7 @@
 				<item code="1" name="Dynamic"/>
 			</data>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.117. -->
+		<!-- TS 29.272 V20.0.0 §7.3.117. -->
 		<avp name="E-UTRAN-Cell-Global-Identity" code="1602" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -860,7 +860,7 @@
 				<rule avp="SDP-Session-Description" required="false"/>
 			</data>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.215. -->
+		<!-- TS 29.272 V20.0.0 §7.3.215. -->
 		<avp name="eDRX-Cycle-Length" code="1691" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Grouped">
 				<rule avp="RAT-Type" required="true" max="1"/>
@@ -868,7 +868,7 @@
 				<rule avp="AVP" required="false"/>
 			</data>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.216. -->
+		<!-- TS 29.272 V20.0.0 §7.3.216. -->
 		<avp name="eDRX-Cycle-Length-Value" code="1692" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -915,7 +915,7 @@
 		<avp name="ePDG-Address" code="3425" vendor-id="10415" must="M,V">
 			<data type="Address"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.111. -->
+		<!-- TS 29.272 V20.0.0 §7.3.111. -->
 		<avp name="EPS-Location-Information" code="1496" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Grouped">
 				<rule avp="MME-Location-Information" required="false" max="1"/>
@@ -1050,11 +1050,11 @@
 		<avp name="From-Address" code="2708" vendor-id="10415" must="M,V">
 			<data type="UTF8String"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.124. -->
+		<!-- TS 29.272 V20.0.0 §7.3.124. -->
 		<avp name="Geodetic-Information" code="1609" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.123. -->
+		<!-- TS 29.272 V20.0.0 §7.3.123. -->
 		<avp name="Geographical-Information" code="1608" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -1070,11 +1070,11 @@
 		<avp name="GMM-Cause" code="4304" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.191. -->
+		<!-- TS 29.272 V20.0.0 §7.3.191. -->
 		<avp name="Group-PLMN-Id" code="1677" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.190. -->
+		<!-- TS 29.272 V20.0.0 §7.3.190. -->
 		<avp name="Group-Service-Id" code="1676" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
@@ -1110,7 +1110,7 @@
 				<rule avp="Number-Of-Messages-Successfully-Exploded" required="false" max="1"/>
 			</data>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.4. -->
+		<!-- TS 29.272 V20.0.0 §7.3.4. -->
 		<avp name="IMEI" code="1402" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="UTF8String"/>
 		</avp>
@@ -1199,7 +1199,7 @@
 		<avp name="IMS-Visited-Network-Identifier" code="2713" vendor-id="10415" must="M,V">
 			<data type="UTF8String"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.189. -->
+		<!-- TS 29.272 V20.0.0 §7.3.189. -->
 		<avp name="IMSI-Group-Id" code="1675" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Grouped">
 				<rule avp="Group-Service-Id" required="true" max="1"/>
@@ -1408,7 +1408,7 @@
 		<avp name="LCS-Requestor-Id-String" code="1240" vendor-id="10415" must="M,V">
 			<data type="UTF8String"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.192. -->
+		<!-- TS 29.272 V20.0.0 §7.3.192. -->
 		<avp name="Local-Group-Id" code="1678" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -1423,7 +1423,7 @@
 		<avp name="Local-Sequence-Number" code="2063" vendor-id="10415" must="M,V">
 			<data type="Unsigned32"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.121. -->
+		<!-- TS 29.272 V20.0.0 §7.3.121. -->
 		<avp name="Location-Area-Identity" code="1606" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -1505,7 +1505,7 @@
 		<avp name="Maximum-Response-Time" code="3134" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
-		<!-- TS 29.338 V19.3.0 §5.3.3.22. -->
+		<!-- TS 29.338 V20.0.0 §5.3.3.22. -->
 		<avp name="Maximum-UE-Availability-Time" code="3329" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Time"/>
 		</avp>
@@ -1658,7 +1658,7 @@
 				<item code="1" name="Yes"/>
 			</data>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.115. -->
+		<!-- TS 29.272 V20.0.0 §7.3.115. -->
 		<avp name="MME-Location-Information" code="1600" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Grouped">
 				<rule avp="E-UTRAN-Cell-Global-Identity" required="false" max="1"/>
@@ -1677,7 +1677,7 @@
 		<avp name="MME-Name" code="2402" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="DiameterIdentity"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.159. -->
+		<!-- TS 29.272 V20.0.0 §7.3.159. -->
 		<avp name="MME-Number-for-MT-SMS" code="1645" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -1930,11 +1930,11 @@
 		<avp name="Node-Type" code="3153" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.205. -->
+		<!-- TS 29.272 V20.0.0 §7.3.205. -->
 		<avp name="Non-IP-Data-Delivery-Mechanism" code="1682" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.204. -->
+		<!-- TS 29.272 V20.0.0 §7.3.204. -->
 		<avp name="Non-IP-PDN-Type-Indicator" code="1681" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Enumerated">
 				<item code="0" name="FALSE"/>
@@ -2133,7 +2133,7 @@
 		<avp name="PDN-Connectivity-Status-Type" code="3182" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.62. -->
+		<!-- TS 29.272 V20.0.0 §7.3.62. -->
 		<avp name="PDN-Type" code="1456" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="Enumerated">
 				<item code="0" name="IPv4"/>
@@ -3031,7 +3031,7 @@
 		<avp name="Route-Header-Transmitted" code="3404" vendor-id="10415" must="M,V">
 			<data type="UTF8String"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.120. -->
+		<!-- TS 29.272 V20.0.0 §7.3.120. -->
 		<avp name="Routing-Area-Identity" code="1605" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -3167,7 +3167,7 @@
 		<avp name="Server-Name" code="602" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="UTF8String"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.122. -->
+		<!-- TS 29.272 V20.0.0 §7.3.122. -->
 		<avp name="Service-Area-Identity" code="1607" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -3354,7 +3354,7 @@
 		<avp name="SGSN-Address" code="1228" vendor-id="10415" must="M,V">
 			<data type="Address"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.116. -->
+		<!-- TS 29.272 V20.0.0 §7.3.116. -->
 		<avp name="SGSN-Location-Information" code="1601" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Grouped">
 				<rule avp="Cell-Global-Identity" required="false" max="1"/>
@@ -3373,7 +3373,7 @@
 		<avp name="SGSN-Name" code="2409" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="DiameterIdentity"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.102. -->
+		<!-- TS 29.272 V20.0.0 §7.3.102. -->
 		<avp name="SGSN-Number" code="1489" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -3529,7 +3529,7 @@
 		<avp name="SMSC-Address" code="2017" vendor-id="10415" must="M,V">
 			<data type="Address"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.5. -->
+		<!-- TS 29.272 V20.0.0 §7.3.5. -->
 		<avp name="Software-Version" code="1403" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="UTF8String"/>
 		</avp>
@@ -3565,7 +3565,7 @@
 		<avp name="Submission-Time" code="1202" vendor-id="10415" must="M,V">
 			<data type="Time"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.134. -->
+		<!-- TS 29.272 V20.0.0 §7.3.134. -->
 		<avp name="Subscribed-Periodic-RAU-TAU-Timer" code="1619" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="Unsigned32"/>
 		</avp>
@@ -3661,7 +3661,7 @@
 		<avp name="Teleservice" code="3413" vendor-id="10415" must="M,V">
 			<data type="OctetString"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.3. -->
+		<!-- TS 29.272 V20.0.0 §7.3.3. -->
 		<avp name="Terminal-Information" code="1401" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="Grouped">
 				<rule avp="IMEI" required="false" max="1"/>
@@ -3811,7 +3811,7 @@
 		<avp name="Total-Number-Of-Messages-Sent" code="2114" vendor-id="10415" must="M,V" may="P" may-encrypt="Y">
 			<data type="Unsigned32"/>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.118. -->
+		<!-- TS 29.272 V20.0.0 §7.3.118. -->
 		<avp name="Tracking-Area-Identity" code="1603" vendor-id="10415" must="V" must-not="M" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>
@@ -4169,7 +4169,7 @@
 				<rule avp="PS-Free-Format-Data" required="false" max="1"/>
 			</data>
 		</avp>
-		<!-- TS 29.272 V19.6.0 §7.3.9. -->
+		<!-- TS 29.272 V20.0.0 §7.3.9. -->
 		<avp name="Visited-PLMN-Id" code="1407" vendor-id="10415" must="M,V" may-encrypt="N">
 			<data type="OctetString"/>
 		</avp>

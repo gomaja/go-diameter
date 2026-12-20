@@ -273,7 +273,7 @@
         <avp name="Reason-Info" code="617" vendor-id="10415" must="M,V" may-encrypt="N">
             <data type="UTF8String"/>
         </avp>
-        <!-- TS 29.212 V20.0.0 §5.3.31; TS 29.212 V20.0.0 §5.3.31; reused in TS 29.272 V19.6.0 Table 7.3.1/2. -->
+        <!-- TS 29.212 V20.0.0 §5.3.31; TS 29.212 V20.0.0 §5.3.31; reused in TS 29.272 V20.0.0 Table 7.3.1/2. -->
         <avp name="RAT-Type" code="1032" vendor-id="10415" must="V" may="P" must-not="M" may-encrypt="Y">
             <data type="Enumerated">
                 <item code="0" name="WLAN"/>

@@ -16,9 +16,9 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 )
 
-// 3GPP TS 29.338 V19.3.0 §§5.3.2.3-5.3.2.8, Table 5.3.2.2/1.
+// 3GPP TS 29.338 V20.0.0 §§5.3.2.3-5.3.2.8, Table 5.3.2.2/1.
 func TestSMSGeneratedConstants(t *testing.T) {
-	// 3GPP TS 29.338 V19.3.0 §4.1, Tables 5.3.2.2/1 and 6.3.2.2/1.
+	// 3GPP TS 29.338 V20.0.0 §4.1, Tables 5.3.2.2/1 and 6.3.2.2/1.
 	for _, tc := range []struct {
 		name      string
 		got, want uint32
@@ -40,7 +40,7 @@ func TestSMSGeneratedConstants(t *testing.T) {
 func TestS6cMandatoryRoundTrip(t *testing.T) {
 	testDict :=
 
-		// 3GPP TS 29.338 V19.3.0 Tables 5.3.3.1/1 and 6.3.3.1/1.
+		// 3GPP TS 29.338 V20.0.0 Tables 5.3.3.1/1 and 6.3.3.1/1.
 
 		newTestDictionary(s6c.Dictionary(), sgd.Dictionary())
 	for _, code := range []uint32{8388647, 8388648, 8388649} {
@@ -50,7 +50,7 @@ func TestS6cMandatoryRoundTrip(t *testing.T) {
 	}
 }
 
-// 3GPP TS 29.338 V19.3.0 §§6.3.2.3-6.3.2.6, Table 6.3.2.2/1.
+// 3GPP TS 29.338 V20.0.0 §§6.3.2.3-6.3.2.6, Table 6.3.2.2/1.
 func TestSGdMandatoryRoundTrip(t *testing.T) {
 	testDict := newTestDictionary(s6c.Dictionary(), sgd.Dictionary())
 	for _, code := range []uint32{8388645, 8388646} {

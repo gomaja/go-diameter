@@ -37,7 +37,7 @@ func marshalRATType(t *testing.T, app uint32, parsers ...*dict.Parser) *AVP {
 // as V must, P may, M must not (TS 29.212 V20.0.0 Table 5.3.0.1). SWx
 // reuses it with a blank M-bit override (TS 29.273 V19.2.0 Table 8.2.3.0/2,
 // NOTE 1), so the Gx rule applies; S6a overrides it to M must (TS 29.272
-// V19.6.0 Table 7.3.1/2, NOTE 1).
+// V20.0.0 Table 7.3.1/2, NOTE 1).
 func TestRATTypeFlagsFollowEachApplication(t *testing.T) {
 	testDict := newTestDictionary(gx.Dictionary(), swx.Dictionary(), s6a.Dictionary())
 

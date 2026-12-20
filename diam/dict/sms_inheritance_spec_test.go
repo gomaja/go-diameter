@@ -11,7 +11,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 )
 
-// TS 29.272 V19.6.0 §7.3.1 and TS 29.273 V19.2.0 §8.2.3.0
+// TS 29.272 V20.0.0 §7.3.1 and TS 29.273 V19.2.0 §8.2.3.0
 // distinguish application requirements from incidental inherited extensions.
 // The fixture records the defining clauses and each application's applicability.
 func TestSMSInheritedApplicationSpec(t *testing.T) {

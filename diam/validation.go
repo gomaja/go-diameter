@@ -633,7 +633,7 @@ func invalidAVPFlags(flags uint8, definition *dict.AVP) bool {
 	// RFC 6733 §4.1: M requires understanding, not agreement with the
 	// dictionary's sending rule. This AVP is known; unknown mandatory AVPs
 	// are handled separately by UnknownMandatoryAVPs. See also 3GPP TS 29.272
-	// V19.6.0, Tables 7.3.1/1 and 7.3.1/2, NOTE 2 (ignore understood M).
+	// V20.0.0, Tables 7.3.1/1 and 7.3.1/2, NOTE 2 (ignore understood M).
 	// P is reserved for future security use (senders SHOULD clear it);
 	// reserved R bits SHOULD be ignored on receipt. Neither P nor R is
 	// rejected here.

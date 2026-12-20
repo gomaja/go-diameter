@@ -1,8 +1,8 @@
 {
-  "document": "3GPP TS 29.338 V19.3.0 (2025-09)",
-  "source": "https://www.3gpp.org/ftp/Specs/archive/29_series/29.338/29338-j30.zip",
-  "sha256": "d996894136580cf53f7451cb24ceffbcaa1c41bc985a078fe18724cc465160e0",
-  "docx_sha256": "abf8edd2b0aad6b279291f6436d1f10c2da10e003e799e79f398bbe808857226",
+  "document": "3GPP TS 29.338 V20.0.0 (2026-12)",
+  "source": "https://www.3gpp.org/ftp/Specs/archive/29_series/29.338/29338-k00.zip",
+  "sha256": "37edb59ce4f8fe37ca93c775b1f0f481630dee2ec979cae5c9466eea4c406694",
+  "docx_sha256": "679fb34d90fb4c679fc0a6e53d4b5f48c3191f10df06d45e32e4bf292f482880",
   "extraction_note": "Specific AVP tables and command grammars are extracted from Word XML. Definitions include the recursive source-pinned closure and inherited SMS definitions. RFC metadata is transcribed from the cited clauses.",
   "application": 16777312,
   "avps": [
@@ -1993,7 +1993,7 @@
     {
       "name": "SM-RP-MTI",
       "code": 3308,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.2",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.2",
       "type": "Enumerated",
       "vendor": 10415,
       "must": "M,V",
@@ -2010,7 +2010,7 @@
     {
       "name": "SM-RP-SMEA",
       "code": 3309,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.3",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.3",
       "type": "OctetString",
       "vendor": 10415,
       "must": "M,V",
@@ -2023,7 +2023,7 @@
     {
       "name": "SRR-Flags",
       "code": 3310,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.4",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.4",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "M,V",
@@ -2036,7 +2036,7 @@
     {
       "name": "SM-Delivery-Not-Intended",
       "code": 3311,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.5",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.5",
       "type": "Enumerated",
       "vendor": 10415,
       "must": "M,V",
@@ -2053,7 +2053,7 @@
     {
       "name": "MWD-Status",
       "code": 3312,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.8",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.8",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "M,V",
@@ -2066,7 +2066,7 @@
     {
       "name": "MME-Absent-User-Diagnostic-SM",
       "code": 3313,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.9",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.9",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "M,V",
@@ -2079,7 +2079,7 @@
     {
       "name": "MSC-Absent-User-Diagnostic-SM",
       "code": 3314,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.10",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.10",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "M,V",
@@ -2092,7 +2092,7 @@
     {
       "name": "SGSN-Absent-User-Diagnostic-SM",
       "code": 3315,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.11",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.11",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "M,V",
@@ -2105,7 +2105,7 @@
     {
       "name": "SM-Delivery-Outcome",
       "code": 3316,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.14",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.14",
       "type": "Grouped",
       "vendor": 10415,
       "must": "M,V",
@@ -2170,7 +2170,7 @@
     {
       "name": "MME-SM-Delivery-Outcome",
       "code": 3317,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.15",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.15",
       "type": "Grouped",
       "vendor": 10415,
       "must": "M,V",
@@ -2200,7 +2200,7 @@
     {
       "name": "SM-Delivery-Cause",
       "code": 3321,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.19",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.19",
       "type": "Enumerated",
       "vendor": 10415,
       "must": "M,V",
@@ -2218,7 +2218,7 @@
     {
       "name": "Absent-User-Diagnostic-SM",
       "code": 3322,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.20",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.20",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "M,V",
@@ -2231,7 +2231,7 @@
     {
       "name": "MSC-SM-Delivery-Outcome",
       "code": 3318,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.16",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.16",
       "type": "Grouped",
       "vendor": 10415,
       "must": "M,V",
@@ -2261,7 +2261,7 @@
     {
       "name": "SGSN-SM-Delivery-Outcome",
       "code": 3319,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.17",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.17",
       "type": "Grouped",
       "vendor": 10415,
       "must": "M,V",
@@ -2291,7 +2291,7 @@
     {
       "name": "IP-SM-GW-SM-Delivery-Outcome",
       "code": 3320,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.18",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.18",
       "type": "Grouped",
       "vendor": 10415,
       "must": "M,V",
@@ -2321,7 +2321,7 @@
     {
       "name": "SMSF-3GPP-SM-Delivery-Outcome",
       "code": 3336,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.27",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.27",
       "type": "Grouped",
       "vendor": 10415,
       "must": "V",
@@ -2351,7 +2351,7 @@
     {
       "name": "SMSF-Non-3GPP-SM-Delivery-Outcome",
       "code": 3337,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.28",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.28",
       "type": "Grouped",
       "vendor": 10415,
       "must": "V",
@@ -2381,7 +2381,7 @@
     {
       "name": "RDR-Flags",
       "code": 3323,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.21",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.21",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "V",
@@ -2394,7 +2394,7 @@
     {
       "name": "Maximum-UE-Availability-Time",
       "code": 3329,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.22",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.22",
       "type": "Time",
       "vendor": 10415,
       "must": "V",
@@ -2407,7 +2407,7 @@
     {
       "name": "SMS-GMSC-Alert-Event",
       "code": 3333,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.23",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.23",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "V",
@@ -2420,7 +2420,7 @@
     {
       "name": "SMSF-3GPP-Absent-User-Diagnostic-SM",
       "code": 3334,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.25",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.25",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "V",
@@ -2433,7 +2433,7 @@
     {
       "name": "SMSF-Non-3GPP-Absent-User-Diagnostic-SM",
       "code": 3335,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.26",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.26",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "V",
@@ -2446,7 +2446,7 @@
     {
       "name": "SMSF-3GPP-Number",
       "code": 3338,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.29",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.29",
       "type": "OctetString",
       "vendor": 10415,
       "must": "V",
@@ -2459,7 +2459,7 @@
     {
       "name": "SMSF-Non-3GPP-Number",
       "code": 3339,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.30",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.30",
       "type": "OctetString",
       "vendor": 10415,
       "must": "V",
@@ -2472,7 +2472,7 @@
     {
       "name": "SMSF-3GPP-Name",
       "code": 3340,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.31",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.31",
       "type": "DiameterIdentity",
       "vendor": 10415,
       "must": "V",
@@ -2485,7 +2485,7 @@
     {
       "name": "SMSF-Non-3GPP-Name",
       "code": 3341,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.32",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.32",
       "type": "DiameterIdentity",
       "vendor": 10415,
       "must": "V",
@@ -2498,7 +2498,7 @@
     {
       "name": "SMSF-3GPP-Realm",
       "code": 3342,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.33",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.33",
       "type": "DiameterIdentity",
       "vendor": 10415,
       "must": "V",
@@ -2511,7 +2511,7 @@
     {
       "name": "SMSF-Non-3GPP-Realm",
       "code": 3343,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.34",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.34",
       "type": "DiameterIdentity",
       "vendor": 10415,
       "must": "V",
@@ -2524,7 +2524,7 @@
     {
       "name": "SMSF-3GPP-Address",
       "code": 3344,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.35",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.35",
       "type": "Grouped",
       "vendor": 10415,
       "must": "V",
@@ -2575,7 +2575,7 @@
     {
       "name": "SMSF-3GPP-SBI-Support-Indicator",
       "code": 3346,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.37",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.37",
       "type": "Enumerated",
       "vendor": 10415,
       "must": "V",
@@ -2592,7 +2592,7 @@
     {
       "name": "SMSF-Non-3GPP-Address",
       "code": 3345,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.36",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.36",
       "type": "Grouped",
       "vendor": 10415,
       "must": "V",
@@ -2643,7 +2643,7 @@
     {
       "name": "SMSF-Non-3GPP-SBI-Support-Indicator",
       "code": 3347,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.38",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.38",
       "type": "Enumerated",
       "vendor": 10415,
       "must": "V",
@@ -2660,7 +2660,7 @@
     {
       "name": "IP-SM-GW-SBI-Support-Indicator",
       "code": 3348,
-      "section": "3GPP TS 29.338 V19.3.0 §5.3.3.39",
+      "section": "3GPP TS 29.338 V20.0.0 §5.3.3.39",
       "type": "Enumerated",
       "vendor": 10415,
       "must": "V",
@@ -2677,7 +2677,7 @@
     {
       "name": "SC-Address",
       "code": 3300,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.2",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.2",
       "type": "OctetString",
       "vendor": 10415,
       "must": "M,V",
@@ -2690,7 +2690,7 @@
     {
       "name": "SM-RP-UI",
       "code": 3301,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.3",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.3",
       "type": "OctetString",
       "vendor": 10415,
       "must": "M,V",
@@ -2703,7 +2703,7 @@
     {
       "name": "TFR-Flags",
       "code": 3302,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.4",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.4",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "M,V",
@@ -2716,7 +2716,7 @@
     {
       "name": "SM-Delivery-Failure-Cause",
       "code": 3303,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.5",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.5",
       "type": "Grouped",
       "vendor": 10415,
       "must": "M,V",
@@ -2753,7 +2753,7 @@
     {
       "name": "SM-Enumerated-Delivery-Failure-Cause",
       "code": 3304,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.6",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.6",
       "type": "Enumerated",
       "vendor": 10415,
       "must": "M,V",
@@ -2775,7 +2775,7 @@
     {
       "name": "SM-Diagnostic-Info",
       "code": 3305,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.7",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.7",
       "type": "OctetString",
       "vendor": 10415,
       "must": "M,V",
@@ -2788,7 +2788,7 @@
     {
       "name": "SM-Delivery-Timer",
       "code": 3306,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.10",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.10",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "M,V",
@@ -2801,7 +2801,7 @@
     {
       "name": "SM-Delivery-Start-Time",
       "code": 3307,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.11",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.11",
       "type": "Time",
       "vendor": 10415,
       "must": "M,V",
@@ -2814,7 +2814,7 @@
     {
       "name": "SMSMI-Correlation-ID",
       "code": 3324,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.13",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.13",
       "type": "Grouped",
       "vendor": 10415,
       "must": "V",
@@ -2858,7 +2858,7 @@
     {
       "name": "HSS-ID",
       "code": 3325,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.14",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.14",
       "type": "UTF8String",
       "vendor": 10415,
       "must": "V",
@@ -2871,7 +2871,7 @@
     {
       "name": "Originating-SIP-URI",
       "code": 3326,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.15",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.15",
       "type": "UTF8String",
       "vendor": 10415,
       "must": "V",
@@ -2884,7 +2884,7 @@
     {
       "name": "Destination-SIP-URI",
       "code": 3327,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.16",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.16",
       "type": "UTF8String",
       "vendor": 10415,
       "must": "V",
@@ -2897,7 +2897,7 @@
     {
       "name": "OFR-Flags",
       "code": 3328,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.12",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.12",
       "type": "Unsigned32",
       "vendor": 10415,
       "must": "V",
@@ -2910,7 +2910,7 @@
     {
       "name": "Maximum-Retransmission-Time",
       "code": 3330,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.17",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.17",
       "type": "Time",
       "vendor": 10415,
       "must": "V",
@@ -2923,7 +2923,7 @@
     {
       "name": "Requested-Retransmission-Time",
       "code": 3331,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.18",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.18",
       "type": "Time",
       "vendor": 10415,
       "must": "V",
@@ -2936,7 +2936,7 @@
     {
       "name": "SMS-GMSC-Address",
       "code": 3332,
-      "section": "3GPP TS 29.338 V19.3.0 §6.3.3.19",
+      "section": "3GPP TS 29.338 V20.0.0 §6.3.3.19",
       "type": "OctetString",
       "vendor": 10415,
       "must": "V",
@@ -2955,7 +2955,7 @@
       "may": "",
       "must_not": "V",
       "section": "RFC 6733 (October 2012) §8.14",
-      "flag_source": "3GPP TS 29.338 V19.3.0 Table 5.3.3.1/2"
+      "flag_source": "3GPP TS 29.338 V20.0.0 Table 5.3.3.1/2"
     },
     {
       "name": "MSISDN",
@@ -3075,7 +3075,7 @@
           "abnf": "*[AVP]"
         }
       ],
-      "grammar_source": "3GPP TS 29.338 V19.3.0 §5.3.3.6"
+      "grammar_source": "3GPP TS 29.338 V20.0.0 §5.3.3.6"
     },
     {
       "name": "SGSN-Name",
@@ -3108,7 +3108,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.102"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.102"
     },
     {
       "name": "MME-Name",
@@ -3131,7 +3131,7 @@
       "must_not": "",
       "may_encrypt": "N",
       "section": "3GPP TS 29.173 V19.0.0 §6.4.12",
-      "flag_source": "3GPP TS 29.338 V19.3.0 Table 5.3.3.1/2"
+      "flag_source": "3GPP TS 29.338 V20.0.0 Table 5.3.3.1/2"
     },
     {
       "name": "MME-Number-for-MT-SMS",
@@ -3142,8 +3142,8 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.159",
-      "flag_source": "3GPP TS 29.338 V19.3.0 Table 5.3.3.1/2"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.159",
+      "flag_source": "3GPP TS 29.338 V20.0.0 Table 5.3.3.1/2"
     },
     {
       "name": "MSC-Number",
@@ -3257,7 +3257,7 @@
           "abnf": "*[AVP]"
         }
       ],
-      "grammar_source": "3GPP TS 29.338 V19.3.0 §5.3.3.7"
+      "grammar_source": "3GPP TS 29.338 V20.0.0 §5.3.3.7"
     },
     {
       "name": "User-Identifier",
@@ -3418,7 +3418,7 @@
         "14": "PRIORITY_14",
         "15": "PRIORITY_15"
       },
-      "flag_source": "3GPP TS 29.338 V19.3.0 Table 5.3.3.1/2"
+      "flag_source": "3GPP TS 29.338 V20.0.0 Table 5.3.3.1/2"
     },
     {
       "name": "MPS-Priority",
@@ -3429,8 +3429,8 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.131",
-      "flag_source": "3GPP TS 29.338 V19.3.0 Table 5.3.3.1/2"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.131",
+      "flag_source": "3GPP TS 29.338 V20.0.0 Table 5.3.3.1/2"
     },
     {
       "name": "EPS-Location-Information",
@@ -3441,7 +3441,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.111",
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.111",
       "rules": [
         {
           "name": "MME-Location-Information",
@@ -3472,7 +3472,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.115",
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.115",
       "rules": [
         {
           "name": "E-UTRAN-Cell-Global-Identity",
@@ -3545,7 +3545,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.117"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.117"
     },
     {
       "name": "Tracking-Area-Identity",
@@ -3556,7 +3556,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.118"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.118"
     },
     {
       "name": "Geographical-Information",
@@ -3567,7 +3567,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.123"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.123"
     },
     {
       "name": "Geodetic-Information",
@@ -3578,7 +3578,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.124"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.124"
     },
     {
       "name": "Current-Location-Retrieved",
@@ -3589,7 +3589,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.125",
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.125",
       "items": {
         "0": "ACTIVE-LOCATION-RETRIEVAL"
       }
@@ -3603,7 +3603,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.126"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.126"
     },
     {
       "code": 2319,
@@ -3650,7 +3650,7 @@
       "may": "",
       "must_not": "",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.79"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.79"
     },
     {
       "code": 2317,
@@ -3713,7 +3713,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.116",
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.116",
       "rules": [
         {
           "name": "Cell-Global-Identity",
@@ -3786,7 +3786,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.119"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.119"
     },
     {
       "name": "Location-Area-Identity",
@@ -3797,7 +3797,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.121"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.121"
     },
     {
       "name": "Service-Area-Identity",
@@ -3808,7 +3808,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.122"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.122"
     },
     {
       "name": "Routing-Area-Identity",
@@ -3819,7 +3819,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.120"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.120"
     },
     {
       "name": "NR-Cell-Global-Identity",
@@ -3830,7 +3830,7 @@
       "may": "",
       "must_not": "M",
       "may_encrypt": "N",
-      "section": "3GPP TS 29.272 V19.6.0 §7.3.251"
+      "section": "3GPP TS 29.272 V20.0.0 §7.3.251"
     },
     {
       "name": "Session-Id",
@@ -4095,10 +4095,10 @@
       "docx_sha256": "0e5fe2d61424e589a73cabbc35661cf2c65a0d96ac5e96f316a14a9bf806c603"
     },
     {
-      "document": "3GPP TS 29.272 V19.6.0",
-      "source": "https://www.3gpp.org/ftp/Specs/archive/29_series/29.272/29272-j60.zip",
-      "archive_sha256": "c40fd1834046f87655f4c7c1acd137b0f8f658a91f6cc83a215592ca8326a4b1",
-      "docx_sha256": "1971ddf58ac66eec71425f58f915526964cbaab73c2ac7c262debd198b21426e"
+      "document": "3GPP TS 29.272 V20.0.0",
+      "source": "https://www.3gpp.org/ftp/Specs/archive/29_series/29.272/29272-k00.zip",
+      "archive_sha256": "11990fa6d0083a331af75066404e1809dbd234db7e5002251be43a774e20d0d0",
+      "docx_sha256": "ac2f2e9a1a9d603ab36258a7114689c7d274370cb0d76b7dba331a2ee78d4936"
     },
     {
       "document": "3GPP TS 29.229 V19.1.0",

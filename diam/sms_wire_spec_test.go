@@ -144,7 +144,7 @@ func smsSample(t testing.TB, defs map[string]smsWireDef, def smsWireDef, depth i
 		}
 		return g
 	case "Enumerated":
-		// TS 29.338 V19.3.0 §4.5 requires NO_STATE_MAINTAINED.
+		// TS 29.338 V20.0.0 §4.5 requires NO_STATE_MAINTAINED.
 		if def.Name == "Auth-Session-State" {
 			return datatype.Enumerated(1)
 		}
@@ -210,7 +210,7 @@ func smsAssertTree(t *testing.T, got, want *AVP) {
 	}
 }
 
-// TS 29.338 V19.3.0 Tables 5.3.3.1/1 and 6.3.3.1/1, and each Grouped
+// TS 29.338 V20.0.0 Tables 5.3.3.1/1 and 6.3.3.1/1, and each Grouped
 // AVP clause: exercise every fixture definition and every named group member.
 func TestSMSAVPWireSpec(t *testing.T) {
 	testDict := newTestDictionary(s6c.Dictionary(), sgd.Dictionary())
@@ -290,7 +290,7 @@ func smsCommandSample(t testing.TB, f smsWireFixture, defs map[string]smsWireDef
 	return m
 }
 
-// TS 29.338 V19.3.0 §§5.3.2.3–5.3.2.8 and 6.3.2.3–6.3.2.6:
+// TS 29.338 V20.0.0 §§5.3.2.3–5.3.2.8 and 6.3.2.3–6.3.2.6:
 // ten exact CCFs, fixed Session-Id, PXY, mandatory members, and singleton bounds.
 func TestSMSCommandWireSpec(t *testing.T) {
 	testDict := newTestDictionary(s6c.Dictionary(), sgd.Dictionary())
@@ -367,7 +367,7 @@ func TestSMSCommandWireSpec(t *testing.T) {
 	}
 }
 
-// TS 29.338 V19.3.0 §§5.3.3.6–5.3.3.7, 5.3.3.14–5.3.3.18,
+// TS 29.338 V20.0.0 §§5.3.3.6–5.3.3.7, 5.3.3.14–5.3.3.18,
 // 5.3.3.27–5.3.3.28, 5.3.3.35–5.3.3.36, 6.3.3.5, 6.3.3.13:
 // each printed *[AVP] is an extension point; groups without it are closed.
 func TestSMSGroupedGrammarBoundaries(t *testing.T) {
@@ -423,7 +423,7 @@ func TestSMSGroupedGrammarBoundaries(t *testing.T) {
 	}
 }
 
-// TS 29.338 V19.3.0: seed decoding with every specific/reused definition
+// TS 29.338 V20.0.0: seed decoding with every specific/reused definition
 // and all ten command bodies, including the recursive location grammars.
 func FuzzSMSDictionaryMessages(f *testing.F) {
 	testDict := newTestDictionary(s6c.Dictionary(), sgd.Dictionary())
