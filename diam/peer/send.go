@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -133,28 +134,53 @@ func (m *Manager) selectPeer(msg *diam.Message, excluded map[*actor]bool) (*acto
 		}
 		return nil, nil, ErrUnableToDeliver
 	}
-	peers, ok := m.routes.Load().entries[routeKey{realm: realm, app: msg.Header.ApplicationID}]
-	dynamic := m.dynamicRoutes[routeKey{realm: realm, app: msg.Header.ApplicationID}]
-	if !ok && len(dynamic) == 0 {
-		if host != "" {
-			return nil, nil, ErrUnableToDeliver
-		}
+	a, s, err := m.selectRouteLocked(realm, msg.Header.ApplicationID, msg, excluded)
+	if host != "" && errors.Is(err, ErrNoRoute) {
+		return nil, nil, ErrUnableToDeliver
+	}
+	return a, s, err
+}
+
+// selectRouteLocked requires m.mu.RLock and the normalized destination realm.
+// A nil message queries realm and application eligibility only.
+func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message, excluded map[*actor]bool) (*actor, *session, error) {
+	if realm == "" {
 		return nil, nil, ErrNoRoute
+	}
+	if strings.ContainsAny(realm, "* ") {
+		return nil, nil, ErrInvalidRequest
+	}
+
+	// RFC 6733 §2.7: only an unmatched request uses the default. Even
+	// expired dynamic entries count as matches until discovery removes them.
+	table := m.routes.Load()
+	key := routeKey{realm: realm, app: app}
+	peers, exact := table.entries[key]
+	dynamic := m.dynamicRoutes[key]
+	if !exact && len(dynamic) == 0 {
+		var found bool
+		peers, found = table.entries[routeKey{app: app}]
+		if !found {
+			return nil, nil, ErrNoRoute
+		}
+	}
+
+	candidate := func(a *actor) *session {
+		if excluded[a] || !a.discoveryRealm(realm) || (msg != nil && !a.discoveryMessageIdentities(msg)) {
+			return nil
+		}
+		return m.usable(a, app)
 	}
 	for _, name := range peers {
 		a := m.peers[name]
-		if excluded[a] || !a.discoveryRealm(realm) || !a.discoveryMessageIdentities(msg) {
-			continue
-		}
-		if s := m.usable(a, msg.Header.ApplicationID); s != nil {
+		if s := candidate(a); s != nil {
 			return a, s, nil
 		}
 	}
 	for _, r := range dynamic {
-		a := r.actor
-		if !excluded[a] && a.discoveryMessageIdentities(msg) && m.cfg.Now().Before(r.expires) {
-			if s := m.usable(a, msg.Header.ApplicationID); s != nil {
-				return a, s, nil
+		if m.cfg.Now().Before(r.expires) {
+			if s := candidate(r.actor); s != nil {
+				return r.actor, s, nil
 			}
 		}
 	}

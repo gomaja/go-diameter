@@ -390,10 +390,19 @@ func TestAnswerMatchingRejectsWrongGenerationAndIdentifiers(t *testing.T) {
 }
 
 func TestFailoverKeepsEndToEndAndSetsTOnlyOnRetry(t *testing.T) {
+	for _, realm := range []datatype.DiameterIdentity{"example.net", DefaultRealm} {
+		t.Run(string(realm), func(t *testing.T) {
+			testRouteFailover(t, realm)
+		})
+	}
+}
+
+func testRouteFailover(t *testing.T, realm datatype.DiameterIdentity) {
+	t.Helper()
 	for _, winner := range []int{0, 1} {
 		t.Run(string(rune('A'+winner)), func(t *testing.T) {
 			m, actors, sessions := outboundTestManager(t)
-			if err := m.SetRoutes([]Route{{Realm: "example.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"a.example.net", "b.example.net"}}}); err != nil {
+			if err := m.SetRoutes([]Route{{Realm: realm, ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"a.example.net", "b.example.net"}}}); err != nil {
 				t.Fatal(err)
 			}
 			result := sendAsync(m, context.Background(), outboundRequest("target.example.net", "example.net"))
