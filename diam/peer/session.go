@@ -144,6 +144,7 @@ type session struct {
 	held                  []heldInput // bounded by Manager.ingressQueueCap; guarded by coreMu
 	heldClosed            bool        // guarded by coreMu; prevents post-close Hold installation
 	beforeHoldInstall     func()      // test-only hook between trackConnectionWork and held install
+	beforeRoutingPublish  func()      // test-only barrier after CEA replay
 	beforeOverloadAddWork func()      // test-only hook before overload Manager.tryAddWork
 	replayingWorkDone     func()      // actor-only transport work token during replayHeld
 	coreEffects           []protocol.Effect
@@ -154,6 +155,7 @@ type session struct {
 	retired               atomic.Bool
 	closing               atomic.Bool // logical Closing, before DPR/DPA effects
 	terminal              atomic.Bool // committed rejection or local close, before transport completion
+	dpaCompleted          atomic.Bool // local DPR/DPA completed; closeOwnedSessions should close directly without waiting on s.closed
 	retireErr             error
 	acceptCleaned         bool // guarded by Manager.mu
 	admitted              atomic.Bool
@@ -541,7 +543,7 @@ func (s *session) writeOne(w writeRequest) bool {
 			return false
 		}
 		attempt, ok := w.pending.entries[s]
-		if !ok {
+		if !ok || attempt.actor != nil && attempt.actor.removal.Load() != nil {
 			s.m.pendingMu.Unlock()
 			return false
 		}
@@ -597,7 +599,7 @@ func (s *session) writeOne(w writeRequest) bool {
 			return false
 		}
 		attempt, ok := w.pending.entries[s]
-		if !ok {
+		if !ok || attempt.actor != nil && attempt.actor.removal.Load() != nil {
 			s.m.pendingMu.Unlock()
 			return false
 		}

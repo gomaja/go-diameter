@@ -137,8 +137,9 @@ type Endpoint struct {
 	SCTPPartialReliability bool
 }
 type PeerConfig struct {
-	Host            datatype.DiameterIdentity
-	Endpoints       []Endpoint
+	Host      datatype.DiameterIdentity
+	Endpoints []Endpoint
+	// NoAutoReconnect disables retries. Endpoints still get one initial dial.
 	NoAutoReconnect bool
 	// Watchdog optionally overrides Timers.TwInit and/or the SCTP outbound
 	// stream used for DWR probes to this peer. Nil inherits Manager defaults.
@@ -636,9 +637,11 @@ func compareIdentity(a, b datatype.DiameterIdentity) int {
 	return strings.Compare(identity(a), identity(b))
 }
 
+// AddPeer registers a static peer before or after Start. A running manager
+// immediately schedules the initial dial for peers with endpoints.
 func (m *Manager) AddPeer(cfg PeerConfig) error {
-	if len(cfg.Host) == 0 {
-		return errors.New("peer: empty peer Host")
+	if err := validateStaticHost(cfg.Host); err != nil {
+		return err
 	}
 	validated, err := m.validatePeerOverrides(cfg)
 	if err != nil {
@@ -662,24 +665,51 @@ func (m *Manager) AddPeer(cfg PeerConfig) error {
 			copyCfg.Endpoints[i].TLSConfig = e.TLSConfig.Clone()
 		}
 	}
+	a := &actor{m: m, cfg: copyCfg, removalWake: make(chan struct{}, 1), events: make(chan event, m.cfg.Limits.Events), done: make(chan struct{}), state: Closed}
+	running, err := m.registerStatic(a)
+	if err != nil {
+		return err
+	}
+	// Publish before the actor can process any queued event, including a
+	// concurrent Start or inbound CER. Observer overflow logging can block.
+	a.notify(nil)
+	go a.run()
+	if running && len(a.cfg.Endpoints) != 0 {
+		a.post(event{kind: start})
+	}
+	return nil
+}
+
+func (m *Manager) registerStatic(a *actor) (bool, error) {
+	m.drainMu.RLock()
+	defer m.drainMu.RUnlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.started || m.closing {
-		return errors.New("peer: AddPeer after Start or Close")
+	if m.closing {
+		return false, net.ErrClosed
 	}
-	key := identity(cfg.Host)
+	if m.isDraining() {
+		return false, ErrDraining
+	}
+	if m.started && m.runCtx.Err() != nil {
+		return false, ErrManagerNotRunning
+	}
+	key := identity(a.cfg.Host)
 	if key == identity(m.cfg.Settings.OriginHost) {
-		return errors.New("peer: local and peer Origin-Host collide")
+		return false, errors.New("peer: local and peer Origin-Host collide")
 	}
-	if _, ok := m.peers[key]; ok {
-		return fmt.Errorf("peer: duplicate Host %s", cfg.Host)
+	if existing := m.peers[key]; existing != nil {
+		if existing.removal.Load() != nil {
+			return false, ErrPeerRemoving
+		}
+		return false, fmt.Errorf("peer: duplicate Host %s", a.cfg.Host)
 	}
-	a := &actor{m: m, cfg: copyCfg, events: make(chan event, m.cfg.Limits.Events), done: make(chan struct{}), state: Closed}
-	a.publish(nil)
+	a.snapshotValue.Store(PeerSnapshot{Host: a.cfg.Host, State: Closed, Watchdog: WatchdogInitial})
 	m.peers[key] = a
 	m.wg.Add(1)
-	go a.run()
-	return nil
+	// Start takes its snapshot under the same lock. Exactly one caller
+	// owns the initial dial, even if the actor hasn't started running yet.
+	return m.started, nil
 }
 
 // BindServer installs the manager before Serve and preserves existing hooks.
@@ -739,7 +769,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 	for _, a := range actors {
-		if len(a.cfg.Endpoints) > 0 {
+		if len(a.cfg.Endpoints) > 0 && !a.retiring.Load() {
 			a.post(event{kind: start})
 		}
 	}
@@ -761,17 +791,20 @@ func (m *Manager) Peers() []PeerSnapshot {
 
 func (m *Manager) isDraining() bool { return m.draining.Load() }
 
-func (m *Manager) tryAdmitAppWork(counter *atomic.Int64) bool {
-	if m.draining.Load() || m.isClosing() {
+func (m *Manager) tryAdmitAppWork(counter *atomic.Int64, owner *actor) bool {
+	m.drainMu.RLock()
+	defer m.drainMu.RUnlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.draining.Load() || m.closing || owner != nil && owner.retiring.Load() {
 		return false
 	}
-	m.drainMu.RLock()
-	if m.draining.Load() || m.isClosing() {
-		m.drainMu.RUnlock()
-		return false
+	// Publish handler ownership before removal can acquire mu, including
+	// requests replayed before the active session is published.
+	if owner != nil {
+		owner.handlersInFlight.Add(1)
 	}
 	counter.Add(1)
-	m.drainMu.RUnlock()
 	return true
 }
 
@@ -1066,12 +1099,25 @@ func (m *Manager) logger() *slog.Logger {
 	return slog.Default()
 }
 func (m *Manager) notify(e PeerEvent) {
+	if !m.queueEvent(e) {
+		m.logDroppedEvent(e)
+	}
+}
+
+// queueEvent allows registration changes and event ordering to share m.mu.
+// Log overflow only after releasing the lock.
+func (m *Manager) queueEvent(e PeerEvent) bool {
 	select {
 	case m.callbackQ <- e:
+		return true
 	default:
-		m.logger().LogAttrs(context.Background(), slog.LevelWarn, "peer: event queue full; event dropped",
-			slog.String("peer_host", string(e.Peer.Host)), slog.Any("error", e.Reason))
+		return false
 	}
+}
+
+func (m *Manager) logDroppedEvent(e PeerEvent) {
+	m.logger().LogAttrs(context.Background(), slog.LevelWarn, "peer: event queue full; event dropped",
+		slog.String("peer_host", string(e.Peer.Host)), slog.Any("error", e.Reason))
 }
 
 func (m *Manager) unregister(s *session) {

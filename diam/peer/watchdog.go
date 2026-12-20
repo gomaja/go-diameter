@@ -68,7 +68,7 @@ func (a *actor) reconnectInterval() time.Duration {
 	return d
 }
 func (a *actor) scheduleReconnect() {
-	if !a.leaseLive() || a.m.isClosing() || a.ownStop || a.suppressReconnect || a.cfg.NoAutoReconnect || len(a.cfg.Endpoints) == 0 || !a.m.hasStarted() {
+	if a.retiring.Load() || !a.leaseLive() || a.m.isClosing() || a.ownStop || a.suppressReconnect || a.cfg.NoAutoReconnect || len(a.cfg.Endpoints) == 0 || !a.m.hasStarted() {
 		return
 	}
 	a.stopReconnect()
@@ -82,7 +82,7 @@ func (a *actor) scheduleReconnect() {
 func (a *actor) reconnectTick() {
 	// RFC 3539 Appendix A INITIAL/DOWN Timer expires: AttemptOpen. RFC 6733 §12
 	// supplies Tc as the retry timer while there is no live connection.
-	if !a.leaseLive() || a.state != Closed || a.m.isClosing() || a.ownStop || a.suppressReconnect || len(a.cfg.Endpoints) == 0 || !a.m.hasStarted() {
+	if a.retiring.Load() || !a.leaseLive() || a.state != Closed || a.m.isClosing() || a.ownStop || a.suppressReconnect || len(a.cfg.Endpoints) == 0 || !a.m.hasStarted() {
 		return
 	}
 	if a.dialing {

@@ -23,6 +23,7 @@ func TestNonblockingSendsHaveDocumentedReason(t *testing.T) {
 		"peer/session.go:s.ingress":         "Queue overflow is reported and the connection closes.",
 		"peer/session.go:s.writes":          "Queue overflow is returned to the writer for reporting and closure.",
 		"peer/manager.go:m.callbackQ":       "Dropped peer events are explicitly logged before returning.",
+		"peer/static_peer.go:a.removalWake": "Removal wake-ups coalesce because the actor rechecks pending requests and handlers.",
 		"peer/actor.go:a.stopSessionNotify": "Session-stop wake-up coalesces; targeted sessions are already appended under stopSessionMu.",
 	}
 	seen := make(map[string]bool)

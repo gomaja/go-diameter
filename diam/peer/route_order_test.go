@@ -24,7 +24,7 @@ func TestDiscoveryRouteOrder(t *testing.T) {
 		a.publish(nil)
 	}
 	request := outboundRequest("", "example.net")
-	choose := func(want *actor, excluded map[*actor]bool) {
+	choose := func(want *actor, excluded map[string]bool) {
 		t.Helper()
 		for range 256 {
 			got, _, err := m.selectPeer(request, excluded)
@@ -34,7 +34,7 @@ func TestDiscoveryRouteOrder(t *testing.T) {
 		}
 	}
 	choose(actors[1], nil)
-	choose(actors[0], map[*actor]bool{actors[1]: true})
+	choose(actors[0], map[string]bool{identity(actors[1].cfg.Host): true})
 	fixtureSetHealth(actors[1], WatchdogSuspect)
 	actors[1].publish(nil)
 	choose(actors[0], nil)

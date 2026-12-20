@@ -266,7 +266,7 @@ func TestManagerSendAdmissionFailureRecord(t *testing.T) {
 	for len(s.writes) < cap(s.writes) {
 		s.writes <- writeRequest{}
 	}
-	p := &pendingRequest{msg: outboundRequest("a.example.net", "example.net"), attempted: make(map[*actor]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
+	p := &pendingRequest{msg: outboundRequest("a.example.net", "example.net"), attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
 	if err := m.reserveAndSend(p, a, s, false, false); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("reserveAndSend err = %v, want ErrQueueFull", err)
 	}

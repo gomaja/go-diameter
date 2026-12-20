@@ -79,7 +79,7 @@ func TestDefaultRouteSelection(t *testing.T) {
 		checkHostlessRoute(t, m, realm, 4, nil, ErrInvalidRequest)
 	}
 	checkHostlessRoute(t, m, "EXAMPLE.net", 4, sessions[0], nil)
-	excluded := map[*actor]bool{actors[0]: true}
+	excluded := map[string]bool{identity(actors[0].cfg.Host): true}
 	for _, req := range []*diam.Message{outboundRequest("", "example.net"), outboundRequest("a.example.net", "other.net")} {
 		if _, _, err := m.selectPeer(req, excluded); !errors.Is(err, ErrUnableToDeliver) {
 			t.Fatalf("excluded peer: %v", err)
