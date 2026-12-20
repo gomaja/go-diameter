@@ -311,7 +311,7 @@ func (c *conn) closeSignal(monitor bool) <-chan struct{} {
 	gone := c.clientGone
 	c.mu.Unlock()
 	if !gone {
-		_, multi := c.rwc.(MultistreamConn)
+		multi := isMessageTransport(c.rwc)
 		if monitor || multi {
 			c.owner.monitor(c)
 		} else {
@@ -342,6 +342,7 @@ func (c *conn) notifyClientGone() {
 func (srv *Server) newConn(rwc net.Conn) *conn {
 	_ = srv.initRuntime()
 	p := &physicalConn{server: srv, rwc: rwc, original: rwc, done: make(chan struct{}), shutdownDone: make(chan struct{})}
+	p.kind = kindOf(rwc)
 	c := p.newGeneration(nil)
 	p.current = c
 	if tlsConn, ok := rwc.(*tls.Conn); ok {
@@ -368,10 +369,8 @@ func (c *conn) readMessage() (m *Message, err error) {
 		}
 	}
 	snap := c.decodeSnapshot()
-	if msc, isMulti := c.rwc.(MultistreamConn); isMulti {
-		// If it's a multi-stream association - reset the stream to "undefined" prior to reading next message
-		msc.ResetCurrentStream()
-		m, err = readFrame(msc, c.dictionary(), snap, c.server.DecodeLimits, c, deadline) // MultistreamConn has its own buffering
+	if isMessageTransport(c.rwc) {
+		m, err = readFrame(c.rwc, c.dictionary(), snap, c.server.DecodeLimits, c, deadline)
 	} else {
 		m, err = readFrame(c.buf.Reader, c.dictionary(), snap, c.server.DecodeLimits, c, deadline)
 	}
@@ -440,8 +439,13 @@ func (c *conn) serveContext(ctx context.Context) {
 		cb(c.writer)
 	}
 	c.finishInit(true)
+	var undelivered *resource.Permit
+	defer func() { undelivered.Release() }()
 	for {
 		m, err := c.readMessage()
+		if m != nil {
+			undelivered = m.buffered
+		}
 		if err != nil {
 			var restart *TransportRestartError
 			if errors.As(err, &restart) {
@@ -527,6 +531,7 @@ func (c *conn) serveContext(ctx context.Context) {
 				p.admission.authenticate(c)
 			}
 		}
+		undelivered = nil
 		c.dispatch(m)
 	}
 }
@@ -782,6 +787,14 @@ func isBaseControlMessage(m *Message) bool {
 // via a per-connection semaphore; a negative value is unbounded (bounded by
 // shutdownWorkerLimit during Shutdown drainage).
 func (c *conn) dispatch(m *Message) {
+	permit := m.buffered
+	m.buffered = nil
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			permit.Release()
+		}
+	}()
 	if c.retirement.Load() != 0 {
 		return
 	}
@@ -809,7 +822,6 @@ func (c *conn) dispatch(m *Message) {
 		return
 	}
 	var work *resource.Work
-	handedOff := false
 	defer func() {
 		if !handedOff {
 			work.Release()
@@ -960,6 +972,7 @@ func (c *conn) dispatch(m *Message) {
 	c.hwg.Add(1)
 	go func() {
 		defer c.hwg.Done()
+		defer permit.Release()
 		defer work.Release()
 		defer c.finishDispatch()
 		defer m.releaseDispatch()
@@ -1132,6 +1145,9 @@ func (w *response) writeContext(ctx context.Context, b []byte, stream uint, expl
 // tighter than ctx.Deadline(), fromTimeout remains true so SCTPWriteTimeoutPolicy
 // applies consistently regardless of outbound queue residence time.
 func (w *response) writeContextWithTimeoutDeadline(ctx context.Context, b []byte, stream uint, explicitStream bool, managerDeadline time.Time) (int, error) {
+	if err := CheckMessageSize(w, len(b)); err != nil {
+		return 0, err
+	}
 	if ctx == nil {
 		return 0, &WriteError{Stage: WriteGate, Delivery: NotSent, Err: errors.New("diam: nil write context")}
 	}
@@ -1208,7 +1224,8 @@ func (w *response) writeLocked(
 		return 0, NotSent, false, false, wrapWriteError(WriteGate, NotSent, err)
 	}
 
-	if msc, ok := w.conn.rwc.(MultistreamConn); ok {
+	if isMessageTransport(w.conn.rwc) {
+		msc, _ := w.conn.rwc.(MultistreamConn)
 		n, deliv, shouldAbort, err := w.writeMultistreamLocked(ctx, deadline, fromTimeout, msc, b, stream, explicitStream, panicAbort)
 		return n, deliv, false, shouldAbort, err
 	}
@@ -1227,6 +1244,13 @@ func (w *response) writeMultistreamLocked(
 	panicAbort *bool,
 ) (int, DeliveryState, bool, error) {
 	mscCtx, hasNativeCtx := msc.(MultistreamContextWriter)
+	mc, native := w.conn.rwc.(messageConn)
+	hasNativeCtx = hasNativeCtx || native
+	if native && explicitStream && stream != InvalidStreamID {
+		if out := outboundStreamsFor(w); stream >= 65535 || out > 0 && stream >= uint(out) {
+			return 0, NotSent, false, wrapWriteError(WriteGate, NotSent, ErrInvalidStream)
+		}
+	}
 	setDeadline := false
 	// Native SCTP SendMsgContext enforces ctx directly; only install a socket
 	// write deadline when Server.WriteTimeout controls the budget (or when the
@@ -1294,7 +1318,17 @@ func (w *response) writeMultistreamLocked(
 		n   int
 		err error
 	)
-	if hasNativeCtx {
+	if native {
+		if stream == InvalidStreamID {
+			stream = 0
+		}
+		unordered, _ := ctx.Value(unorderedKey{}).(bool)
+		ppid := DiameterSCTPPPID
+		if w.Transport() == DTLSOverSCTP {
+			ppid = DiameterDTLSSCTPPPID
+		}
+		n, err = mc.WriteMessage(ctx, b, MessageInfo{Stream: uint16(stream), PPID: ppid, Unordered: unordered})
+	} else if hasNativeCtx {
 		if explicitStream {
 			n, err = mscCtx.WriteStreamContext(ctx, b, stream)
 		} else {
@@ -1493,39 +1527,6 @@ func (w *response) writeByteStreamLocked(
 	closeNow := w.conn.recordTerminalWriteFailure(true)
 	returned = true
 	return written, DeliveryUnknown, closeNow, wrapWriteError(WriteTransport, DeliveryUnknown, err)
-}
-
-// CurrentWriterStream of MultistreamWriter interface
-func (w *response) CurrentWriterStream() uint {
-	if err := w.lockWrite(); err != nil {
-		return 0
-	}
-	defer w.unlockWrite()
-	if msc, ok := w.conn.rwc.(MultistreamConn); ok {
-		return msc.CurrentWriterStream()
-	}
-	return 0
-}
-
-func (w *response) ResetWriterStream() {
-	if err := w.lockWrite(); err != nil {
-		return
-	}
-	defer w.unlockWrite()
-	if msc, ok := w.conn.rwc.(MultistreamConn); ok {
-		msc.ResetWriterStream()
-	}
-}
-
-func (w *response) SetWriterStream(stream uint) uint {
-	if err := w.lockWrite(); err != nil {
-		return 0
-	}
-	defer w.unlockWrite()
-	if msc, ok := w.conn.rwc.(MultistreamConn); ok {
-		return msc.SetWriterStream(stream)
-	}
-	return 0
 }
 
 // Close closes the connection. A failure to close a connection that is not

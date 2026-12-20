@@ -99,25 +99,13 @@ func (c *observedConn) record(b []byte, n int, stream uint, err error) {
 	}
 	log.Printf("TRANSPORT_READ index=%d bytes=%d stream=%d restart=%t error=%v head=%x", c.index.Add(1), n, stream, restartMarker(err), err, b[:head])
 }
-func (c *observedConn) ReadAtLeast(b []byte, min int, stream uint) (int, uint, error) {
-	n, actual, err := c.MultistreamConn.ReadAtLeast(b, min, stream)
-	c.record(b, n, actual, err)
-	return n, actual, err
+func (c *observedConn) ReadMessage(b []byte) (int, diam.MessageInfo, error) {
+	n, info, err := c.MultistreamConn.(*diam.SCTPConn).ReadMessage(b)
+	c.record(b, n, uint(info.Stream), err)
+	return n, info, err
 }
-func (c *observedConn) ReadAny(b []byte) (int, uint, error) {
-	n, stream, err := c.MultistreamConn.ReadAny(b)
-	c.record(b, n, stream, err)
-	return n, stream, err
-}
-func (c *observedConn) ReadStream(b []byte, stream uint) (int, error) {
-	n, err := c.MultistreamConn.ReadStream(b, stream)
-	c.record(b, n, stream, err)
-	return n, err
-}
-func (c *observedConn) Read(b []byte) (int, error) {
-	n, err := c.MultistreamConn.Read(b)
-	c.record(b, n, c.CurrentStream(), err)
-	return n, err
+func (c *observedConn) WriteMessage(ctx context.Context, b []byte, info diam.MessageInfo) (int, error) {
+	return c.MultistreamConn.(*diam.SCTPConn).WriteMessage(ctx, b, info)
 }
 func (c *observedConn) ResetForRestart() {
 	if r, ok := c.MultistreamConn.(interface{ ResetForRestart() }); ok {
@@ -234,9 +222,18 @@ func main() {
 	log.Printf("PASS phase=%d CEA elapsed=%s result=%d hop=%x end=%x stream=%d", *phase, time.Since(start), cea.ResultCode, answer.Header.HopByHopID, answer.Header.EndToEndID, *stream)
 	if *phase == 1 {
 		if *fragment {
-			_, err = c.SendMsg(b[:10], sctp.SendOptions{Info: &sctp.SndInfo{Stream: 3, PPID: 46}})
+			// Exercise SCTP fragmentation with one complete user message.
+			probe := diam.NewRequest(diam.DeviceWatchdog, 0, parser)
+			probe.Header.HopByHopID = 0x81000101
+			probe.Header.EndToEndID = 0x82000101
+			probe.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("client1.example")))
+			probe.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example")))
+			probe.AddAVP(diam.NewAVP(0x00fffffe, 0, 0, datatype.OctetString(make([]byte, 8192))))
+			frame, err := probe.Serialize()
 			must(err)
-			log.Printf("OLD_FRAGMENT stream=3 bytes=10")
+			_, err = c.SendMsg(frame, sctp.SendOptions{Info: &sctp.SndInfo{Stream: 3, PPID: diam.DiameterSCTPPPID}})
+			must(err)
+			log.Printf("OLD_FRAGMENT stream=3 bytes=%d", len(frame))
 		}
 		must(os.WriteFile("/tmp/initial-ready", []byte("ready"), 0600))
 		for {

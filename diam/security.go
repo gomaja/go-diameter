@@ -153,10 +153,8 @@ func (w *response) Transport() Transport    { return w.conn.Transport() }
 
 // Streams returns the current negotiated counts, or zero when unavailable.
 func (c *conn) Streams() StreamInfo {
-	if adapter, ok := c.rwc.(*SCTPConn); ok && adapter.Conn != nil {
-		if st, err := adapter.Status(); err == nil {
-			return StreamInfo{Inbound: st.InStreams, Outbound: st.OutStreams}
-		}
+	if sc, ok := c.rwc.(streamCounts); ok {
+		return sc.Streams()
 	}
 	return StreamInfo{}
 }

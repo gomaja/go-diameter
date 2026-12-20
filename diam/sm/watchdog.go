@@ -2,7 +2,7 @@ package sm
 
 import (
 	"fmt"
-	"math"
+
 	"math/rand"
 	"time"
 
@@ -59,8 +59,8 @@ type WatchdogSelector func(peer WatchdogPeer, base WatchdogConfig) (WatchdogConf
 func validateWatchdogConfig(cfg WatchdogConfig, timing *watchdogTiming, c diam.Conn) (time.Duration, error) {
 	// RFC 9260 §5.1.1/§6.5: a 16-bit negotiated outbound stream count holds at
 	// most 65535 streams (identifiers 0..65534).
-	if cfg.Stream >= math.MaxUint16 {
-		return 0, fmt.Errorf("watchdog stream %d exceeds SCTP maximum %d", cfg.Stream, math.MaxUint16-1)
+	if err := diam.ValidateStream(nil, cfg.Stream); err != nil {
+		return 0, err
 	}
 	if cfg.WriteTimeout < 0 {
 		return 0, fmt.Errorf("negative watchdog write timeout %s", cfg.WriteTimeout)
@@ -83,15 +83,7 @@ func validateWatchdogConfig(cfg WatchdogConfig, timing *watchdogTiming, c diam.C
 }
 
 func validateWatchdogStream(stream uint, c diam.Conn) error {
-	if c == nil {
-		return nil
-	}
-	if ms, ok := diam.ConnAs[interface{ OutboundStreams() uint16 }](c); ok {
-		if out := ms.OutboundStreams(); out > 0 && stream >= uint(out) {
-			return fmt.Errorf("watchdog stream %d out of range for %d negotiated SCTP outbound streams (0 <= stream < %d)", stream, out, out)
-		}
-	}
-	return nil
+	return diam.ValidateStream(c, stream)
 }
 
 type watchdogTiming struct {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
+	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
@@ -93,8 +94,10 @@ func (s *acceptedHandshake) send(e protocol.Effect, source protocol.Input, obser
 			s.sm.cfg.OnDWA(s.conn, m)
 		}
 	}
+	m = base.FitErrorAnswer(s.conn, m)
+	sizeErr := diam.CheckMessageSize(s.conn, m.Len())
 	settled := false
-	if tracked {
+	if tracked && sizeErr == nil {
 		if requests := pendingRequests(s.conn); requests != nil {
 			ticket = requests.PrepareControlWrite(m.Header)
 		}
@@ -112,7 +115,7 @@ func (s *acceptedHandshake) send(e protocol.Effect, source protocol.Input, obser
 		}
 		s.writes[e.Token] = acceptedWrite{ticket: ticket, command: m.Header.CommandCode}
 		s.mu.Unlock()
-	} else if dprReq {
+	} else if dprReq && sizeErr == nil {
 		if requests := pendingRequests(s.conn); requests != nil {
 			dprTicket = requests.PrepareControlWrite(m.Header)
 		}
@@ -122,7 +125,9 @@ func (s *acceptedHandshake) send(e protocol.Effect, source protocol.Input, obser
 	skipped := settled || s.conn.Closed() && !cer || probe && (w == nil || probeStopped || w.stopped.Load() || s.phase() != protocol.Open)
 	var n int64
 	var err error
-	if skipped {
+	if sizeErr != nil {
+		err = sizeErr
+	} else if skipped {
 		err = diam.ErrConnectionClosing
 	} else {
 		writeCloseGuard = deferWriteClose(s.conn)

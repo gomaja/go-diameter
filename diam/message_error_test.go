@@ -6,8 +6,8 @@ package diam
 
 import (
 	"bytes"
+	"context"
 	"errors"
-	"io"
 	"testing"
 
 	"github.com/gomaja/go-diameter/diam/dict/creditcontrol"
@@ -323,37 +323,13 @@ func testFramedMessage(t *testing.T, flags uint8, body []byte) []byte {
 
 type messageErrorMultistreamReader struct {
 	*bytes.Reader
-	stream  uint
-	current uint
+	stream uint
 }
 
-func (r *messageErrorMultistreamReader) ReadAny(b []byte) (int, uint, error) {
-	n, err := r.Read(b)
-	return n, r.stream, err
+func (r *messageErrorMultistreamReader) ReadMessage(b []byte) (int, MessageInfo, error) {
+	n, e := r.Read(b)
+	return n, MessageInfo{Stream: uint16(r.stream), PPID: 46}, e
 }
-
-func (r *messageErrorMultistreamReader) ReadStream(b []byte, _ uint) (int, error) {
-	return r.Read(b)
-}
-
-func (r *messageErrorMultistreamReader) ReadAtLeast(b []byte, min int, stream uint) (int, uint, error) {
-	if stream == InvalidStreamID {
-		stream = r.stream
-	}
-	n, err := io.ReadAtLeast(r, b, min)
-	return n, stream, err
-}
-
-func (r *messageErrorMultistreamReader) CurrentStream() uint {
-	return r.current
-}
-
-func (r *messageErrorMultistreamReader) ResetCurrentStream() {
-	r.current = InvalidStreamID
-}
-
-func (r *messageErrorMultistreamReader) SetCurrentStream(stream uint) uint {
-	previous := r.current
-	r.current = stream
-	return previous
+func (*messageErrorMultistreamReader) WriteMessage(context.Context, []byte, MessageInfo) (int, error) {
+	panic("unexpected write")
 }

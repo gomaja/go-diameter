@@ -2,7 +2,7 @@ package peer
 
 import (
 	"context"
-	"io"
+
 	"net"
 	"sync"
 	"sync/atomic"
@@ -16,7 +16,7 @@ import (
 
 // dialedRestartMultistreamConn simulates a dialed SCTP association that
 // exchanges normal frames until restart() is called, then delivers a
-// TransportRestartError on the next ReadAny/ReadAtLeast call.
+// TransportRestartError on the next Read call.
 type dialedRestartMultistreamConn struct {
 	net.Conn
 	restartCh chan struct{}
@@ -43,38 +43,22 @@ func (c *dialedRestartMultistreamConn) ReadAny(b []byte) (int, uint, error) {
 	if c.restarted.Load() {
 		return 0, 0, &diam.TransportRestartError{AssociationID: 77, InboundStreams: 4, OutboundStreams: 4}
 	}
-	n, err := c.Read(b)
+	n, err := c.Conn.Read(b)
 	if err != nil && c.restarted.Load() {
 		return 0, 0, &diam.TransportRestartError{AssociationID: 77, InboundStreams: 4, OutboundStreams: 4}
 	}
 	return n, 0, err
 }
 
-func (c *dialedRestartMultistreamConn) ReadStream(b []byte, _ uint) (int, error) {
+func (c *dialedRestartMultistreamConn) Read(b []byte) (int, error) {
 	n, _, err := c.ReadAny(b)
 	return n, err
 }
 
-func (c *dialedRestartMultistreamConn) ReadAtLeast(b []byte, min int, _ uint) (int, uint, error) {
-	if c.restarted.Load() {
-		return 0, 0, &diam.TransportRestartError{AssociationID: 77, InboundStreams: 4, OutboundStreams: 4}
-	}
-	n, err := io.ReadAtLeast(c, b, min)
-	if err != nil && c.restarted.Load() {
-		return 0, 0, &diam.TransportRestartError{AssociationID: 77, InboundStreams: 4, OutboundStreams: 4}
-	}
-	return n, 0, err
-}
-
-func (*dialedRestartMultistreamConn) CurrentStream() uint        { return diam.InvalidStreamID }
-func (*dialedRestartMultistreamConn) ResetCurrentStream()        {}
-func (*dialedRestartMultistreamConn) SetCurrentStream(uint) uint { return diam.InvalidStreamID }
 func (c *dialedRestartMultistreamConn) WriteStream(b []byte, _ uint) (int, error) {
 	return c.Write(b)
 }
-func (*dialedRestartMultistreamConn) CurrentWriterStream() uint { return diam.InvalidStreamID }
-func (*dialedRestartMultistreamConn) ResetWriterStream()        {}
-func (*dialedRestartMultistreamConn) SetWriterStream(uint) uint { return diam.InvalidStreamID }
+
 func (c *dialedRestartMultistreamConn) SetErrorHandler(h diam.MutistreamConnErrorHandler) {
 	c.errH.Store(&h)
 }

@@ -170,28 +170,21 @@ func TestSCTPRestartDialedNotificationsEnabled(t *testing.T) {
 
 func TestSCTPRestartMarkerAndReset(t *testing.T) {
 	r := restartReceiver(
-		sctpRestartRead{data: "old-other-stream", info: sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: 9}}},
+		sctpRestartRead{data: "old-other-stream", info: sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: 9, PPID: 46}}},
 		notificationRead(restartNotification(sctp.AssocRestart, 20), true),
-		sctpRestartRead{data: "new", info: sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: 3}}},
+		sctpRestartRead{data: "new", info: sctp.MsgInfo{EOR: true, Rcv: sctp.RcvInfo{Stream: 3, PPID: 46}}},
 	)
 	msc := newRestartSCTPConn(nil)
 	msc.receiver = r
-	msc.SetCurrentStream(7)
-	msc.SetWriterStream(7)
+
 	b := make([]byte, 64)
 	n, err := msc.Read(b)
 	var restart *TransportRestartError
 	if n != 0 || !errors.As(err, &restart) || r.index != 2 {
 		t.Fatalf("Read=%d,%v consumed%d", n, err, r.index)
 	}
-	if msc.s.streamMap[9].Len() == 0 {
-		t.Fatal("test did not buffer old data")
-	}
 	if n, _, err := msc.ReadAny(b); n != 0 || !errors.As(err, &restart) || r.index != 2 {
 		t.Fatalf("latched ReadAny=%d,%v consumed%d", n, err, r.index)
-	}
-	if n, err := msc.ReadStream(b, 9); n != 0 || !errors.As(err, &restart) || r.index != 2 {
-		t.Fatalf("latched ReadStream=%d,%v consumed%d", n, err, r.index)
 	}
 	done := make(chan struct{})
 	go func() { msc.ResetForRestart(); close(done) }()
@@ -200,22 +193,19 @@ func TestSCTPRestartMarkerAndReset(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("reset deadlocked after outer Read")
 	}
-	if msc.s.Len() != 0 || len(msc.s.streamMap) != 0 || msc.CurrentStream() != InvalidStreamID || msc.CurrentWriterStream() != InvalidStreamID {
-		t.Fatal("reset retained stream state")
-	}
-	n, err = msc.Read(b)
-	if err != nil || string(b[:n]) != "new" || msc.CurrentStream() != 3 || r.index != 3 {
-		t.Fatalf("renewed Read=%q,%v stream%d consumed%d", b[:n], err, msc.CurrentStream(), r.index)
+	n, info, err := msc.ReadMessage(b)
+	if err != nil || string(b[:n]) != "new" || info.Stream != 3 || r.index != 3 {
+		t.Fatalf("renewed read: %d %+v %v", n, info, err)
 	}
 }
 
-func TestSCTPRestartReadAtLeastPreservesPartialMarker(t *testing.T) {
-	r := restartReceiver(sctpRestartRead{data: "old", info: sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: 7}}}, notificationRead(restartNotification(sctp.AssocRestart, 20), true), sctpRestartRead{data: "untouched"})
+func TestSCTPRestartDiscardsPartialRecord(t *testing.T) {
+	r := restartReceiver(sctpRestartRead{data: "old", info: sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: 7, PPID: 46}}}, notificationRead(restartNotification(sctp.AssocRestart, 20), true), sctpRestartRead{data: "untouched"})
 	msc := newRestartSCTPConn(nil)
 	msc.receiver = r
-	n, stream, err := msc.ReadAtLeast(make([]byte, 64), 20, InvalidStreamID)
+	n, stream, err := msc.ReadAny(make([]byte, 64))
 	var restart *TransportRestartError
-	if n != 3 || stream != 7 || !errors.As(err, &restart) || r.index != 2 {
+	if n != 0 || stream != 7 || !errors.As(err, &restart) || r.index != 2 {
 		t.Fatalf("partial read %d stream%d err%v consumed%d", n, stream, err, r.index)
 	}
 }
@@ -281,47 +271,31 @@ func FuzzSCTPRestartNotification(f *testing.F) {
 	})
 }
 
-func TestSCTPRestartBufferedDataCannotMaskMarker(t *testing.T) {
-	msc := newRestartSCTPConn(nil)
-	if err := msc.bufferStreamDataLocked([]byte("retired"), 0); err != nil {
-		t.Fatal(err)
-	}
-	marker := &TransportRestartError{AssociationID: 123}
-	n, err := msc.verifyStreamBuff(make([]byte, 64), 0, 0, marker)
-	var restart *TransportRestartError
-	if n != 0 || !errors.As(err, &restart) {
-		t.Fatalf("buffer masked marker: %d,%v", n, err)
-	}
-}
-
 func TestSCTPRestartInterruptsDiameterMessage(t *testing.T) {
 	testDict := newTestDictionary(creditcontrol.Dictionary())
 
 	for _, body := range []bool{false, true} {
 		t.Run(fmt.Sprintf("body=%v", body), func(t *testing.T) {
 			data := func(b []byte, stream uint16) sctpRestartRead {
-				return sctpRestartRead{data: string(b), info: sctp.MsgInfo{Rcv: sctp.RcvInfo{Stream: stream}}}
+				return sctpRestartRead{data: string(b), info: sctp.MsgInfo{EOR: stream == 3 && len(b) > HeaderLength, Rcv: sctp.RcvInfo{Stream: stream, PPID: 46}}}
 			}
 			reads := []sctpRestartRead{data(testMessage[:7], 7)}
 			if body {
 				reads = []sctpRestartRead{data(testMessage[:HeaderLength], 7), data(testMessage[HeaderLength:HeaderLength+7], 7)}
 			}
 			event := restartNotification(sctp.AssocRestart, 20)
-			reads = append(reads, data([]byte("stale"), 9), notificationRead(event[:10], false), notificationRead(event[10:], true),
+			reads = append(reads, notificationRead(event[:10], false), notificationRead(event[10:], true),
 				data(testMessage[:HeaderLength], 3), data(testMessage[HeaderLength:], 3))
 			r := restartReceiver(reads...)
 			msc := newRestartSCTPConn(nil)
 			msc.receiver = r
-			msc.SetWriterStream(7)
+
 			_, err := ReadMessage(msc, testDict)
 			var restart *TransportRestartError
 			if !errors.As(err, &restart) || r.index != len(reads)-2 {
 				t.Fatalf("interrupted message error=%v consumed=%d", err, r.index)
 			}
 			msc.ResetForRestart()
-			if len(msc.s.streamMap) != 0 || msc.CurrentStream() != InvalidStreamID || msc.CurrentWriterStream() != InvalidStreamID {
-				t.Fatal("reset retained retired message state")
-			}
 			m, err := ReadMessage(msc, testDict)
 			if err != nil || m.MessageStream() != 3 || r.index != len(reads) {
 				t.Fatalf("fresh message=%v error=%v consumed=%d", m, err, r.index)

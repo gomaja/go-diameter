@@ -1021,15 +1021,15 @@ func (c *syntheticTimeoutSCTPConn) ReadAny(b []byte) (int, uint, error) {
 		return 0, 0, io.EOF
 	}
 }
-func (c *syntheticTimeoutSCTPConn) ReadStream(b []byte, _ uint) (int, error) {
-	n, _, err := c.ReadAny(b)
-	return n, err
+func (c *syntheticTimeoutSCTPConn) ReadMessage(b []byte) (int, diam.MessageInfo, error) {
+	n, _, e := c.ReadAny(b)
+	return n, diam.MessageInfo{PPID: 46}, e
 }
-func (c *syntheticTimeoutSCTPConn) ReadAtLeast(b []byte, _ int, _ uint) (int, uint, error) {
-	return c.ReadAny(b)
+func (c *syntheticTimeoutSCTPConn) WriteMessage(ctx context.Context, b []byte, info diam.MessageInfo) (int, error) {
+	return c.WriteStreamContext(ctx, b, uint(info.Stream))
 }
-func (c *syntheticTimeoutSCTPConn) SetCurrentStream(s uint) uint { return s }
-func (c *syntheticTimeoutSCTPConn) Write(b []byte) (int, error)  { return c.WriteStream(b, 0) }
+
+func (c *syntheticTimeoutSCTPConn) Write(b []byte) (int, error) { return c.WriteStream(b, 0) }
 func (c *syntheticTimeoutSCTPConn) WriteStream(b []byte, _ uint) (int, error) {
 	return c.WriteStreamContext(context.Background(), b, 0)
 }
@@ -1084,11 +1084,7 @@ func (c *syntheticTimeoutSCTPConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Unlock()
 	return nil
 }
-func (c *syntheticTimeoutSCTPConn) CurrentStream() uint                             { return 0 }
-func (c *syntheticTimeoutSCTPConn) CurrentWriterStream() uint                       { return 0 }
-func (c *syntheticTimeoutSCTPConn) SetWriterStream(s uint) uint                     { return s }
-func (c *syntheticTimeoutSCTPConn) ResetWriterStream()                              {}
-func (c *syntheticTimeoutSCTPConn) ResetCurrentStream()                             {}
+
 func (c *syntheticTimeoutSCTPConn) OutboundStreams() uint16                         { return c.outStreams }
 func (c *syntheticTimeoutSCTPConn) SetErrorHandler(diam.MutistreamConnErrorHandler) {}
 

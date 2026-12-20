@@ -20,38 +20,10 @@ import (
 // InvalidStreamID - const used for unspecified/uninitialized stream #
 const InvalidStreamID = ^uint(0)
 
-// MultistreamReader - reader interface for multi-stream protocols
-type MultistreamReader interface {
-	io.Reader
-	// ReadAny reads data from any connection's stream (if available).
-	// Returns number of bytes read and the stream number
-	ReadAny(b []byte) (n int, stream uint, err error)
-	// ReadStream reads data from the specified connection's stream
-	ReadStream(b []byte, stream uint) (n int, err error)
-	// ReadAtLeast reads into b from the stream until it has read at least min bytes.
-	// It returns the number of bytes copied and an error if fewer bytes were read.
-	// If min is greater than the length of buf, ReadAtLeast returns ErrShortBuffer.
-	ReadAtLeast(b []byte, min int, strm uint) (n int, stream uint, err error)
-	// CurrentStream returns the last stream read by Read adaptor
-	CurrentStream() uint
-	// ResetCurrentStream resets current read stream so the next Read adaptor call will read from any stream
-	ResetCurrentStream()
-	// SetCurrentStream sets current read stream so the next Read adaptor call will be forced to read from this stream
-	SetCurrentStream(uint) uint
-}
-
-// MultistreamWriter - writer interface for multi-stream protocols
+// MultistreamWriter writes a single record on a selected stream.
 type MultistreamWriter interface {
 	io.Writer
-	// WriteStream writes data to the connection's stream
-	WriteStream(b []byte, stream uint) (n int, err error)
-	// CurrentWriterStream returns the stream that the next call to Write adaptor will be used for writing
-	CurrentWriterStream() uint
-	// ResetWriterStream resets current write stream so the next Write adaptor call
-	// will use either the current Read stream (if set) or the protocol specific default stream
-	ResetWriterStream()
-	// SetWriterStream sets current write stream so the next Write adaptor call will be forced to write to this stream
-	SetWriterStream(uint) uint
+	WriteStream([]byte, uint) (int, error)
 }
 
 // MultistreamContextWriter is an optional interface implemented by
@@ -65,45 +37,11 @@ type MultistreamContextWriter interface {
 // MutistreamConnErrorHandler is a handler for Multi stream connection to be called on read errors if needed
 type MutistreamConnErrorHandler func(MultistreamConn, error)
 
-// MultistreamConn provides interface for multi-streamed association
-// Alone with stream specific read/write functionality, MultistreamConn also provides
-// Read & Write "adaptor" methods which comply with io.Reader, io.Writer interfaces and ensure read/write stream
-// continuity for a single Read/Write
-// Implements net.Conn, MultistreamReader & MultistreamWriter
+// MultistreamConn exposes record I/O without mutable stream selection.
 type MultistreamConn interface {
 	net.Conn
-	//
-	// MultistreamReader interface
-	//
-	// ReadAny reads data from any connection's stream (if available).
-	// Returns number of bytes read and the stream number
-	ReadAny(b []byte) (n int, stream uint, err error)
-	// ReadStream reads data from the specified connection's stream
-	ReadStream(b []byte, stream uint) (n int, err error)
-	// ReadAtLeast reads into b from the stream until it has read at least min bytes.
-	// It returns the number of bytes copied and an error if fewer bytes were read.
-	// If min is greater than the length of buf, ReadAtLeast returns ErrShortBuffer.
-	ReadAtLeast(b []byte, min int, strm uint) (n int, stream uint, err error)
-	// CurrentStream returns the last stream read by Read adaptor
-	CurrentStream() uint
-	// ResetCurrentStream resets current read stream so the next Read adaptor call will read from any stream
-	ResetCurrentStream()
-	// SetCurrentStream sets current read stream so the next Read adaptor call will be forced to read from this stream
-	SetCurrentStream(uint) uint
-	//
-	// MultistreamWriter interface
-	//
-	// WriteStream writes data to the connection's stream
-	WriteStream(b []byte, stream uint) (n int, err error)
-	// CurrentWriterStream returns the stream that the next call to Write adaptor will be used for writing
-	CurrentWriterStream() uint
-	// ResetWriterStream resets current write stream so the next Write adaptor call
-	// will use either the current Read stream (if set) or the protocol specific default stream to write to
-	ResetWriterStream()
-	// SetWriterStream sets current write stream so the next Write adaptor call will be forced to write to this stream
-	SetWriterStream(uint) uint
-	//
-	// SetErrorHandler sets reader error notification handler, it'll be called on any read IO error for the connection
+	MultistreamWriter
+	ReadAny([]byte) (int, uint, error)
 	SetErrorHandler(MutistreamConnErrorHandler)
 }
 
@@ -113,14 +51,16 @@ type MultistreamConn interface {
 // Frequency=1, PPID 46, and reliable delivery unless PartialReliability is
 // enabled).
 type SCTPConfig struct {
-	InboundStreams     uint16
-	OutboundStreams    uint16
-	NoDelay            *bool
-	DelayedSACK        *sctp.DelayedSACK
-	ReadBuffer         *int
-	WriteBuffer        *int
-	CloseTimeout       time.Duration
-	PartialReliability *bool
+	// AllowUnspecifiedPPID permits legacy plaintext peers sending PPID zero.
+	AllowUnspecifiedPPID bool
+	InboundStreams       uint16
+	OutboundStreams      uint16
+	NoDelay              *bool
+	DelayedSACK          *sctp.DelayedSACK
+	ReadBuffer           *int
+	WriteBuffer          *int
+	CloseTimeout         time.Duration
+	PartialReliability   *bool
 }
 
 // Dialer interface, see https://golang.org/pkg/net/#Dialer.Dial
@@ -184,7 +124,9 @@ func (d sctpDialer) DialContext(ctx context.Context, network, address string) (n
 	}
 	// RFC 9260 §5.2.4 / RFC 6458 §6.1.1: dialed associations also subscribe to
 	// EventAssocChange so peer restarts invalidate stale Diameter state.
-	return newRestartSCTPConn(conn), nil
+	msc := newRestartSCTPConn(conn)
+	msc.allowZero = d.Config != nil && d.Config.AllowUnspecifiedPPID
+	return msc, nil
 }
 
 func resolveAddress(network, addr string) (net.Addr, error) {
@@ -248,7 +190,7 @@ func multistreamListen(network, address string, partialReliability bool, sctpCfg
 		if err != nil {
 			return nil, err
 		}
-		return sctpListener{lis}, nil
+		return sctpListener{lis, sctpCfg != nil && sctpCfg.AllowUnspecifiedPPID}, nil
 	default:
 		return net.Listen(network, address)
 	}

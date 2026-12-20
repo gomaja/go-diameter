@@ -67,6 +67,9 @@ if out.name in ('alternate-stream', 'fragment'):
 if out.name == 'watchdog':
     assert any(row['diameter.cmd.code'] == '280' and row['diameter.flags.request'] == '1' and int(row['frame.number']) < int(restart_init['frame.number']) for row in rows), 'old pending DWR was not transmitted'
 if out.name == 'fragment':
-    assert 'OLD_FRAGMENT stream=3 bytes=10' in (out / 'initial.log').read_text(), 'old fragment was not sent'
-    assert any(row['sctp.chunk_type'] == '0' and row['sctp.data_sid'] == '0x0003' and int(row['frame.number']) < int(restart_init['frame.number']) for row in rows), 'old fragment missing on wire'
+    fragment = re.search(r'OLD_FRAGMENT stream=3 bytes=(\d+)', (out / 'initial.log').read_text())
+    assert fragment and int(fragment[1]) > 8192, 'old record was not sent'
+    assert sum(row['sctp.chunk_type'] == '0' and row['sctp.data_sid'] == '0x0003' and
+               row['sctp.srcport'] == '43868' and int(row['frame.number']) < int(restart_init['frame.number'])
+               for row in rows) >= 2, 'old user message was not fragmented on wire'
 print(f'PASS: restart handshake frames {restart_init["frame.number"]}..{int(cer["frame.number"])-1}; CER {cer["frame.number"]}, CEA {answer["frame.number"]} Result2001 R0 matching ids in {delay:.6f}s. Runtime restart {restart[1]} before DATA {new_data[1]}, physical accepts=1, generations=2, old fences pass.')

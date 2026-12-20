@@ -13,7 +13,7 @@ def assert_watchdog_recovery(rows, log, cer, cea):
     assert hook and int(hook[2]) > int(hook[1]), 'renewed generation marker missing'
     generation = int(hook[2])
     host = cer['diameter.Origin-Host']
-    cer_read = re.search(r'TRANSPORT_READ index=(\d+) bytes=20.*restart=false.*'
+    cer_read = re.search(r'TRANSPORT_READ index=(\d+) bytes=(\d+).*restart=false.*'
                          r'head=0100[0-9a-f]{20}' + cer['diameter.hopbyhopid'][2:] +
                          cer['diameter.endtoendid'][2:], log)
     assert cer_read and hook.end() < cer_read.start(), 'renewed CER transport read missing'
@@ -24,7 +24,6 @@ def assert_watchdog_recovery(rows, log, cer, cea):
               int(row['frame.number']) > int(cea['frame.number'])]
     assert len(probes) >= 3, 'fewer than three recovery watchdog probes'
     delivered = []
-    headers = []
     reply_frames = []
     for probe in probes[:3]:
         replies = [row for row in rows if row['diameter.cmd.code'] == '280' and
@@ -42,9 +41,9 @@ def assert_watchdog_recovery(rows, log, cer, cea):
             assert reply_frames[-1] < int(probe['frame.number']), 'recovery probes overlap'
         reply_frames.append(int(reply['frame.number']))
         reads = []
-        for marker in re.finditer(r'TRANSPORT_READ index=(\d+) bytes=20.*restart=false.*'
+        for marker in re.finditer(r'TRANSPORT_READ index=(\d+) bytes=(\d+).*restart=false.*'
                                   r'head=([0-9a-f]{40})\b', log):
-            header = bytes.fromhex(marker[2])
+            header = bytes.fromhex(marker[3])
             if (header[0] == 1 and not header[4] & 0x80 and
                     int.from_bytes(header[5:8], 'big') == 280 and header[8:12] == bytes(4) and
                     header[12:16].hex() == probe['diameter.hopbyhopid'][2:] and
@@ -54,15 +53,10 @@ def assert_watchdog_recovery(rows, log, cer, cea):
         previous = delivered[-1] if delivered else cer_read
         assert (reads[0].start() > previous.end() and
                 int(reads[0][1]) > int(previous[1])), 'recovery DWA transport order mismatch'
-        header = bytes.fromhex(reads[0][2])
-        body_size = int.from_bytes(header[1:4], 'big') - 20
-        bodies = [marker for marker in re.finditer(
-            r'TRANSPORT_READ index=(\d+) bytes=(\d+).*restart=false', log)
-            if int(marker[1]) == int(reads[0][1]) + 1 and
-            int(marker[2]) == body_size and marker.start() > reads[0].end()]
-        assert body_size > 0 and len(bodies) == 1, 'complete recovery DWA transport read missing'
-        headers.append(reads[0])
-        delivered.append(bodies[0])
+        header = bytes.fromhex(reads[0][3])
+        size = int.from_bytes(header[1:4], 'big')
+        assert size > 20 and int(reads[0][2]) == size, 'complete recovery DWA transport read missing'
+        delivered.append(reads[0])
 
     # OnPeerEvent callbacks are asynchronous and can be dropped. Only the
     # harness's post-ServeDIAM snapshots establish the per-answer boundary.
@@ -80,7 +74,7 @@ def assert_watchdog_recovery(rows, log, cer, cea):
                 int(marker[7]) == generation), 'checkpoint identity or generation mismatch'
         assert marker.start() > boundary.end(), 'checkpoint precedes complete message delivery'
         if index < 3:
-            assert marker.end() < headers[index].start(), 'checkpoint follows next DWA delivery'
+            assert marker.end() < delivered[index].start(), 'checkpoint follows next DWA delivery'
             assert marker[9] == 'false', 'renewed generation eligible before third matching DWA'
             assert marker[6] == 'R-Open' and marker[8] == 'REOPEN', 'checkpoint is not REOPEN'
         else:
@@ -156,8 +150,11 @@ if out.name in ('alternate-stream', 'fragment'):
 if out.name == 'watchdog':
     assert any(row['diameter.cmd.code'] == '280' and row['diameter.flags.request'] == '1' and int(row['frame.number']) < int(restart_init['frame.number']) for row in rows), 'old pending DWR was not transmitted'
 if out.name == 'fragment':
-    assert 'OLD_FRAGMENT stream=3 bytes=10' in (out / 'initial.log').read_text(), 'old fragment was not sent'
-    assert any(row['sctp.chunk_type'] == '0' and row['sctp.data_sid'] == '0x0003' and int(row['frame.number']) < int(restart_init['frame.number']) for row in rows), 'old fragment missing on wire'
+    fragment = re.search(r'OLD_FRAGMENT stream=3 bytes=(\d+)', (out / 'initial.log').read_text())
+    assert fragment and int(fragment[1]) > 8192, 'old record was not sent'
+    assert sum(row['sctp.chunk_type'] == '0' and row['sctp.data_sid'] == '0x0003' and
+               row['sctp.srcport'] == '43868' and int(row['frame.number']) < int(restart_init['frame.number'])
+               for row in rows) >= 2, 'old user message was not fragmented on wire'
 # RFC 6733 §5.5.4: retransmission preserves end-to-end identity and payload.
 requests = [r for r in all_rows if r['diameter.cmd.code'] == '272' and r['diameter.flags.request'] == '1']
 assert len(requests) == 2, f'expected original plus one failover request, got {len(requests)}'

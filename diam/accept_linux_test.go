@@ -147,7 +147,7 @@ func TestServeRejectsDatagramListener(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 		_ = srv.Close()
-		<-done
+		t.Logf("late result after listener close: %v", <-done)
 		t.Fatal("Serve kept retrying a datagram listener's permanent EOPNOTSUPP")
 	}
 	if len(logs.records(t)) != 0 {

@@ -169,12 +169,13 @@ func TestSCTPPartialReliabilityDialers(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), testutil.SCTPTimeout)
 				defer cancel()
 				var c Conn
-				if kind == "legacy" {
+				switch kind {
+				case "legacy":
 					c, err = (&Server{Network: "sctp4", Addr: listener.Addr().String(), SCTPPartialReliability: offer}).Dial(testutil.SCTPTimeout)
-				} else if kind == "Server" {
+				case "Server":
 					srv := &Server{Network: "sctp4", Addr: listener.Addr().String(), SCTPPartialReliability: offer}
 					c, err = srv.DialContext(ctx)
-				} else {
+				default:
 					c, err = DialNetwork("sctp4", listener.Addr().String(), nil, nil)
 				}
 				if err != nil {

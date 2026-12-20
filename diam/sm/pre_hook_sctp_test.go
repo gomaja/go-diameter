@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-sctp"
 )
 
@@ -20,6 +21,6 @@ func TestPreHookCloseSCTPInEveryWiring(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return sctp.Dial(ctx, "sctp", nil, remote)
+		return (&sctp.Config{DefaultSndInfo: &sctp.SndInfo{PPID: diam.DiameterSCTPPPID}}).Dial(ctx, "sctp", nil, remote)
 	})
 }

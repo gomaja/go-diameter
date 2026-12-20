@@ -30,15 +30,15 @@ var MessageBufferLength = 1 << 10
 const unknownCommandAVPCap = 32
 
 // DecodeLimits bounds memory and CPU spent decoding a single Diameter
-// message and buffering unread non-active SCTP streams. Zero fields impose no
+// message. Zero fields impose no
 // additional limit beyond the protocol's 24-bit Message Length
 // (MaxMessageLength) and the dictionary's MaxGroupedDepth.
 type DecodeLimits struct {
 	MaxMessageBytes        int // Maximum allowed message length in bytes (must be >= HeaderLength when > 0)
 	MaxAVPs                int // Maximum total AVPs (including nested Grouped members) decoded per message
 	MaxGroupedDepth        int // Overrides dict.Parser.MaxGroupedDepth when > 0 and reports ErrDecodeLimit
-	MaxBufferedStreamBytes int // Maximum total unread bytes buffered across non-active SCTP streams when > 0
-	MaxBufferedStreams     int // Maximum number of simultaneously buffered non-active SCTP streams when > 0
+	MaxBufferedStreamBytes int // Deprecated: native SCTP does not buffer other streams.
+	MaxBufferedStreams     int // Deprecated: native SCTP does not buffer other streams.
 }
 
 // ErrDecodeLimit reports that an incoming message exceeded a configured DecodeLimits bound.
@@ -72,7 +72,9 @@ type Message struct {
 	unknownMandatoryAVPs []*AVP
 	dictionary           *dict.Parser   // dictionary parser object used to encode and decode AVPs.
 	snapshot             *dict.Snapshot // immutable dictionary snapshot pinned at decode time, if any
-	stream               uint           // the stream this message was received on (if any)
+	transport            MessageInfo
+	local                bool // locally constructed messages have no inbound stream
+	buffered             *resource.Permit
 	ctx                  context.Context
 }
 
@@ -234,28 +236,35 @@ func unknownMandatoryHierarchy(a *AVP, appID uint32, dictionary *dict.Snapshot) 
 	return newAVPWithFlags(a.Code, a.Flags, a.VendorID, &GroupedAVP{AVP: children})
 }
 
-var readerBufferPool sync.Pool
+var frameClasses = [...]struct {
+	size int
+	pool sync.Pool
+}{{size: 4096}, {size: 16384}, {size: 65536}}
 
-func newReaderBuffer() *bytes.Buffer {
-	if v := readerBufferPool.Get(); v != nil {
-		return v.(*bytes.Buffer)
+func newFrameBuffer(size int) *bytes.Buffer {
+	for i := range frameClasses {
+		class := &frameClasses[i]
+		if size <= class.size {
+			if b := class.pool.Get(); b != nil {
+				return b.(*bytes.Buffer)
+			}
+			size = class.size
+			break
+		}
 	}
-	return bytes.NewBuffer(make([]byte, MessageBufferLength))
+	return bytes.NewBuffer(make([]byte, size))
 }
-
-func putReaderBuffer(b *bytes.Buffer) {
-	if cap(b.Bytes()) == MessageBufferLength {
-		b.Reset()
-		readerBufferPool.Put(b)
+func putFrameBuffer(b *bytes.Buffer) {
+	if b == nil {
+		return
 	}
-}
-
-func readerBufferSlice(buf *bytes.Buffer, l int) []byte {
-	b := buf.Bytes()
-	if l <= MessageBufferLength && cap(b) >= MessageBufferLength {
-		return b[:l]
+	for i := range frameClasses {
+		if b.Cap() == frameClasses[i].size {
+			b.Reset()
+			frameClasses[i].pool.Put(b)
+			return
+		}
 	}
-	return make([]byte, l)
 }
 
 // ReadMessage reads a binary stream from the reader and uses the given
@@ -288,47 +297,140 @@ func ReadMessageWithSnapshot(reader io.Reader, dictionary *dict.Parser, snapshot
 }
 
 func readFrame(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapshot, limits DecodeLimits, c *conn, deadline time.Time) (*Message, error) {
-	if limits.MaxBufferedStreamBytes > 0 || limits.MaxBufferedStreams > 0 {
-		if sctpConn, ok := reader.(*SCTPConn); ok {
-			sctpConn.SetStreamBufferLimits(limits.MaxBufferedStreamBytes, limits.MaxBufferedStreams)
-		}
-	}
-	var buf *bytes.Buffer
-	if c != nil && c.server.runtime != nil {
-		// Read only the fixed header before reserving the declared frame size.
-		buf = bytes.NewBuffer(make([]byte, HeaderLength))
-	} else {
-		buf = newReaderBuffer()
-	}
-	// Safe to pool: the built-in datatype decoders copy their bytes, and an
-	// AVP that fails to decode keeps a copy (fallbackData). A decoder
-	// registered with the parser must copy as well.
-	defer putReaderBuffer(buf)
 	if snapshot == nil {
 		snapshot = decodingSnapshot(dictionary)
 	}
-	m := &Message{dictionary: dictionary, snapshot: snapshot}
-	cmd, stream, err := m.readHeader(reader, buf, snapshot)
-	m.stream = stream
-	if err != nil {
-		if m.Header == nil {
-			return nil, err
+	limit := MaxMessageLength
+	if limits.MaxMessageBytes > 0 {
+		limit = min(limit, limits.MaxMessageBytes)
+	}
+	var permit *resource.Permit
+	var storage *bytes.Buffer
+	defer func() { putFrameBuffer(storage); permit.Release() }()
+	reserve := func(size int) error {
+		if size > limit {
+			return fmt.Errorf("%w: message length %d exceeds limit %d", ErrDecodeLimit, size, limit)
 		}
-		return m, err
-	}
-	if limits.MaxMessageBytes > 0 && int(m.Header.MessageLength) > limits.MaxMessageBytes {
-		return m, fmt.Errorf("%w: message length %d exceeds limit %d", ErrDecodeLimit, m.Header.MessageLength, limits.MaxMessageBytes)
-	}
-	if c != nil && c.server.runtime != nil {
+		if c == nil || c.server.runtime == nil {
+			return nil
+		}
 		wait, cancel := context.WithDeadline(context.Background(), deadline)
 		defer cancel()
-		permit, e := c.server.runtime.controller.Acquire(wait, c.writeClosed, resource.Buffered, int64(m.Header.MessageLength), resource.Policy)
-		if e != nil {
-			return nil, e
-		}
-		defer permit.Release()
+		var err error
+		permit, err = c.server.runtime.controller.Acquire(wait, c.writeClosed, resource.Buffered, int64(size), resource.Policy)
+		return err
 	}
-	if err = m.readBody(reader, buf, cmd, stream, snapshot, limits); err != nil {
+	var raw []byte
+	var info MessageInfo
+	var err error
+	if mc, ok := reader.(messageConn); ok {
+		if w, ok := reader.(io.Writer); ok {
+			if maximum := messageLimit(w); maximum > 0 {
+				limit = min(limit, maximum)
+			}
+		}
+		var n int
+		if sc, ok := mc.(*SCTPConn); ok {
+			// Idle associations retain only a small prefix. Grow once, using the
+			// validated declared length, while the sole receiver still owns the record.
+			prefix := newFrameBuffer(min(limit, 4096))
+			defer putFrameBuffer(prefix)
+			raw = prefix.Bytes()[:min(limit, 4096)]
+			n, info, err = sc.receiveRecord(raw, func(first []byte) ([]byte, error) {
+				if len(first) < HeaderLength {
+					return nil, ErrDecodeLimit
+				}
+				size := int(uint24to32(first[1:4]))
+				if size <= len(first) {
+					return nil, fmt.Errorf("%w: SCTP record exceeds declared length", ErrDecodeLimit)
+				}
+				if e := reserve(size); e != nil {
+					return nil, e
+				}
+				storage = newFrameBuffer(size)
+				raw = storage.Bytes()[:size]
+				copy(raw, first)
+				return raw, nil
+			})
+			if err == nil && storage == nil {
+				err = reserve(n)
+			}
+		} else {
+			// A transport without a growth protocol must receive the full bounded
+			// destination. Never retry a consumed record with a larger buffer.
+			if err = reserve(limit); err != nil {
+				return nil, err
+			}
+			storage = newFrameBuffer(limit)
+			raw = storage.Bytes()[:limit]
+			n, info, err = mc.ReadMessage(raw)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if n < 0 || n > len(raw) {
+			return nil, ErrDecodeLimit
+		}
+		if k, ok := reader.(transportKind); ok && k.Transport().IsSCTP() {
+			if _, plain := mc.(*SCTPConn); !plain && info.PPID != k.Transport().PPID() {
+				return nil, fmt.Errorf("diam: invalid %s PPID %d", k.Transport(), info.PPID)
+			}
+		}
+		raw = raw[:n]
+	} else {
+		var header [HeaderLength]byte
+		if _, err = io.ReadFull(reader, header[:]); err != nil {
+			return nil, err
+		}
+		h := new(Header)
+		m := &Message{Header: h, dictionary: dictionary, snapshot: snapshot, transport: info}
+		if err = h.DecodeFromBytes(header[:]); err != nil {
+			return m, err
+		}
+		size := int(h.MessageLength)
+		if err = reserve(size); err != nil {
+			return m, err
+		}
+		storage = newFrameBuffer(size)
+		raw = storage.Bytes()[:size]
+		copy(raw, header[:])
+		if size > HeaderLength {
+			if n, e := io.ReadFull(reader, raw[HeaderLength:]); e != nil {
+				return m, fmt.Errorf("read body error: %w, %d bytes read", e, n)
+			}
+		}
+	}
+	m, err := decodeFrame(raw, dictionary, snapshot, limits)
+	if m != nil {
+		m.transport = info
+		if err == nil {
+			m.buffered, permit = permit, nil
+		}
+	}
+	return m, err
+}
+
+// decodeFrame consumes exactly one Diameter message (RFC 6733 §3,
+// Verified Erratum 3805). Decoders copy retained AVP bytes before pooling.
+func decodeFrame(raw []byte, dictionary *dict.Parser, snapshot *dict.Snapshot, limits DecodeLimits) (*Message, error) {
+	if len(raw) < HeaderLength {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if snapshot == nil {
+		snapshot = decodingSnapshot(dictionary)
+	}
+	m := &Message{Header: new(Header), dictionary: dictionary, snapshot: snapshot}
+	if err := m.Header.DecodeFromBytes(raw); err != nil {
+		return m, err
+	}
+	if int(m.Header.MessageLength) != len(raw) {
+		return m, &MessageError{ResultCode: InvalidMessageLength, Fatal: true, Err: fmt.Errorf("diam: declared length %d differs from record length %d", m.Header.MessageLength, len(raw))}
+	}
+	if limits.MaxMessageBytes > 0 && len(raw) > limits.MaxMessageBytes {
+		return m, ErrDecodeLimit
+	}
+	cmd, _ := snapshot.FindCommand(m.Header.ApplicationID, m.Header.CommandCode)
+	if err := m.decodeBody(raw[HeaderLength:], cmd, snapshot, limits); err != nil {
 		return m, err
 	}
 	if snapshot.Strict() && m.DecodeErr != nil {
@@ -345,56 +447,18 @@ func readFrame(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapsho
 	return m, nil
 }
 
-// MessageStream returns the stream #, the message was received on (when applicable)
+// TransportInfo returns a copy of the received record metadata.
+func (m *Message) TransportInfo() MessageInfo { return m.transport }
+func (m *Message) Stream() uint               { return uint(m.transport.Stream) }
 func (m *Message) MessageStream() uint {
-	return m.stream
+	if m.local {
+		return InvalidStreamID
+	}
+	return m.Stream()
 }
 
-func (m *Message) readHeader(r io.Reader, buf *bytes.Buffer, dictionary *dict.Snapshot) (cmd *dict.Command, stream uint, err error) {
-	b := buf.Bytes()[:HeaderLength]
-	msr, isMulti := r.(MultistreamReader)
-	if isMulti {
-		_, stream, err = msr.ReadAtLeast(b, HeaderLength, InvalidStreamID)
-		if err == nil {
-			msr.SetCurrentStream(stream)
-		}
-	} else {
-		_, err = io.ReadFull(r, b)
-	}
-	if err != nil {
-		return nil, stream, err
-	}
-	m.Header = &Header{}
-	err = m.Header.DecodeFromBytes(b)
-	if err != nil {
-		return nil, stream, err
-	}
-	cmd, err = dictionary.FindCommand(
-		m.Header.ApplicationID,
-		m.Header.CommandCode,
-	)
-	if err != nil {
-		// Preserve messages for commands/applications not loaded in the
-		// dictionary, so handlers can return RFC 6733 §7.1.3 protocol errors.
-		return nil, stream, nil
-	}
-	return cmd, stream, nil
-}
-
-func (m *Message) readBody(r io.Reader, buf *bytes.Buffer, cmd *dict.Command, stream uint, dictionary *dict.Snapshot, limits DecodeLimits) error {
-	var err error
-	var n int
-	b := readerBufferSlice(buf, int(m.Header.MessageLength-HeaderLength))
-	msr, isMulti := r.(MultistreamReader)
-	if isMulti {
-		n, _, err = msr.ReadAtLeast(b, len(b), stream)
-	} else {
-		n, err = io.ReadFull(r, b)
-	}
-	if err != nil {
-		return fmt.Errorf("read body error: %w, %d bytes read", err, n)
-	}
-	n = m.maxAVPsFor(cmd)
+func (m *Message) decodeBody(b []byte, cmd *dict.Command, dictionary *dict.Snapshot, limits DecodeLimits) error {
+	n := m.maxAVPsFor(cmd)
 	if n == 0 {
 		// TODO: fail to load the dictionary instead.
 		return fmt.Errorf(
@@ -406,7 +470,7 @@ func (m *Message) readBody(r io.Reader, buf *bytes.Buffer, cmd *dict.Command, st
 	}
 	// Pre-allocate max # of AVPs for this message.
 	m.AVP = make([]*AVP, 0, n)
-	if err = m.decodeAVPs(b, dictionary, limits); err != nil {
+	if err := m.decodeAVPs(b, dictionary, limits); err != nil {
 		return err
 	}
 	return nil
@@ -504,8 +568,7 @@ func NewMessage(cmd uint32, flags uint8, appid, hopbyhop, endtoend uint32, dicti
 			HopByHopID:    hopbyhop,
 			EndToEndID:    endtoend,
 		},
-		dictionary: dictionary,
-		stream:     InvalidStreamID,
+		dictionary: dictionary, local: true,
 	}
 }
 
@@ -630,8 +693,6 @@ func (m *Message) DeleteAVP(code, vendorID uint32) int {
 	return n
 }
 
-var writerBufferPool sync.Pool
-
 func frameBuffer(ctx context.Context, writer io.Writer, size int) (*bytes.Buffer, *resource.Permit, error) {
 	if c, ok := writer.(Conn); ok {
 		if native, ok := ConnAs[*response](c); ok && native.Runtime() != nil {
@@ -647,23 +708,7 @@ func frameBuffer(ctx context.Context, writer io.Writer, size int) (*bytes.Buffer
 			return bytes.NewBuffer(make([]byte, size)), permit, nil
 		}
 	}
-	return newWriterBuffer(size), nil, nil
-}
-func newWriterBuffer(min int) *bytes.Buffer {
-	if min > MessageBufferLength {
-		return bytes.NewBuffer(make([]byte, min))
-	}
-	if v := writerBufferPool.Get(); v != nil {
-		return v.(*bytes.Buffer)
-	}
-	return bytes.NewBuffer(make([]byte, MessageBufferLength))
-}
-
-func putWriterBuffer(b *bytes.Buffer) {
-	b.Reset()
-	if cap(b.Bytes()) == MessageBufferLength {
-		writerBufferPool.Put(b)
-	}
+	return newFrameBuffer(size), nil, nil
 }
 
 // WriteTo serializes the Message and writes into the writer.
@@ -690,29 +735,24 @@ func (m *Message) WriteToStreamContext(ctx context.Context, c Conn, stream uint)
 	if c == nil {
 		return 0, errors.New("diam: nil Conn")
 	}
-	l, err := m.serializedLength()
-	if err != nil {
-		return 0, err
+	return m.writeWithOptions(ctx, c, stream, 0, true)
+}
+
+// WriteWithOptions writes one message through the outermost Conn, keeping
+// wrapper accounting and the physical connection's write gate in the path.
+func (m *Message) WriteWithOptions(ctx context.Context, c Conn, opts SendOptions) (int, error) {
+	stream := uint(opts.Stream)
+	if !opts.Explicit {
+		stream = m.resolvedWriteStream(c)
 	}
-	buf, permit, err := frameBuffer(ctx, c, l)
-	if err != nil {
-		return 0, err
+	if opts.Unordered && ctx != nil {
+		ctx = context.WithValue(ctx, unorderedKey{}, true)
 	}
-	defer permit.Release()
-	defer putWriterBuffer(buf)
-	b := buf.Bytes()[0:l]
-	if err := m.serializeTo(b, l); err != nil {
-		return 0, err
-	}
-	n, err := c.WriteStreamContext(ctx, b, stream)
-	if err == nil && n != len(b) {
-		return n, io.ErrShortWrite
-	}
-	return n, err
+	return m.WriteToStreamContext(ctx, c, stream)
 }
 
 func (m *Message) resolvedWriteStream(writer io.Writer) uint {
-	stream := m.stream
+	stream := m.Stream()
 	if stream == 0 || m.Header == nil || m.Header.CommandFlags&RequestFlag != 0 {
 		return stream
 	}
@@ -726,10 +766,20 @@ func outboundStreamsFor(writer io.Writer) uint16 {
 	if writer == nil {
 		return 0
 	}
+	if sc, ok := writer.(streamCounts); ok {
+		if out := sc.Streams().Outbound; out != 0 {
+			return out
+		}
+	}
 	if s, ok := writer.(interface{ OutboundStreams() uint16 }); ok {
 		return s.OutboundStreams()
 	}
 	if c, ok := writer.(Conn); ok {
+		if sc, ok := ConnAs[streamCounts](c); ok {
+			if out := sc.Streams().Outbound; out != 0 {
+				return out
+			}
+		}
 		if s, ok := ConnAs[interface{ OutboundStreams() uint16 }](c); ok {
 			return s.OutboundStreams()
 		}
@@ -761,19 +811,38 @@ func (m *Message) WriteToStream(writer io.Writer, stream uint) (n int, err error
 // Deprecated: Prefer WriteToStreamContext on Conn and handle protocol-level
 // retransmission at the caller.
 func (m *Message) WriteToStreamWithRetry(writer io.Writer, stream, retries uint) (n int, err error) {
+	return m.writeWithOptions(context.Background(), writer, stream, retries, false)
+}
+
+func (m *Message) writeWithOptions(ctx context.Context, writer io.Writer, stream, retries uint, contextual bool) (int, error) {
 	l, err := m.serializedLength()
 	if err != nil {
 		return 0, err
 	}
-	buf, permit, err := frameBuffer(context.Background(), writer, l)
+	if err := CheckMessageSize(writer, l); err != nil {
+		return 0, err
+	}
+	if stream != InvalidStreamID && stream != 0 {
+		if out := outboundStreamsFor(writer); stream >= 65535 || out > 0 && stream >= uint(out) {
+			return 0, wrapWriteError(WriteGate, NotSent, ErrInvalidStream)
+		}
+	}
+	buf, permit, err := frameBuffer(ctx, writer, l)
 	if err != nil {
 		return 0, err
 	}
 	defer permit.Release()
-	defer putWriterBuffer(buf)
+	defer putFrameBuffer(buf)
 	b := buf.Bytes()[0:l]
 	if err := m.serializeTo(b, l); err != nil {
 		return 0, err
+	}
+	if contextual {
+		n, err := writer.(Conn).WriteStreamContext(ctx, b, stream)
+		if err == nil && n != len(b) {
+			err = io.ErrShortWrite
+		}
+		return n, err
 	}
 	switch w := writer.(type) {
 	case Conn:
@@ -1161,7 +1230,9 @@ func (m *Message) Answer(resultCode uint32) *Message {
 			}
 		}
 	}
-	nm.stream = m.stream
+	nm.local = m.local
+	nm.transport = m.transport
+	nm.transport.Unordered = false
 	return nm
 }
 

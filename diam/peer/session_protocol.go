@@ -13,6 +13,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/parserbridge"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
@@ -582,8 +583,9 @@ func (s *session) sendProtocol(e protocol.Effect, in protocol.Input, d *protocol
 	if e.Notification.Protocol != "" {
 		s.recordProtocol(in, e.Notification)
 	}
+	m = base.FitErrorAnswer(s.c, m)
 	var ticket *diam.RequestWrite
-	if m.Header.CommandFlags&diam.RequestFlag != 0 && s.requests != nil {
+	if m.Header.CommandFlags&diam.RequestFlag != 0 && s.requests != nil && diam.CheckMessageSize(s.c, m.Len()) == nil {
 		ticket = s.requests.PrepareControlWrite(m.Header)
 	}
 	var fatalReply *fatalReplyCompletion

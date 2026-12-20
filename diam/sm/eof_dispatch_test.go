@@ -1,6 +1,7 @@
 package sm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -74,20 +75,18 @@ func (c *eofMultistreamTransport) ReadAny(b []byte) (int, uint, error) {
 	n, err := c.Read(b)
 	return n, 7, err
 }
-func (c *eofMultistreamTransport) ReadStream(b []byte, _ uint) (int, error) { return c.Read(b) }
-func (c *eofMultistreamTransport) ReadAtLeast(b []byte, min int, _ uint) (int, uint, error) {
-	n, err := io.ReadAtLeast(c, b, min)
-	return n, 7, err
+func (c *eofMultistreamTransport) ReadMessage(b []byte) (int, diam.MessageInfo, error) {
+	n, e := c.Read(b)
+	return n, diam.MessageInfo{Stream: 7, PPID: 46}, e
 }
-func (c *eofMultistreamTransport) CurrentStream() uint        { return 7 }
-func (c *eofMultistreamTransport) ResetCurrentStream()        {}
-func (c *eofMultistreamTransport) SetCurrentStream(uint) uint { return 7 }
+func (c *eofMultistreamTransport) WriteMessage(_ context.Context, b []byte, _ diam.MessageInfo) (int, error) {
+	return c.Write(b)
+}
+
 func (c *eofMultistreamTransport) WriteStream(b []byte, _ uint) (int, error) {
 	return c.Write(b)
 }
-func (c *eofMultistreamTransport) CurrentWriterStream() uint { return 7 }
-func (c *eofMultistreamTransport) ResetWriterStream()        {}
-func (c *eofMultistreamTransport) SetWriterStream(uint) uint { return 7 }
+
 func (c *eofMultistreamTransport) SetErrorHandler(h diam.MutistreamConnErrorHandler) {
 	c.mu.Lock()
 	c.onError = h

@@ -271,3 +271,17 @@ func (w *Work) Release() {
 		w.active.Release()
 	}
 }
+
+// RejectIfFull checks an immediate-rejection policy without taking a slot.
+// A successful preflight still requires Acquire before publishing work.
+func (c *Controller) RejectIfFull(k string) error {
+	if c == nil || !c.reject {
+		return nil
+	}
+	b := c.budgets[k]
+	if used := b.used.Load(); used >= b.limit {
+		b.rejected.Add(1)
+		return &LimitError{k, b.limit, used}
+	}
+	return nil
+}

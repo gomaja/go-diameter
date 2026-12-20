@@ -363,6 +363,9 @@ func (s *session) sendWrite(w writeRequest) error {
 	if w.msg == nil {
 		return ErrInvalidRequest
 	}
+	if err := diam.CheckMessageSize(s.c, w.msg.Len()); err != nil {
+		return err
+	}
 	if s.beforeAdmission != nil {
 		s.beforeAdmission()
 	}

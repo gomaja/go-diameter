@@ -64,6 +64,9 @@ func (c *recordingConn) finish(e *duplicateEntry, m *Manager) {
 }
 
 func (c *recordingConn) record(b []byte) error {
+	if err := diam.CheckMessageSize(c.Conn, len(b)); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.sealed {
@@ -187,13 +190,16 @@ func clearEchoFlags(wire []byte, a *diam.AVP, req *diam.Message) error {
 
 var errNoReplay = errors.New("peer: duplicate answer unavailable or expired")
 
-func (d *duplicateSuppressor) replayBuffer(e *duplicateEntry, extra int, now time.Time) ([]byte, error) {
+func (d *duplicateSuppressor) replayBuffer(c diam.Conn, e *duplicateEntry, extra int, now time.Time) ([]byte, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if e.state != duplicateReady || !now.Before(e.expires) {
 		return nil, errNoReplay
 	}
 	n := len(e.answer) + extra
+	if err := diam.CheckMessageSize(c, n); err != nil {
+		return nil, err
+	}
 	if n > d.cfg.MaxAnswerBytes || n > diam.MaxMessageLength {
 		return nil, errNoReplay
 	}
@@ -225,7 +231,7 @@ func (d *duplicateSuppressor) replay(s *session, a *actor, gen uint64, req *diam
 			}
 		}
 	}
-	wire, err := d.replayBuffer(e, extra, s.m.now())
+	wire, err := d.replayBuffer(s.handlerConn, e, extra, s.m.now())
 	if err != nil {
 		return err
 	}

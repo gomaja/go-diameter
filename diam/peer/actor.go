@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
+
 	"net"
 	"sync"
 	"sync/atomic"
@@ -219,46 +219,8 @@ func (a *actor) watchdogStream() uint {
 	return 0
 }
 
-func isMultistreamConn(c diam.Conn) bool {
-	if c == nil {
-		return false
-	}
-	raw := c.Connection()
-	for raw != nil {
-		if _, ok := raw.(diam.MultistreamConn); ok {
-			return true
-		}
-		u, ok := raw.(interface{ NetConn() net.Conn })
-		if !ok {
-			return false
-		}
-		raw = u.NetConn()
-	}
-	return false
-}
-
 func (a *actor) validateWatchdogStream(c diam.Conn) error {
-	stream := a.watchdogStream()
-	if stream > math.MaxUint16 {
-		return fmt.Errorf("peer: watchdog stream %d exceeds uint16 range: %w", stream, diam.ErrInvalidStream)
-	}
-	if c == nil || stream == 0 {
-		return nil
-	}
-	var out uint16
-	if ms, ok := diam.ConnAs[interface{ OutboundStreams() uint16 }](c); ok {
-		out = ms.OutboundStreams()
-	}
-	if out > 0 {
-		if stream >= uint(out) {
-			return fmt.Errorf("peer: watchdog stream %d out of range for %d negotiated SCTP outbound streams: %w", stream, out, diam.ErrInvalidStream)
-		}
-		return nil
-	}
-	if isMultistreamConn(c) {
-		return fmt.Errorf("peer: negotiated SCTP outbound stream count unavailable for watchdog stream %d (RFC 6458 §8.2.1; RFC 9260 §6.5): %w", stream, diam.ErrInvalidStream)
-	}
-	return nil
+	return diam.ValidateStream(c, a.watchdogStream())
 }
 
 func (a *actor) advanceFailedDialEndpoint() {
