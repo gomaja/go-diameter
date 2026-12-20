@@ -117,17 +117,18 @@ type Client struct {
 	// MaxConcurrentHandlers controls handler dispatch concurrency on dialed
 	// connections, forwarded to diam.Server.MaxConcurrentHandlers:
 	//   - 0 (default): sequential dispatch on the reader goroutine
-	//   - > 0: bounded application handler concurrency (bounding concurrent
-	//     application requests and concurrent matched answers separately to
-	//     MaxConcurrentHandlers) with dedicated protocol control dispatch so
-	//     saturated application callbacks never starve DWR/DWA, DPR/DPA, or
-	//     pending answers
+	//   - > 0: separate limits for application requests and answers by default.
+	//     With Settings.InlineApplicationDispatch they share one limit. Base
+	//     controls keep separate workers, but a blocked application frame
+	//     can delay reads of later controls and answers.
 	//   - < 0: unbounded application concurrency
 	MaxConcurrentHandlers int
 
 	// MaxQueuedHandlers optionally bounds the per-connection application queue
 	// on dialed connections when MaxConcurrentHandlers > 0. Zero defaults to
-	// max(MaxConcurrentHandlers*4, 64). Forwarded to diam.Server.MaxQueuedHandlers.
+	// max(MaxConcurrentHandlers*4, 64). InlineApplicationDispatch bypasses
+	// application queues. The limit still sizes the control reply queue.
+	// Forwarded to diam.Server.MaxQueuedHandlers.
 	MaxQueuedHandlers int
 
 	// Watchdog optionally configures per-client RFC 3539 watchdog policy.

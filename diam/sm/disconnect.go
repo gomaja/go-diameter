@@ -19,9 +19,8 @@ var (
 // Disconnect sends a DPR and waits for its matching DPA on conn. It closes
 // the transport after the answer, peer closure, or timeout (RFC 6733 §§5.4,
 // 5.6). A positive timeout is required. Do not call synchronously from a
-// handler on a sequentially dispatched connection: the read loop must remain
-// free to receive the DPA. Use BeginDisconnect to initiate disconnect without
-// blocking a sequential handler.
+// sequential or bounded inline handler. The reader can block before reaching
+// the DPA. Use BeginDisconnect and return without waiting for its result.
 func (sm *StateMachine) Disconnect(c diam.Conn, cause DisconnectCause, timeout time.Duration) error {
 	state, batch, waiter, token, err := sm.startDisconnect(c, cause, timeout)
 	if err != nil {
