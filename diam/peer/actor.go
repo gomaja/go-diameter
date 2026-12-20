@@ -757,11 +757,17 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 				_ = raw.Close()
 			}
 		}
-	} else if e.TLSConfig != nil {
-		srv.TLSConfig = e.TLSConfig.Clone()
-		c, err = srv.DialTLSContext(ctx, "", "")
 	} else {
-		c, err = srv.DialContext(ctx)
+		srv.LocalAddr, err = endpointLocalAddr(e)
+		if err != nil {
+			return nil, err
+		}
+		if e.TLSConfig != nil {
+			srv.TLSConfig = e.TLSConfig.Clone()
+			c, err = srv.DialTLSContext(ctx, "", "")
+		} else {
+			c, err = srv.DialContext(ctx)
+		}
 	}
 	if err != nil {
 		return nil, err

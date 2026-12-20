@@ -92,18 +92,10 @@ func (m *Manager) cloneDiscovery(spec Discovery) (Discovery, error) {
 	spec.tlsSources = make([]*tls.Config, len(spec.Peer.Endpoints))
 	for i, e := range spec.Peer.Endpoints {
 		spec.tlsSources[i] = e.TLSConfig
-		switch e.Network {
-		case "", "tcp", "tcp4", "tcp6", "sctp", "sctp4", "sctp6":
-		default:
-			return Discovery{}, fmt.Errorf("peer: unsupported network %q", e.Network)
-		}
-		if e.Address == "" {
-			return Discovery{}, errors.New("peer: empty endpoint address")
+		if err := validateEndpoint(e); err != nil {
+			return Discovery{}, err
 		}
 		if e.TLSConfig != nil {
-			if strings.HasPrefix(e.Network, "sctp") {
-				return Discovery{}, errors.New("peer: TLS/SCTP is unsupported")
-			}
 			spec.Peer.Endpoints[i].TLSConfig = e.TLSConfig.Clone()
 		}
 	}
@@ -545,7 +537,7 @@ func sameDiscoveryPeer(a, b Discovery, customDial bool) bool {
 		if comparePR && e.SCTPPartialReliability != old.SCTPPartialReliability {
 			return false
 		}
-		if e.Network != old.Network || e.Address != old.Address || a.tlsSources[i] != b.tlsSources[i] {
+		if e.Network != old.Network || e.Address != old.Address || e.LocalAddr != old.LocalAddr || a.tlsSources[i] != b.tlsSources[i] {
 			return false
 		}
 	}
