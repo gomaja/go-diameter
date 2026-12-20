@@ -122,7 +122,14 @@ type PeerWatchdogConfig struct {
 type DialFunc func(context.Context, Endpoint) (net.Conn, error)
 type Endpoint struct {
 	Network, Address string
-	TLSConfig        *tls.Config
+	// LocalAddr optionally binds the outbound socket. Empty uses the transport
+	// default. TCP accepts a numeric IP:port or :port for a wildcard. SCTP also
+	// accepts ip1/ip2/...:port with one shared port. Bracket IPv6 literals,
+	// e.g. [fe80::1%en0]:0. A zero or empty port requests an ephemeral port.
+	// AddPeer and AcquireDiscovered validate this even when Config.Dial
+	// receives the original value and owns socket creation and binding.
+	LocalAddr string
+	TLSConfig *tls.Config
 	// SCTPPartialReliability offers PR-SCTP when dialing SCTP; ignored for TCP.
 	// The peer may decline without an error. See diam.Server.SCTPPartialReliability
 	// for the default, delivery implications, and access to PRSupported.
@@ -161,7 +168,11 @@ type Config struct {
 	Now    func() time.Time
 	Timers Timers
 	Limits Limits
-	Dial   DialFunc
+	// Dial replaces the built-in dialer. AddPeer and AcquireDiscovered
+	// validate LocalAddr first. Dial receives the original endpoint including
+	// LocalAddr and owns socket creation and binding. The manager never
+	// rebinds or falls back to another dialer. It still handles optional TLS.
+	Dial DialFunc
 	// EndToEnd optionally supplies a concurrency-safe End-to-End ID generator.
 	// It must keep (Origin-Host, End-to-End ID) unique for at least four
 	// minutes, including across restarts (RFC 6733 §3).
@@ -639,16 +650,8 @@ func (m *Manager) AddPeer(cfg PeerConfig) error {
 		ClosingTimeout:  validated.ClosingTimeout,
 	}
 	for i, e := range validated.Endpoints {
-		if e.Address == "" {
-			return fmt.Errorf("peer: empty endpoint address for %s", cfg.Host)
-		}
-		switch e.Network {
-		case "", "tcp", "tcp4", "tcp6", "sctp", "sctp4", "sctp6":
-		default:
-			return fmt.Errorf("peer: unsupported network %q", e.Network)
-		}
-		if e.TLSConfig != nil && strings.HasPrefix(e.Network, "sctp") {
-			return errors.New("peer: TLS/SCTP is unsupported")
+		if err := validateEndpoint(e); err != nil {
+			return err
 		}
 		copyCfg.Endpoints[i] = e
 		if e.TLSConfig != nil {
