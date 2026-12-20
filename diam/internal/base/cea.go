@@ -73,6 +73,9 @@ func (cea *CEA) Parse(m *diam.Message, options ParseOptions) (err error) {
 	if cea.ResultCode != diam.Success {
 		return &ErrFailedResultCode{CEA: cea}
 	}
+	if _, err := validateSecurity(m, options.Security); err != nil {
+		return err
+	}
 	app := &Application{
 		AcctApplicationID:           cea.AcctApplicationID,
 		AuthApplicationID:           cea.AuthApplicationID,

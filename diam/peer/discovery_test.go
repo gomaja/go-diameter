@@ -356,33 +356,34 @@ func TestDiscoveryAdmissionCertificateAndCapabilities(t *testing.T) {
 	defer c.Close()
 	leafExpiry := now.Add(20 * time.Minute)
 	intermediateExpiry := now.Add(10 * time.Minute)
+	c.state.HandshakeComplete = true
 	c.state.VerifiedChains = [][]*x509.Certificate{{{NotAfter: leafExpiry}, {NotAfter: intermediateExpiry}}}
-	got, err := a.validateDiscovery(spec, c, meta)
+	got, err := a.validateDiscovery(spec, c, base.ConnectionSecurity(c), meta)
 	if err != nil || !got.Equal(intermediateExpiry) {
 		t.Fatalf("chain expiry cap=%v %v", got, err)
 	}
 	policyExpiry := now.Add(time.Minute)
 	spec.Validate = func(diam.Conn, *smpeer.Metadata) (time.Time, error) { return policyExpiry, nil }
-	got, err = a.validateDiscovery(spec, c, meta)
+	got, err = a.validateDiscovery(spec, c, base.ConnectionSecurity(c), meta)
 	if err != nil || !got.Equal(policyExpiry) {
 		t.Fatalf("policy expiry cap=%v %v", got, err)
 	}
 	c.state.VerifiedChains = nil
-	if _, err = a.validateDiscovery(spec, c, meta); !errors.Is(err, ErrDiscoveryAdmission) {
+	if _, err = a.validateDiscovery(spec, c, base.ConnectionSecurity(c), meta); !errors.Is(err, ErrDiscoveryAdmission) {
 		t.Fatalf("unverified TLS=%v", err)
 	}
 	plain := newFakeConn()
 	defer plain.Close()
 	meta.Applications = []uint32{5}
-	if _, err = a.validateDiscovery(spec, plain, meta); !errors.Is(err, ErrDiscoveryAdmission) {
+	if _, err = a.validateDiscovery(spec, plain, base.ConnectionSecurity(plain), meta); !errors.Is(err, ErrDiscoveryAdmission) {
 		t.Fatalf("application mismatch=%v", err)
 	}
 	meta.Applications = []uint32{0xffffffff}
-	if _, err = a.validateDiscovery(spec, plain, meta); err != nil {
+	if _, err = a.validateDiscovery(spec, plain, base.ConnectionSecurity(plain), meta); err != nil {
 		t.Fatalf("relay capability: %v", err)
 	}
 	spec.Validate = func(diam.Conn, *smpeer.Metadata) (time.Time, error) { return now, nil }
-	if _, err = a.validateDiscovery(spec, plain, meta); !errors.Is(err, ErrLeaseExpired) {
+	if _, err = a.validateDiscovery(spec, plain, base.ConnectionSecurity(plain), meta); !errors.Is(err, ErrLeaseExpired) {
 		t.Fatalf("expired admission evidence=%v", err)
 	}
 }
@@ -813,7 +814,7 @@ func FuzzDiscoveryAdmission(f *testing.F) {
 		spec := discoverySpec()
 		spec.ExpiresAt = now.Add(time.Duration(remaining))
 		meta := &smpeer.Metadata{OriginHost: datatype.DiameterIdentity(host), OriginRealm: datatype.DiameterIdentity(realm), Applications: []uint32{app}}
-		deadline, err := a.validateDiscovery(spec, &fakeConn{}, meta)
+		deadline, err := a.validateDiscovery(spec, &fakeConn{}, diam.SecurityState{}, meta)
 		want := remaining > 0 && identity(meta.OriginHost) == identity(spec.Peer.Host) && identity(meta.OriginRealm) == identity(spec.Realm) && (app == 4 || app == 0xffffffff)
 		if (err == nil) != want {
 			t.Fatalf("admission=%v for %q/%q app=%d remaining=%d", err, host, realm, app, remaining)
@@ -832,17 +833,17 @@ func TestDiscoveryDelegatedRealmRequiresExplicitPolicy(t *testing.T) {
 	conn := newFakeConn()
 	defer conn.Close()
 	meta := &smpeer.Metadata{OriginHost: a.cfg.Host, OriginRealm: "delegated.example", Applications: []uint32{4}}
-	if _, err := a.validateDiscovery(spec, conn, meta); !errors.Is(err, ErrDiscoveryAdmission) {
+	if _, err := a.validateDiscovery(spec, conn, base.ConnectionSecurity(conn), meta); !errors.Is(err, ErrDiscoveryAdmission) {
 		t.Fatalf("default accepted delegated realm: %v", err)
 	}
 	spec.AllowRealm = func(expected, actual datatype.DiameterIdentity) bool {
 		return expected == "example.net" && actual == "delegated.example"
 	}
-	if _, err := a.validateDiscovery(spec, conn, meta); err != nil {
+	if _, err := a.validateDiscovery(spec, conn, base.ConnectionSecurity(conn), meta); err != nil {
 		t.Fatalf("explicit delegation rejected: %v", err)
 	}
 	meta.OriginRealm = "other.example"
-	if _, err := a.validateDiscovery(spec, conn, meta); !errors.Is(err, ErrDiscoveryAdmission) {
+	if _, err := a.validateDiscovery(spec, conn, base.ConnectionSecurity(conn), meta); !errors.Is(err, ErrDiscoveryAdmission) {
 		t.Fatalf("unapproved delegated realm accepted: %v", err)
 	}
 	_ = m
@@ -1048,7 +1049,7 @@ func TestDiscoveryRawIdentityGuardsRemainIndependent(t *testing.T) {
 	}
 	spec.Realm = "example.net"
 	spec.AllowRealm = func(_, _ datatype.DiameterIdentity) bool { return true }
-	if _, err := a.validateDiscovery(spec, sessions[0].c, &smpeer.Metadata{OriginHost: a.cfg.Host, OriginRealm: "banK.example.net", Applications: []uint32{4}}); !errors.Is(err, ErrDiscoveryAdmission) {
+	if _, err := a.validateDiscovery(spec, sessions[0].c, base.ConnectionSecurity(sessions[0].c), &smpeer.Metadata{OriginHost: a.cfg.Host, OriginRealm: "banK.example.net", Applications: []uint32{4}}); !errors.Is(err, ErrDiscoveryAdmission) {
 		t.Fatalf("non-ASCII advertised realm delegated: %v", err)
 	}
 }

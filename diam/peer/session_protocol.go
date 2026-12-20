@@ -68,7 +68,7 @@ func (s *session) initProtocol() error {
 		s.watchdogInterval = twInit
 	}
 	core, err := protocol.New(protocol.Config{Connection: s.coreID, Role: role, Local: local,
-		Dictionary: s.m.dictionary(), ExpectedHost: expected, TLS: s.c.TLS() != nil, QueueWrites: true,
+		Dictionary: s.m.dictionary(), ExpectedHost: expected, Security: s.security, QueueWrites: true,
 		PublishOnWriteComplete: true,
 		HandshakeTimeout:       cerTimeout, ClosingTimeout: closingTimeout,
 		Watchdog: true, WatchdogInterval: max(twInit, watchdog.MinimumTw), Recovery: recovery,
@@ -466,7 +466,7 @@ effects:
 					a.closeSession(s)
 					continue
 				}
-				if err := a.admitDiscovery(s, s.meta); err != nil {
+				if err := a.admitSession(s, s.meta); err != nil {
 					a.fail(err)
 					continue
 				}

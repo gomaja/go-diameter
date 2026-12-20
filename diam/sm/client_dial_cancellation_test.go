@@ -133,8 +133,7 @@ func TestClientRetransmitTimerStartsAfterWrite(t *testing.T) {
 	}
 }
 
-// The first CER writer installs WriteTimeout before the transport's implicit
-// TLS handshake. A blocked ClientHello must retain that deadline.
+// Legacy TLS adoption must retain the first write deadline for ClientHello.
 func TestClientTLSWriteTimeoutBeforeCER(t *testing.T) {
 	rw, peer := net.Pipe()
 	defer closeDialTest(t, peer)
@@ -165,8 +164,7 @@ func TestClientTLSWriteTimeoutBeforeCER(t *testing.T) {
 	}
 }
 
-// Normal TLS validates the CER's local addresses before waiting for the
-// implicit handshake; only InbandSecurityID=1 has an earlier explicit one.
+// Legacy TLS validates the advertised addresses before waiting for ClientHello.
 func TestClientTLSAddressErrorBeforeHandshake(t *testing.T) {
 	rw, peer := net.Pipe()
 	defer closeDialTest(t, peer)

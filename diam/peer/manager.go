@@ -121,6 +121,8 @@ type PeerWatchdogConfig struct {
 
 type DialFunc func(context.Context, Endpoint) (net.Conn, error)
 type Endpoint struct {
+	// Endpoint selects the typed transport. Leave all legacy fields empty when set.
+	Endpoint         diam.Endpoint
 	Network, Address string
 	// LocalAddr optionally binds the outbound socket. Empty uses the transport
 	// default. TCP accepts a numeric IP:port or :port for a wildcard. SCTP also
@@ -138,7 +140,9 @@ type Endpoint struct {
 	SCTPPartialReliability bool
 }
 type PeerConfig struct {
-	Host      datatype.DiameterIdentity
+	Host datatype.DiameterIdentity
+	// The strongest authentication requirement applies to every candidate,
+	// including retries and competing inbound connections.
 	Endpoints []Endpoint
 	// NoAutoReconnect disables retries. Endpoints still get one initial dial.
 	NoAutoReconnect bool
@@ -165,8 +169,8 @@ type Config struct {
 	// OnWatchdogConnEvent. Use Timers.TwInit and OnPeerEvent for managed peers.
 	Settings sm.Settings
 	Clock    Clock
-	// Now supplies the current time for discovery admission and expiration.
-	// It must be safe for concurrent calls. Nil uses time.Now.
+	// Now supplies the current time for lease and credential admission and expiration.
+	// It must be safe for concurrent calls. Nil uses Clock.Now when available, otherwise time.Now.
 	Now    func() time.Time
 	Timers Timers
 	Limits Limits
@@ -239,7 +243,10 @@ type PeerSnapshot struct {
 	Watchdog     WatchdogState
 	Eligible     bool
 	Dynamic      bool
-	ExpiresAt    time.Time
+	// ExpiresAt bounds the active session by its lease and credentials.
+	ExpiresAt          time.Time
+	Security           diam.SecurityState
+	SecurityValidUntil time.Time
 }
 type PeerEvent struct {
 	Peer   PeerSnapshot
@@ -333,6 +340,9 @@ func New(cfg Config) (*Manager, error) {
 	cfg.Settings.VendorSpecificApplicationID = base.CloneAVPs(cfg.Settings.VendorSpecificApplicationID)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+		if clock, ok := cfg.Clock.(interface{ Now() time.Time }); ok {
+			cfg.Now = clock.Now
+		}
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = realClock{}

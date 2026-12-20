@@ -29,7 +29,7 @@ func TestCERParseOptions(t *testing.T) {
 		{"empty applications", ParseOptions{Role: Server, LocalApplications: []uint32{}}, 4, false, ErrNoCommonApplication},
 		{"base is not an application", ParseOptions{Role: Server}, 0, false, ErrNoCommonApplication},
 		{"relay with empty local offer", ParseOptions{Role: Server, LocalApplications: []uint32{}}, 0xffffffff, false, nil},
-		{"TLS", ParseOptions{Role: Server, TLS: true}, 4, true, nil},
+		{"TLS", ParseOptions{Role: Server, Security: diam.SecurityState{Kind: diam.SecurityTLS, HandshakeComplete: true}}, 4, true, nil},
 		{"plaintext", ParseOptions{Role: Server}, 4, true, ErrNoCommonSecurity},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

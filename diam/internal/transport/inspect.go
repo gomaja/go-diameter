@@ -6,6 +6,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"time"
 )
 
 func IsSCTPNetwork(network string) bool {
@@ -89,4 +90,25 @@ func TLSClient(raw net.Conn, addr string, config *tls.Config) *tls.Conn {
 		config.ServerName = strings.Trim(host, "[]")
 	}
 	return tls.Client(raw, config)
+}
+
+// EstablishLegacyTLS completes a caller-supplied TLS client before Diameter
+// adoption. Preserve the write budget formerly applied to the first CER.
+func EstablishLegacyTLS(raw net.Conn, timeout time.Duration) error {
+	c, ok := raw.(*tls.Conn)
+	if !ok || c.ConnectionState().HandshakeComplete {
+		return nil
+	}
+	if timeout > 0 {
+		if err := c.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return err
+		}
+	}
+	if err := c.Handshake(); err != nil {
+		return err
+	}
+	if timeout > 0 {
+		return c.SetWriteDeadline(time.Time{})
+	}
+	return nil
 }

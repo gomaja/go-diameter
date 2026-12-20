@@ -349,3 +349,36 @@ func TestReservationFailureAndLateGrant(t *testing.T) {
 	in.Err = errors.New("exhausted")
 	find(t, c.Handle(in), Close)
 }
+
+func TestCEATransportSecurity(t *testing.T) {
+	for _, kind := range []diam.TransportSecurity{diam.SecurityNone, diam.SecurityExternalIPsec, diam.SecurityTLS, diam.SecurityDTLS} {
+		t.Run(kind.String(), func(t *testing.T) {
+			secured := kind == diam.SecurityTLS || kind == diam.SecurityDTLS
+			security := diam.SecurityState{Kind: kind, HandshakeComplete: secured, ValidUntil: epoch.Add(time.Hour)}
+			c := machine(t, func(cfg *Config) { cfg.Role = Initiator; cfg.Security = security })
+			sent := grant(t, c, c.Handle(event(Start)))
+			c.Handle(complete(sent))
+			answer, err := base.BuildCEA(sent.Message, remote(t).Local, diam.Success)
+			if err != nil {
+				t.Fatal(err)
+			}
+			answer.AddAVP(diam.NewAVP(299, 64, 0, datatype.Unsigned32(1)))
+			es := c.Handle(receive(answer))
+			if !secured {
+				if err := c.Snapshot().Handshake().Err(); !errors.Is(err, base.ErrNoCommonSecurity) {
+					t.Fatalf("CEA security error: %v", err)
+				}
+				return
+			}
+			find(t, es, HandshakeReady)
+			got := c.Snapshot().Capabilities()
+			if got.Security.Kind != kind || !got.Security.ValidUntil.Equal(security.ValidUntil) {
+				t.Fatal(got.Security)
+			}
+			got.Security.Kind = diam.SecurityNone
+			if c.Snapshot().Capabilities().Security.Kind != kind {
+				t.Fatal("snapshot mutated core")
+			}
+		})
+	}
+}

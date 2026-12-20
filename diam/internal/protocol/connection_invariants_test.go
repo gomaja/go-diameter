@@ -218,11 +218,13 @@ func TestCrossedDPRNotifiesPeerOnce(t *testing.T) {
 // RFC 6733 §§5.3,6.10: security is established by the transport before CER;
 // the core snapshots it and never requests an in-band TLS upgrade.
 func TestTransportSecuritySnapshot(t *testing.T) {
-	c := machine(t, func(cfg *Config) { cfg.TLS = true })
+	c := machine(t, func(cfg *Config) {
+		cfg.Security = diam.SecurityState{Kind: diam.SecurityDTLS, HandshakeComplete: true, ValidUntil: epoch}
+	})
 	m := cer(t)
 	m.AddAVP(diam.NewAVP(299, 64, 0, datatype.Unsigned32(1)))
 	find(t, c.Handle(receive(m)), ValidatedCER)
-	if !c.Snapshot().Capabilities().TLS {
+	if got := c.Snapshot().Capabilities().Security; got.Kind != diam.SecurityDTLS || !got.ValidUntil.Equal(epoch) {
 		t.Fatal("established security omitted")
 	}
 }

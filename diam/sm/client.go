@@ -96,7 +96,7 @@ type Client struct {
 	AcctApplicationID           []*diam.AVP
 	AuthApplicationID           []*diam.AVP
 	VendorSpecificApplicationID []*diam.AVP
-	InbandSecurityID            uint32      // Inband-Security-Id for CER: 0=omitted default, 1=TLS on an already secured connection (RFC 6733 §§5.3.1, 6.10)
+	InbandSecurityID            uint32      // Inband-Security-Id for CER: 0=omitted default, 1=established TLS or DTLS (RFC 6733 §§5.3.1, 6.10)
 	TLSConfig                   *tls.Config // Used by DialTLS methods. Incompatible with SCTP.
 
 	// SCTPPartialReliability offers PR-SCTP when dialing SCTP; ignored for TCP.
@@ -289,10 +289,53 @@ func (cli *Client) DialTLSContext(ctx context.Context, network, addr, certFile, 
 	})
 }
 
+// DialEndpoint establishes and authorizes ep before sending CER.
+func (cli *Client) DialEndpoint(ctx context.Context, ep diam.Endpoint) (diam.Conn, error) {
+	return cli.dialContext(ctx, func(activity *watchdogActivity) (diam.Conn, error) {
+		return cli.server("", "", nil, activity).DialEndpoint(ctx, ep)
+	})
+}
+
+// AdoptConn takes ownership of raw and applies ep before sending CER.
+func (cli *Client) AdoptConn(ctx context.Context, raw net.Conn, ep diam.Endpoint) (diam.Conn, error) {
+	adopted := false
+	c, err := cli.dialContext(ctx, func(activity *watchdogActivity) (diam.Conn, error) {
+		adopted = true
+		return cli.server("", "", nil, activity).AdoptConn(ctx, raw, ep, diam.RoleClient)
+	})
+	if !adopted && raw != nil {
+		if _, _, checkErr := transport.InspectConn(raw); checkErr == nil {
+			_ = raw.Close()
+		}
+	}
+	return c, err
+}
+
 // NewConn is like Dial, but using an already open net.Conn.
 func (cli *Client) NewConn(rw net.Conn, addr string) (diam.Conn, error) {
 	return cli.dial(func(activity *watchdogActivity) (diam.Conn, error) {
-		return cli.server("", addr, nil, activity).NewConn(rw)
+		srv := cli.server("", addr, nil, activity)
+		// A legacy caller can supply a lazy TLS client. Resolve the advertised
+		// address first, then establish TLS before the reader and CER share it.
+		raw, secure, err := transport.InspectConn(rw)
+		if err != nil || !secure {
+			return srv.NewConn(rw)
+		}
+		switch raw.(type) {
+		case *sctp.Conn, *diam.SCTPConn:
+			return srv.NewConn(rw) // reject TLS over SCTP before any handshake
+		}
+		if len(cli.Handler.baseCaps.HostIPAddresses) == 0 {
+			if _, err = getLocalAddresses(rw); err != nil {
+				_ = rw.Close()
+				return nil, fmt.Errorf("diameter handshake failure: %w", err)
+			}
+		}
+		if err = transport.EstablishLegacyTLS(rw, cli.WriteTimeout); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		return srv.NewConn(rw)
 	})
 }
 
@@ -431,19 +474,6 @@ func (cli *Client) handshakeContext(ctx context.Context, c diam.Conn, activity *
 		return nil, err
 	}
 
-	// RFC 6733 §§5.3 and 6.10: this client cannot upgrade plaintext
-	// to in-band TLS after CER/CEA, so it must not offer TLS on that path.
-	if cli.InbandSecurityID == 1 {
-		tlsConn, ok := c.Connection().(*tls.Conn)
-		if !ok {
-			closeConn()
-			return nil, fmt.Errorf("Inband-Security-Id=1 requires an already established TLS connection")
-		}
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			closeConn()
-			return nil, fmt.Errorf("TLS handshake before CER: %w", err)
-		}
-	}
 	var hostAddresses []datatype.Address
 	if len(cli.Handler.baseCaps.HostIPAddresses) > 0 {
 		hostAddresses = base.CloneAddresses(cli.Handler.baseCaps.HostIPAddresses)
@@ -603,7 +633,7 @@ func getHostsWithoutPort(hosts string) (string, error) {
 // getLocalAddresses resolves the local endpoint advertised in CER or CEA.
 // Custom non-TCP/SCTP LocalAddr values must contain literal IP hosts; names
 // cannot be encoded as RFC 6733 §4.3.1 Address values and fail the handshake.
-func getLocalAddresses(c diam.Conn) ([]datatype.Address, error) {
+func getLocalAddresses(c interface{ LocalAddr() net.Addr }) ([]datatype.Address, error) {
 	var ips []netip.Addr
 	switch addr := c.LocalAddr().(type) {
 	case *sctp.Addr:

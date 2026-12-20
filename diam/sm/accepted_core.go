@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
+	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
@@ -166,7 +167,7 @@ func (sm *StateMachine) acceptedCoreWithAdmission(c diam.Conn, m *diam.Message, 
 		closingTimeout = 0
 	}
 	coreConfig := protocol.Config{Connection: state.id, Role: protocol.Responder,
-		Local: cfg, Dictionary: sm.capabilityDictionary(c, m), TLS: c.TLS() != nil,
+		Local: cfg, Dictionary: sm.capabilityDictionary(c, m), Security: base.ConnectionSecurity(c),
 		Hooks: true, HandshakeTimeout: d, ClosingTimeout: closingTimeout,
 		LocalDisconnectInClosing: true,
 		SkipDWRGrammarAfterHook:  true,

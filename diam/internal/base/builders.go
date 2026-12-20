@@ -68,7 +68,7 @@ func BuildCER(dictionary *dict.Parser, cfg Settings) (*diam.Message, error) {
 		}
 	}
 	addSupportedVendors(m, cfg, apps)
-	// RFC 6733 §6.10: zero is the omitted default in a CER.
+	// RFC 6733 §6.10: omit the default even on established TLS/DTLS.
 	if cfg.InbandSecurityID != 0 {
 		if _, err := m.NewAVP(avp.InbandSecurityID, avp.Mbit, 0, datatype.Unsigned32(cfg.InbandSecurityID)); err != nil {
 			return nil, err
@@ -115,6 +115,7 @@ func BuildCEA(request *diam.Message, cfg Settings, resultCode uint32) (*diam.Mes
 	if cfg.OriginStateID != 0 {
 		add(avp.OriginStateID, avp.Mbit, 0, cfg.OriginStateID)
 	}
+	// RFC 6733 §§5.3.2, 6.10: do not negotiate an upgrade in the CEA.
 	if resultCode == diam.Success {
 		apps := advertisedApplications(cfg)
 		addSupportedVendors(a, cfg, apps)

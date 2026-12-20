@@ -2,7 +2,6 @@ package sm
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"sync"
@@ -74,15 +73,17 @@ func (cli *Client) newCore(c diam.Conn, local base.Settings) (*acceptedHandshake
 		s.policy = &watchdogPolicy{twinit: twinit, jitter: jitter, stream: wd.Stream, writeTimeout: wd.WriteTimeout, onEvent: onEvent}
 	}
 	interval := max(twinit, watchdog.MinimumTw)
-	// A TLS transport completes its handshake before writing any CER bytes.
-	// The reader publishes Conn.TLS independently, so classify the transport.
-	_, secured := c.Connection().(*tls.Conn)
+	security := base.ConnectionSecurity(c)
+	// RFC 6733 §6.10. Never advertise a post-CER upgrade.
+	if !security.SupportsInbandSecurityID(local.InbandSecurityID) {
+		return nil, acceptedBatch{}, fmt.Errorf("Inband-Security-Id=%d requires established TLS or DTLS: %w", local.InbandSecurityID, base.ErrNoCommonSecurity)
+	}
 	closingTimeout := cli.Handler.receiverCloseTimeout()
 	if _, ok := diam.ConnAs[diam.CloseNotifier](c); !ok {
 		closingTimeout = 0
 	}
 	core, err := protocol.New(protocol.Config{Connection: s.id, Role: protocol.Initiator,
-		Local: local, Dictionary: cli.Dict, TLS: secured, Hooks: true,
+		Local: local, Dictionary: cli.Dict, Security: security, Hooks: true,
 		CERInterval: max(cli.RetransmitInterval, time.Nanosecond), MaxRetransmits: cli.MaxRetransmits,
 		ClosingTimeout: closingTimeout, LocalDisconnectInClosing: true, SkipDWRGrammarAfterHook: true,
 		KeepCERDeadlineAfterTransportLoss: true,
