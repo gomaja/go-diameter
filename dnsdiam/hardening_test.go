@@ -321,7 +321,9 @@ func TestControllerCancellationRollsBackOnlyOwnWork(t *testing.T) {
 			t.Fatal("canceled second watch destroyed active first watch's binding")
 		}
 		wCancel()
-		<-wDone
+		if err := <-wDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled watch1 err = %v, want Canceled", err)
+		}
 	})
 
 	t.Run("rollback-partial-unowned-ensure", func(t *testing.T) {

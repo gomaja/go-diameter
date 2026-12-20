@@ -94,7 +94,12 @@ func controllerPeer(t *testing.T, host, realm string) controllerTarget {
 	server := &diam.Server{Handler: machine, WriteTimeout: 50 * time.Millisecond}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close(); <-done })
+	t.Cleanup(func() {
+		_ = server.Close()
+		if err := <-done; err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	})
 	return controllerTarget{host, uint16(listener.Addr().(*net.TCPAddr).Port)}
 }
 func controllerManager(t *testing.T, now func() time.Time, configured []peer.PeerConfig, routes []peer.Route) *peer.Manager {
@@ -686,5 +691,44 @@ func TestControllerZeroTTLWithdrawsOnlyAffectedApplication(t *testing.T) {
 	}
 	if !m.HasRoute("example.net", 1) {
 		t.Fatal("zero TTL removed independently authorized application")
+	}
+}
+
+func TestControllerDefaultRoutePrecedesDNS(t *testing.T) {
+	defaultPeer := controllerPeer(t, "default.example.net", "example.net")
+	discoveredPeer := controllerPeer(t, "app1.other.example.net", "other.example.net")
+	m := controllerManager(t, time.Now,
+		[]peer.PeerConfig{{
+			Host:      datatype.DiameterIdentity(defaultPeer.host),
+			Endpoints: []peer.Endpoint{{Network: "tcp", Address: net.JoinHostPort("127.0.0.1", strconv.Itoa(int(defaultPeer.port)))}},
+		}},
+		[]peer.Route{{
+			Realm:         peer.DefaultRealm,
+			ApplicationID: 4,
+			PeerHosts:     []datatype.DiameterIdentity{datatype.DiameterIdentity(defaultPeer.host)},
+		}},
+	)
+	controllerAwait(t, func() bool { return m.HasRoute("other.example.net", 4) })
+
+	r := &controllerResolver{targets: []controllerTarget{discoveredPeer}, ttl: 60, now: time.Now}
+	c := controllerFixture(t, m, r, nil)
+
+	// Eligible static DefaultRealm route for app 4 satisfies Ensure without DNS.
+	if err := c.Ensure(context.Background(), "other.example.net", 4); err != nil {
+		t.Fatal(err)
+	}
+	if r.queries.Load() != 0 {
+		t.Fatalf("DefaultRealm route triggered DNS (%d queries)", r.queries.Load())
+	}
+	if len(c.owned) != 0 {
+		t.Fatal("controller claimed ownership despite eligible DefaultRealm route")
+	}
+
+	// Uncovered application (app 1) still queries DNS and installs a discovered route.
+	if err := c.Ensure(context.Background(), "other.example.net", 1); err != nil {
+		t.Fatal(err)
+	}
+	if r.queries.Load() == 0 || !m.HasRoute("other.example.net", 1) {
+		t.Fatalf("app 1 did not discover route: queries=%d hasRoute=%v", r.queries.Load(), m.HasRoute("other.example.net", 1))
 	}
 }

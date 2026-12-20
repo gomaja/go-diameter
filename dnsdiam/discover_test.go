@@ -337,3 +337,41 @@ func TestDiscoveryBudgetsAndAuthentication(t *testing.T) {
 		t.Fatalf("cancel err=%v", err)
 	}
 }
+
+func TestDiscoveryDTLSProtocolTags(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		service string
+		reqTag  Transport
+	}{
+		{"iana-canonical", "aaa+ap4:diameter.dtls.sctp", DTLS},
+		{"rfc6733-section5.2-alias", "aaa+ap4:diameter.dtls", DTLS},
+		{"request-alias", "aaa+ap4:diameter.dtls.sctp", Transport("diameter.dtls")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := map[lookupKey]Answer{
+				{"example.net.", TypeNAPTR}:                answer(nap("example.net.", tc.service, "s", "_diameters._sctp.example.net.", 120)),
+				{"_diameters._sctp.example.net.", TypeSRV}: answer(srv("_diameters._sctp.example.net.", "peer.example.net.", 5868, 0, 1, 60)),
+				{"peer.example.net.", TypeA}:               answer(address("peer.example.net.", "192.0.2.1", 60)),
+				{"peer.example.net.", TypeAAAA}:            answer(),
+			}
+			got, err := testDiscoverer(t, &fakeResolver{answers: a}, nil, nil).Discover(context.Background(), Request{
+				Realm:         "example.net",
+				ApplicationID: 4,
+				Transports:    []Transport{tc.reqTag},
+			})
+			if err != nil || len(got) != 1 || got[0].Transport != DTLS || got[0].Port != 5868 {
+				t.Fatalf("got=%+v err=%v", got, err)
+			}
+		})
+	}
+	// Passing canonical DTLS and legacy alias together must be rejected as duplicate.
+	_, err := testDiscoverer(t, &fakeResolver{answers: basicAnswers()}, nil, nil).Discover(context.Background(), Request{
+		Realm:         "example.net",
+		ApplicationID: 4,
+		Transports:    []Transport{DTLS, Transport("diameter.dtls")},
+	})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("duplicate DTLS tags err=%v, want ErrInvalid", err)
+	}
+}
