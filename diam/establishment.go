@@ -152,13 +152,19 @@ func (srv *Server) AdoptConn(ctx context.Context, raw net.Conn, ep Endpoint, rol
 		return nil, err
 	}
 	c.accepted = role == RoleServer
-	if _, err = c.establish(ctx); err != nil {
-		_ = c.owner.abortTransport()
-		return nil, err
-	}
 	if c.accepted && !srv.trackConn(c) {
 		_ = c.owner.abortTransport()
 		return nil, ErrServerClosed
+	}
+	if _, err = c.establish(ctx); err != nil {
+		_ = c.owner.abortTransport()
+		if c.accepted {
+			c.finishInit(false)
+			c.finishGeneration()
+			srv.untrackConn(c)
+			close(c.owner.done)
+		}
+		return nil, err
 	}
 	go c.serve()
 	return c.writer, nil

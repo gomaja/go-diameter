@@ -367,3 +367,135 @@ func TestEndpointOwnedListener(t *testing.T) {
 		})
 	}
 }
+
+func tcpPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			errCh <- aerr
+			return
+		}
+		accepted <- c
+	}()
+	client, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	select {
+	case aerr := <-errCh:
+		t.Fatal(aerr)
+	case server := <-accepted:
+		t.Cleanup(func() { _ = server.Close() })
+		return server, client
+	}
+	return nil, nil
+}
+
+func TestAdoptSuppliedTLSServerAuthOnly(t *testing.T) {
+	x := endpointIdentity(t)
+	roots := x.TrustRoots
+	x.Authentication = AllowServerAuthenticationOnly
+	x.TrustRoots = nil
+	ep := testTLSEndpoint(t, Address{Host: "localhost"}, x)
+
+	left, right := tcpPair(t)
+	srvTLS := tls.Server(left, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{x.Identity.Certificate},
+	})
+	cliTLS := tls.Client(right, &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ServerName: "peer.test",
+		RootCAs:    roots,
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cliErr := make(chan error, 1)
+	go func() { cliErr <- cliTLS.HandshakeContext(ctx) }()
+	if err := srvTLS.HandshakeContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-cliErr; err != nil {
+		t.Fatal(err)
+	}
+
+	srv := new(Server)
+	defer func() { _ = srv.Close() }()
+	c, err := srv.AdoptConn(ctx, srvTLS, ep, RoleServer)
+	if len(presentedChain(srvTLS.ConnectionState(), nil)) == 0 {
+		// Go 1.26 cannot prove local certificate identity on an already-completed tls.Conn.
+		if !errors.Is(err, ErrMutualAuthRequired) {
+			t.Fatalf("got %v, want ErrMutualAuthRequired without local cert evidence", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("AdoptConn supplied server-auth-only failed: %v", err)
+	}
+	defer c.Close()
+	tc, ok := ConnAs[TransportConn](c)
+	if !ok {
+		t.Fatal("missing TransportConn")
+	}
+	st := tc.Security()
+	if !st.HandshakeComplete || st.Kind != SecurityTLS || st.PeerVerified || st.MutualAuth {
+		t.Fatalf("unexpected SecurityState: %+v", st)
+	}
+}
+
+func TestAdoptServerConnInterruptedByShutdown(t *testing.T) {
+	ep := testTLSEndpoint(t, Address{Host: "localhost"}, endpointIdentity(t))
+	for _, method := range []string{"close", "shutdown"} {
+		t.Run(method, func(t *testing.T) {
+			left, right := tcpPair(t)
+			defer func() { _ = right.Close() }()
+			srv := &Server{TLSHandshakeTimeout: -1}
+			adoptErr := make(chan error, 1)
+			go func() {
+				_, err := srv.AdoptConn(context.Background(), left, ep, RoleServer)
+				adoptErr <- err
+			}()
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				srv.mu.Lock()
+				tracked := len(srv.conns)
+				srv.mu.Unlock()
+				if tracked == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("AdoptConn did not track server connection before handshake")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if method == "close" {
+				if err := srv.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := srv.Shutdown(ctx); err != nil {
+					t.Fatalf("Shutdown blocked on stalled AdoptConn: %v", err)
+				}
+			}
+			select {
+			case err := <-adoptErr:
+				if err == nil {
+					t.Fatal("AdoptConn succeeded on stalled handshake")
+				}
+			case <-ctx.Done():
+				t.Fatal("AdoptConn did not unblock after server termination")
+			}
+		})
+	}
+}

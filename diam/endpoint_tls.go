@@ -214,13 +214,21 @@ func (e Endpoint) wrapTLS(raw net.Conn, role Role, ev *tlsEvidence) *tls.Conn {
 // might have been built against a different pool or for a different identity.
 func (e Endpoint) verifySupplied(cs *tls.ConnectionState, role Role, local [][]byte) error {
 	x := e.security.X509
-	if e.advanced || len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 {
+	if e.advanced {
 		return ErrUnauthorizedPeer
 	}
 	if role == RoleServer || x.Authentication == RequireMutualX509 {
 		if len(local) == 0 || !bytes.Equal(local[0], x.Identity.Certificate.Certificate[0]) {
 			return ErrMutualAuthRequired
 		}
+	}
+	needPeer := role == RoleClient || x.Authentication == RequireMutualX509
+	if !needPeer && len(cs.PeerCertificates) == 0 {
+		cs.VerifiedChains = nil
+		return nil
+	}
+	if len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 || x.TrustRoots == nil {
+		return ErrUnauthorizedPeer
 	}
 	opts := x509.VerifyOptions{Roots: x.TrustRoots, DNSName: e.peerName(role), Intermediates: x509.NewCertPool()}
 	if role == RoleServer {
