@@ -815,16 +815,29 @@ func (c *conn) dispatch(m *Message) {
 			work.Release()
 		}
 	}()
-	if r := c.server.runtime; r != nil {
+	if r := c.server.runtime; r != nil && !draining {
 		controls, inline := protocolDispatch(c.dispatchHandler())
 		if !controls || inline && !isBaseControlMessage(m) {
 			var err error
-			work, err = r.controller.Admit(context.Background(), c.writeClosed, int64(m.Header.MessageLength), len(c.sem) == cap(c.sem), false)
+			work, err = r.controller.AdmitUntil(context.Background(), c.writeClosed, c.drainCh, int64(m.Header.MessageLength), len(c.sem) == cap(c.sem), false)
 			if err != nil {
-				m.releaseDispatch()
-				c.finishDispatch()
-				_ = c.owner.abort()
-				return
+				select {
+				case <-c.drainCh:
+					c.drainMu.Lock()
+					admit := c.admitWhileDrainingLocked(m, c.active-1)
+					c.drainMu.Unlock()
+					if !admit {
+						m.releaseDispatch()
+						c.finishDispatch()
+						return
+					}
+					draining = true
+				default:
+					m.releaseDispatch()
+					c.finishDispatch()
+					_ = c.owner.abort()
+					return
+				}
 			}
 		}
 	}
@@ -852,6 +865,8 @@ func (c *conn) dispatch(m *Message) {
 					c.finishDispatch()
 					return
 				}
+				work.Release()
+				work = nil
 				select {
 				case c.drainSem <- struct{}{}:
 					releaseSem = c.drainSem
@@ -881,6 +896,8 @@ func (c *conn) dispatch(m *Message) {
 					c.finishDispatch()
 					return
 				}
+				work.Release()
+				work = nil
 				select {
 				case c.drainSem <- struct{}{}:
 					releaseSem = c.drainSem
@@ -905,14 +922,39 @@ func (c *conn) dispatch(m *Message) {
 			return
 		}
 	}
-	if err := work.Start(c.writeClosed); err != nil {
+	if err := work.StartUntil(c.writeClosed, c.drainCh); err != nil {
 		if releaseSem != nil {
 			<-releaseSem
+			releaseSem = nil
 		}
-		m.releaseDispatch()
-		c.finishDispatch()
-		_ = c.owner.abort()
-		return
+		select {
+		case <-c.drainCh:
+			c.drainMu.Lock()
+			admit := c.admitWhileDrainingLocked(m, c.active-1)
+			c.drainMu.Unlock()
+			if !admit {
+				m.releaseDispatch()
+				c.finishDispatch()
+				return
+			}
+			work.Release()
+			work = nil
+			if c.drainSem != nil {
+				select {
+				case c.drainSem <- struct{}{}:
+					releaseSem = c.drainSem
+				case <-c.writeClosed:
+					m.releaseDispatch()
+					c.finishDispatch()
+					return
+				}
+			}
+		default:
+			m.releaseDispatch()
+			c.finishDispatch()
+			_ = c.owner.abort()
+			return
+		}
 	}
 	handedOff = true
 	c.hwg.Add(1)

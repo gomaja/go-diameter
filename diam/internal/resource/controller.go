@@ -207,6 +207,10 @@ type Work struct {
 }
 
 func (c *Controller) Admit(ctx context.Context, stop <-chan struct{}, size int64, localFull, locked bool) (*Work, error) {
+	return c.AdmitUntil(ctx, stop, nil, size, localFull, locked)
+}
+
+func (c *Controller) AdmitUntil(ctx context.Context, stop, interrupt <-chan struct{}, size int64, localFull, locked bool) (*Work, error) {
 	if c == nil {
 		return nil, nil
 	}
@@ -222,7 +226,7 @@ func (c *Controller) Admit(ctx context.Context, stop <-chan struct{}, size int64
 		if c.reject {
 			mode = Reject
 		}
-		p, err := c.Acquire(ctx, stop, Handlers, 1, mode)
+		p, err := c.AcquireUntil(ctx, stop, interrupt, nil, Handlers, 1, mode)
 		if err == nil {
 			w.active = p
 			return w, nil
@@ -236,11 +240,11 @@ func (c *Controller) Admit(ctx context.Context, stop <-chan struct{}, size int64
 		mode = Reject
 	}
 	var err error
-	w.slot, err = c.Acquire(ctx, stop, QueuedHandlers, 1, mode)
+	w.slot, err = c.AcquireUntil(ctx, stop, interrupt, nil, QueuedHandlers, 1, mode)
 	if err != nil {
 		return nil, err
 	}
-	w.bytes, err = c.Acquire(ctx, stop, Queued, size, mode)
+	w.bytes, err = c.AcquireUntil(ctx, stop, interrupt, nil, Queued, size, mode)
 	if err != nil {
 		w.Release()
 		return nil, err
@@ -248,11 +252,14 @@ func (c *Controller) Admit(ctx context.Context, stop <-chan struct{}, size int64
 	return w, nil
 }
 func (w *Work) Start(stop <-chan struct{}) error {
+	return w.StartUntil(stop, nil)
+}
+func (w *Work) StartUntil(stop, interrupt <-chan struct{}) error {
 	if w == nil || w.active != nil {
 		return nil
 	}
 	var err error
-	w.active, err = w.c.Acquire(context.Background(), stop, Handlers, 1, Wait)
+	w.active, err = w.c.AcquireUntil(context.Background(), stop, interrupt, nil, Handlers, 1, Wait)
 	w.slot.Release()
 	w.bytes.Release()
 	return err

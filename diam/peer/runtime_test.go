@@ -128,3 +128,43 @@ func TestRuntimeForcedAbortPool(t *testing.T) {
 		t.Fatal(peak.Load())
 	}
 }
+
+func TestRuntimeCustomTypedEndpointDialAdmission(t *testing.T) {
+	r, err := diam.NewRuntime(diam.ServerLimits{
+		MaxConnections:   1,
+		SaturationPolicy: diam.RejectImmediately,
+	}, diam.Timeouts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	permit, err := r.ResourceController().Acquire(t.Context(), nil, resource.Connections, 1, resource.Reject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer permit.Release()
+	ep, err := diam.NewTCP(diam.Address{Host: "127.0.0.1", Port: 3868}, diam.AllowUnprotectedDevelopment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dialCalled atomic.Bool
+	m, err := New(Config{
+		Runtime:  r,
+		Settings: testSettings("local.example.net"),
+		Dial: func(context.Context, Endpoint) (net.Conn, error) {
+			dialCalled.Store(true)
+			return nil, errors.New("custom dial should not be called when runtime is full")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeManager(t, m, nil)
+	a := &actor{m: m}
+	if _, err := m.dialEndpoint(t.Context(), Endpoint{Endpoint: ep}, a, 1); !errors.Is(err, diam.ErrLimitReached) {
+		t.Fatalf("dialEndpoint err=%v, want ErrLimitReached", err)
+	}
+	if dialCalled.Load() {
+		t.Fatal("custom dial was invoked despite exhausted runtime connection capacity")
+	}
+}

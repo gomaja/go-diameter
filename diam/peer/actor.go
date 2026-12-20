@@ -790,11 +790,9 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 		if m.cfg.Dial == nil {
 			c, err = srv.DialEndpoint(ctx, e.Endpoint)
 		} else {
-			raw, dialErr := m.cfg.Dial(ctx, e)
-			if dialErr != nil {
-				return nil, dialErr
-			}
-			c, err = srv.AdoptConn(ctx, raw, e.Endpoint, diam.RoleClient)
+			c, err = srv.DialEndpointWithContext(ctx, e.Endpoint, func(ctx context.Context) (net.Conn, error) {
+				return m.cfg.Dial(ctx, e)
+			})
 		}
 	} else if m.cfg.Dial != nil {
 		c, err = srv.DialWithContext(ctx, func(ctx context.Context) (net.Conn, error) {

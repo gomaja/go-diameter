@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
 )
 
@@ -360,4 +361,119 @@ func TestRuntimeBoundedShutdown(t *testing.T) {
 		t.Fatalf("missing callbacks: %d", len(entered))
 	}
 	waitRuntime(t, r, runtimeIdle)
+}
+
+func TestRuntimeDrainAnswerUnderSaturatedHandlers(t *testing.T) {
+	for _, policy := range []SaturationPolicy{Backpressure, RejectImmediately} {
+		name := "backpressure"
+		if policy == RejectImmediately {
+			name = "reject"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := testRuntime(t, ServerLimits{
+				MaxConcurrentHandlers: 1,
+				MaxTotalHandlers:      1,
+				SaturationPolicy:      policy,
+			}, Timeouts{})
+			cerEntered := make(chan struct{})
+			dwaReceived := make(chan struct{})
+			h := HandlerFunc(func(c Conn, m *Message) {
+				if m.Header.CommandCode == CapabilitiesExchange {
+					out := NewRequest(DeviceWatchdog, 0, dict.Default)
+					if _, err := out.WriteTo(c); err != nil {
+						t.Errorf("send outbound DWR: %v", err)
+						return
+					}
+					close(cerEntered)
+					<-dwaReceived
+					return
+				}
+				if m.Header.CommandCode == DeviceWatchdog && m.Header.CommandFlags&RequestFlag == 0 {
+					close(dwaReceived)
+				}
+			})
+			s := &Server{Runtime: r, Handler: h, MaxConcurrentHandlers: 1}
+			clientRaw, serverRaw := net.Pipe()
+			defer func() { _ = clientRaw.Close() }()
+			conn, err := s.NewConn(serverRaw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			native, ok := ConnAs[*response](conn)
+			if !ok {
+				t.Fatal("missing native response")
+			}
+			// Send a CER that saturates the sole handler slot, emits an outbound DWR, and awaits DWA.
+			cer := NewRequest(CapabilitiesExchange, 0, dict.Default)
+			writeDone := make(chan error, 1)
+			go func() { _, err := cer.WriteTo(clientRaw); writeDone <- err }()
+			dwr, err := ReadMessage(clientRaw, dict.Default)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-writeDone; err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-cerEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("CER handler did not start")
+			}
+			// Start Shutdown while the sole runtime handler permit is held.
+			shutdownDone := make(chan error, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			go func() { shutdownDone <- s.Shutdown(ctx) }()
+			select {
+			case <-native.conn.drainCh:
+			case <-time.After(time.Second):
+				t.Fatal("connection did not enter draining")
+			}
+			dwa := dwr.Answer(Success)
+			if _, err := dwa.WriteTo(clientRaw); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-shutdownDone:
+				if err != nil {
+					t.Fatalf("shutdown under saturated handlers failed: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown deadlocked waiting for drain answer")
+			}
+			waitRuntime(t, r, runtimeIdle)
+		})
+	}
+}
+
+func TestRuntimeBufferedLimitReturnsNotSent(t *testing.T) {
+	r := testRuntime(t, ServerLimits{
+		MaxBufferedBytes: 10,
+		SaturationPolicy: RejectImmediately,
+	}, Timeouts{})
+	s := &Server{Runtime: r}
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	conn, err := s.NewConn(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	msg := NewRequest(DeviceWatchdog, 0, dict.Default)
+	for _, fn := range []func() error{
+		func() error { _, err := msg.WriteToContext(t.Context(), conn); return err },
+		func() error { _, err := msg.WriteTo(conn); return err },
+	} {
+		err := fn()
+		var we *WriteError
+		if !errors.As(err, &we) || we.Stage != WriteGate || we.Delivery != NotSent {
+			t.Fatalf("err=%v (%T), want WriteError{Stage: WriteGate, Delivery: NotSent}", err, err)
+		}
+		if !errors.Is(err, ErrLimitReached) {
+			t.Fatalf("err=%v, want ErrLimitReached", err)
+		}
+		if conn.Closed() {
+			t.Fatal("buffer admission failure closed healthy connection")
+		}
+	}
 }

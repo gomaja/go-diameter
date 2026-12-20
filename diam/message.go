@@ -642,7 +642,7 @@ func frameBuffer(ctx context.Context, writer io.Writer, size int) (*bytes.Buffer
 			defer cancel()
 			permit, err := native.Runtime().controller.Acquire(wait, native.conn.writeClosed, resource.Buffered, int64(size), resource.Policy)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, &WriteError{Stage: WriteGate, Delivery: NotSent, Err: err}
 			}
 			return bytes.NewBuffer(make([]byte, size)), permit, nil
 		}

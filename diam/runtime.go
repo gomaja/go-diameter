@@ -247,6 +247,15 @@ func (s *Server) DialWithContext(ctx context.Context, dial func(context.Context)
 	return s.open(ctx, nil, dial, nil, RoleClient)
 }
 
+// DialEndpointWithContext validates ep and reserves runtime capacity before
+// invoking dial, then enforces ep's transport and security policy on the result.
+func (s *Server) DialEndpointWithContext(ctx context.Context, ep Endpoint, dial func(context.Context) (net.Conn, error)) (Conn, error) {
+	if err := ep.validateRole(RoleClient); err != nil {
+		return nil, err
+	}
+	return s.open(ctx, nil, dial, &ep, RoleClient)
+}
+
 func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Context) (net.Conn, error), ep *Endpoint, role Role) (Conn, error) {
 	if err := s.initRuntime(); err != nil {
 		closeInspected(raw)
