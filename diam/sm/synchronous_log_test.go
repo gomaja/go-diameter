@@ -85,7 +85,14 @@ func TestWaitICEARecordsBeforePublishingFailure(t *testing.T) {
 		<-c.writes
 		h := activityHandler{StateMachine: sm, activity: activity}
 		closed := make(chan struct{})
-		go func() { <-state.handshake; c.Close(); close(closed) }()
+		go func() {
+			err := <-state.handshake
+			c.Close()
+			if err != nil {
+				t.Logf("handshake returned %v", err)
+			}
+			close(closed)
+		}()
 		done := make(chan struct{})
 		go func() { h.ServeDIAM(c, regressionDWR(t)); close(done) }()
 		select {

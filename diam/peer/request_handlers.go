@@ -9,11 +9,9 @@ import (
 	"net"
 	"runtime"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
-	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
@@ -492,7 +490,7 @@ func (s *session) requestErrorAnswer(m *diam.Message, code uint32, failed []*dia
 		// declared command whose answer grammar BuildErrorAnswer could not
 		// satisfy (RFC 6733 §7.1.5).
 		if _, findErr := m.DictionarySnapshot().FindCommand(m.Header.ApplicationID, m.Header.CommandCode); findErr != nil {
-			answer = buildMinimalPermanentErrorAnswer(m, cfg, code)
+			answer = base.BuildMinimalPermanentErrorAnswer(m, cfg, code)
 			if len(failed) != 0 {
 				answer.AddAVP(diam.NewAVP(avp.FailedAVP, avp.Mbit, 0, &diam.GroupedAVP{AVP: failed}))
 			}
@@ -500,28 +498,6 @@ func (s *session) requestErrorAnswer(m *diam.Message, code uint32, failed []*dia
 		}
 	}
 	return answer, err
-}
-
-// buildMinimalPermanentErrorAnswer builds an E-clear RFC 6733 §7.1.5
-// permanent-failure answer for a command absent from the dictionary, placing a
-// valid request Session-Id first when it fits within MaxMessageLength.
-func buildMinimalPermanentErrorAnswer(m *diam.Message, cfg base.Settings, code uint32) *diam.Message {
-	answer := m.Answer(code)
-	answer.Header.CommandFlags = m.Header.CommandFlags & diam.ProxiableFlag
-	answer.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, cfg.OriginHost))
-	answer.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, cfg.OriginRealm))
-	if cfg.OriginStateID != 0 {
-		answer.AddAVP(diam.NewAVP(avp.OriginStateID, avp.Mbit, 0, cfg.OriginStateID))
-	}
-	if sid := findTopLevelAVP(m, avp.SessionID); sid != nil {
-		if s, ok := sid.Data.(datatype.UTF8String); ok && utf8.ValidString(string(s)) {
-			copied := diam.NewAVP(avp.SessionID, avp.Mbit, 0, s)
-			if answer.Len()+copied.Len() <= diam.MaxMessageLength {
-				answer.InsertAVP(copied)
-			}
-		}
-	}
-	return answer
 }
 
 // requestHandlerConn leaves serialization, streams, the physical write gate and

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/gomaja/go-diameter/diam/dict/creditcontrol"
@@ -308,6 +309,60 @@ func TestBuildCEAResultCodeFlags(t *testing.T) {
 				}
 			}
 			validateBuiltMessage(t, answer)
+		})
+	}
+}
+
+func TestBuildMinimalPermanentErrorAnswer(t *testing.T) {
+	cfg := fixtureSettings()
+	d := newTestDictionary(dict.Base())
+	request := func(sid datatype.UTF8String) *diam.Message {
+		m := diam.NewMessage(0xfffffe, diam.RequestFlag|diam.ProxiableFlag|diam.RetransmittedFlag, 0, 1, 2, d)
+		m.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("remote.example.org")))
+		m.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example.org")))
+		m.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, sid))
+		return m
+	}
+
+	const sid = datatype.UTF8String("remote.example.org;1;2")
+	answer := base.BuildMinimalPermanentErrorAnswer(request(sid), cfg, diam.UnableToComply)
+	if answer.Header.CommandFlags != diam.ProxiableFlag {
+		t.Fatalf("answer flags = %#x, want only P", answer.Header.CommandFlags)
+	}
+	want := []struct {
+		code uint32
+		data datatype.Type
+	}{
+		{avp.SessionID, sid},
+		{avp.ResultCode, datatype.Unsigned32(diam.UnableToComply)},
+		{avp.OriginHost, cfg.OriginHost},
+		{avp.OriginRealm, cfg.OriginRealm},
+		{avp.OriginStateID, cfg.OriginStateID},
+	}
+	if len(answer.AVP) != len(want) {
+		t.Fatalf("got %d AVPs, want %d", len(answer.AVP), len(want))
+	}
+	for i, w := range want {
+		if a := answer.AVP[i]; a.Code != w.code || a.Data != w.data {
+			t.Errorf("AVP %d = %v, want %d with value %v", i, a, w.code, w.data)
+		}
+	}
+
+	// The request fits, but the answer's additional AVPs would exceed the limit.
+	remaining := diam.MaxMessageLength - (answer.Len() - answer.AVP[0].Len())
+	for name, value := range map[string]datatype.UTF8String{
+		"invalid UTF-8": "\xff",
+		"too long":      datatype.UTF8String(strings.Repeat("x", remaining)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := request(value)
+			if m.Len() > diam.MaxMessageLength {
+				t.Fatalf("oversized request fixture: %d", m.Len())
+			}
+			got := base.BuildMinimalPermanentErrorAnswer(m, cfg, diam.UnableToComply)
+			if len(got.AVP) != len(want)-1 || got.AVP[0].Code != avp.ResultCode || got.Len() > diam.MaxMessageLength {
+				t.Fatalf("unexpected answer with %d AVPs and length %d", len(got.AVP), got.Len())
+			}
 		})
 	}
 }

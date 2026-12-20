@@ -33,7 +33,10 @@ func reportingTCPServer(t *testing.T, srv *Server) string {
 			t.Error(err)
 		}
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, ErrServerClosed) {
+				t.Logf("Serve returned %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
 		}

@@ -20,7 +20,7 @@ func closingPeer(t *testing.T, dialed bool) (*Manager, net.Conn, *fakeClock, <-c
 	t.Helper()
 	if !dialed {
 		m, c, clock, events := correlationReceiver(t)
-		clock.waitTimers(t, 2) // pre-CER deadline and the first watchdog
+		awaitEligible(t, m, true)
 		return m, c, clock, events
 	}
 	clock := &fakeClock{}

@@ -205,7 +205,12 @@ func TestAcceptedCoreTentativeProbeTCP(t *testing.T) {
 	go func() {
 		serving <- server.Serve(acceptedCoreBlockedListener{listener, entered, release, &attempts, &once})
 	}()
-	t.Cleanup(func() { _ = server.Close(); <-serving })
+	t.Cleanup(func() {
+		_ = server.Close()
+		if err := <-serving; err != nil && err != diam.ErrServerClosed {
+			t.Logf("Serve returned %v", err)
+		}
+	})
 	p.peer, err = net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)

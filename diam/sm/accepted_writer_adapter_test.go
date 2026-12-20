@@ -260,7 +260,13 @@ func TestAcceptedWriterNativeFailureCrossesClosing(t *testing.T) {
 			server := &diam.Server{Handler: sm, Dict: cfg.Dict, OnNewConnection: func(c diam.Conn) { accepted <- c }}
 			serving := make(chan error, 1)
 			go func() { serving <- server.Serve(acceptedWriterFailureListener{listener, entered, release, failure}) }()
-			t.Cleanup(func() { unblock(); _ = server.Close(); <-serving })
+			t.Cleanup(func() {
+				unblock()
+				_ = server.Close()
+				if err := <-serving; err != nil && err != diam.ErrServerClosed {
+					t.Logf("Serve returned %v", err)
+				}
+			})
 			peer, err := net.Dial("tcp", listener.Addr().String())
 			if err != nil {
 				t.Fatal(err)

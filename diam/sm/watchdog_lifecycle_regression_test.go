@@ -55,7 +55,9 @@ func TestAcceptedWatchdogDisconnectDuringOnHandshake(t *testing.T) {
 		default:
 		}
 		_ = peer.Close()
-		<-result
+		if err := <-result; err != nil {
+			t.Logf("disconnect returned %v", err)
+		}
 	})
 }
 

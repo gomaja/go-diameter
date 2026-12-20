@@ -191,7 +191,10 @@ func TestMessageErrorTerminalPrecedence(t *testing.T) {
 			c.Close()
 			if disconnectDone != nil {
 				select {
-				case <-disconnectDone:
+				case err := <-disconnectDone:
+					if err != nil {
+						t.Logf("disconnect returned %v", err)
+					}
 				case <-time.After(time.Second):
 					t.Fatal("disconnect notjoined")
 				}

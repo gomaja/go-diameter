@@ -117,7 +117,12 @@ func TestServerLogsEOFBeforeMessageBody(t *testing.T) {
 	srv := &Server{Handler: NewServeMux(), Logger: logs.Logger()}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
-	defer func() { _ = srv.Close(); <-done }()
+	defer func() {
+		_ = srv.Close()
+		if err := <-done; err != nil && err != ErrServerClosed {
+			t.Logf("Serve returned %v", err)
+		}
+	}()
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)

@@ -13,7 +13,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/internal/parserbridge"
 )
 
-func init() { parserbridge.FromValidatedCEA = fromValidatedCEA }
+func init() { parserbridge.RegisterCEA(fromValidatedCEA) }
 
 // fromValidatedCEA preserves the parser's public error types and partial CEA
 // evidence without parsing an already validated core result again.

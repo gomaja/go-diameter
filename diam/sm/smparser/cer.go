@@ -15,7 +15,7 @@ import (
 )
 
 func init() {
-	parserbridge.FromValidatedCER = fromValidatedCER
+	parserbridge.RegisterCER(fromValidatedCER)
 }
 
 // CER is a Capabilities-Exchange-Request message.

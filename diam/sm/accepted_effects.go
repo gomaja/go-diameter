@@ -18,8 +18,8 @@ import (
 
 // fromValidatedCER is smparser's private conversion; smparser installs it
 // before this package initializes.
-var fromValidatedCER = parserbridge.FromValidatedCER.(func(*base.CER, []uint32) *smparser.CER)
-var fromValidatedCEA = parserbridge.FromValidatedCEA.(func(*base.CEA, []uint32, error) (*smparser.CEA, error))
+var fromValidatedCER = parserbridge.CER[*smparser.CER]()
+var fromValidatedCEA = parserbridge.CEA[*smparser.CEA]()
 
 func (s *acceptedHandshake) run(batch acceptedBatch) {
 	var timedHandshake *protocol.Notification

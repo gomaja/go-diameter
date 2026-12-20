@@ -13,9 +13,9 @@ import (
 )
 
 // Package sm reaches the conversion only through parserbridge.
-func TestFromValidatedCERInstalled(t *testing.T) {
-	if _, ok := parserbridge.FromValidatedCER.(func(*base.CER, []uint32) *CER); !ok {
-		t.Fatalf("parserbridge.FromValidatedCER = %T", parserbridge.FromValidatedCER)
+func TestValidatedHandshakeConversionsInstalled(t *testing.T) {
+	if parserbridge.CER[*CER]() == nil || parserbridge.CEA[*CEA]() == nil {
+		t.Fatal("missing validated handshake conversion")
 	}
 }
 

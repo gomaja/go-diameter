@@ -667,7 +667,7 @@ func TestProtocolErrorManagerWirePendingAnswers(t *testing.T) {
 				t.Cleanup(func() { _ = c.Close() })
 				write(t, c, capabilitiesExchangeRequest(t))
 				read(t, c)
-				clock.waitTimers(t, 2)
+				awaitEligible(t, m, true)
 				m.mu.RLock()
 				var connection diam.Conn
 				for conn := range m.sessions {

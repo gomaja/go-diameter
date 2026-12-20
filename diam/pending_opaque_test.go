@@ -143,8 +143,7 @@ func TestPendingRequestOpaqueWriteClosingWire(t *testing.T) {
 				case <-closing:
 				case <-time.After(time.Second):
 					close(transport.release)
-					<-result
-					t.Fatal("opaque Write blocked the Closing latch")
+					t.Fatalf("opaque Write blocked the Closing latch: %v", <-result)
 				}
 				if !requests.HasPending() || !requests.MatchAnswer(request.Answer(Success), false) {
 					t.Error("opaque write begun before Closing was not in flight")

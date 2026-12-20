@@ -65,7 +65,9 @@ func TestServerDialTLSContextHandshakeComplete(t *testing.T) {
 	case err := <-result:
 		t.Errorf("DialTLSContext returned before TLS peer was released: %v", err)
 		unblock()
-		<-serverDone
+		if err := <-serverDone; err != nil {
+			t.Logf("handshake returned %v", err)
+		}
 		return
 	case <-time.After(20 * time.Millisecond):
 	}
@@ -78,7 +80,9 @@ func TestServerDialTLSContextHandshakeComplete(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Error("DialTLSContext did not finish handshake")
 		cancel()
-		<-result
+		if err := <-result; err != nil {
+			t.Logf("handshake returned %v", err)
+		}
 	}
 	if err := <-serverDone; err != nil {
 		t.Error(err)
@@ -135,7 +139,9 @@ func TestServerDialTLSContextCancellation(t *testing.T) {
 			case <-time.After(500 * time.Millisecond):
 				t.Error("TLS handshake did not stop within 500ms of context completion")
 				_ = peer.Close()
-				<-done
+				if err := <-done; err != nil {
+					t.Logf("handshake returned %v", err)
+				}
 			}
 			// Drain the rest of ClientHello to observe transport closure.
 			_, err = io.Copy(io.Discard, peer)

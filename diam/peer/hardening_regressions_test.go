@@ -2384,7 +2384,10 @@ func TestNativeWriteGateContentionFailoverKeepsTClearAndPreventsDuplicate(t *tes
 			// written as a duplicate on A because CancelIfUnsent cancelled it.
 			release()
 			select {
-			case <-holderDone:
+			case err := <-holderDone:
+				if err != nil {
+					t.Logf("holder write returned %v", err)
+				}
 			case <-time.After(time.Second):
 				t.Fatal("holder write did not complete after releasing gate")
 			}

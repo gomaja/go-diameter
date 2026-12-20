@@ -13,7 +13,6 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
-	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/parserbridge"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
@@ -23,8 +22,8 @@ import (
 
 var protocolInstance atomic.Uint64
 
-var validatedCER = parserbridge.FromValidatedCER.(func(*base.CER, []uint32) *smparser.CER)
-var validatedCEA = parserbridge.FromValidatedCEA.(func(*base.CEA, []uint32, error) (*smparser.CEA, error))
+var validatedCER = parserbridge.CER[*smparser.CER]()
+var validatedCEA = parserbridge.CEA[*smparser.CEA]()
 
 func protocolMetadata(snapshot protocol.Snapshot) *smpeer.Metadata {
 	caps := snapshot.Capabilities()
