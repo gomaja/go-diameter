@@ -75,7 +75,7 @@ func (e ErrFailedResultCode) Error() string {
 // reusing a CEA instance never carries fields from an earlier message.
 func (cea *CEA) Parse(m *diam.Message, options ParseOptions) error {
 	parsed := new(base.CEA)
-	err := parsed.Parse(m, base.ParseOptions{Role: base.Role(options.Role), TLS: options.TLS, Dictionary: options.Dictionary, LocalApplications: options.LocalApplications})
+	err := parsed.Parse(m, base.ParseOptions{Role: base.Role(options.Role), Security: options.Security, Dictionary: options.Dictionary, LocalApplications: options.LocalApplications})
 	next := CEA{
 		ResultCode:                  parsed.ResultCode,
 		HostIPAddresses:             parsed.HostIPAddresses,

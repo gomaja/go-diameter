@@ -74,7 +74,7 @@ type Config struct {
 	Dictionary                                   *dict.Parser
 	Local                                        base.Settings
 	ExpectedHost                                 string
-	TLS                                          bool
+	Security                                     diam.SecurityState
 	// QueueWrites selects Manager's queue-acceptance boundary; StateMachine and
 	// Client report completed native writes. Later failures still terminate.
 	QueueWrites bool
@@ -356,9 +356,9 @@ type Capabilities struct {
 	// IDs, including their original order and duplicates, for frontend metadata.
 	ParsedApplications []uint32
 	Host, Realm        string
-	// TLS records established transport security (RFC 6733 §§5.3,6.10).
+	// Security records established transport security (RFC 6733 §§5.3,6.10).
 	// Capability exchange does not initiate or renegotiate transport security.
-	TLS bool
+	Security diam.SecurityState
 }
 type TimerSnapshot struct {
 	Token    uint64

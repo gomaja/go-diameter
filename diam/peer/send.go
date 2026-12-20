@@ -94,7 +94,7 @@ func (m *Manager) usable(a *actor, app uint32) *session {
 		return nil
 	}
 	s := a.activeSession.Load()
-	if s == nil || s.gen != rs.gen || s.isRetired() || s.closing.Load() || s.terminal.Load() || (s.inbound && !s.ceaWritten.Load()) {
+	if s == nil || !s.securityLive() || s.gen != rs.gen || s.isRetired() || s.closing.Load() || s.terminal.Load() || (s.inbound && !s.ceaWritten.Load()) {
 		return nil
 	}
 	select {

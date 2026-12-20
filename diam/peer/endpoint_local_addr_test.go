@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -211,7 +212,7 @@ func TestEndpointLocalAddrCustomDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	read(t, remote)
-	if got := <-received; got != e {
+	if got := <-received; !reflect.DeepEqual(got, e) {
 		t.Fatalf("hook received %+v, want %+v", got, e)
 	}
 }

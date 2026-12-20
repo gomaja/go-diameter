@@ -30,9 +30,8 @@ var (
 	// the Vendor-Specific-Application-Id AVP.
 	ErrMissingApplication = errors.New("missing application")
 
-	// ErrNoCommonSecurity is returned by Parse when
-	// the CER contains the Inband-Security-Id.
-	// We currently don't support that.
+	// ErrNoCommonSecurity means no CER or CEA security offer matches the
+	// established transport (RFC 6733 §§5.3, 6.10).
 	ErrNoCommonSecurity = errors.New("no common security")
 
 	// ErrNoCommonApplication is returned by Parse when the

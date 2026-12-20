@@ -35,8 +35,8 @@ type CER struct {
 // ParseOptions selects the local capabilities used to validate a CER or CEA.
 type ParseOptions struct {
 	Role Role
-	// TLS reports whether transport security is already established (RFC 6733 §6.10).
-	TLS bool
+	// Security describes the established transport (RFC 6733 §6.10).
+	Security diam.SecurityState
 	// Dictionary defaults to the message dictionary when nil (RFC 6733 §5.3).
 	Dictionary *dict.Parser
 	// LocalApplications overrides dictionary membership when non-nil.
@@ -51,7 +51,7 @@ type ParseOptions struct {
 // reusing a CER instance never carries fields from an earlier message.
 func (cer *CER) Parse(m *diam.Message, options ParseOptions) (failedAVP *diam.AVP, err error) {
 	parsed := new(base.CER)
-	failedAVP, err = parsed.Parse(m, base.ParseOptions{Role: base.Role(options.Role), TLS: options.TLS, Dictionary: options.Dictionary, LocalApplications: options.LocalApplications})
+	failedAVP, err = parsed.Parse(m, base.ParseOptions{Role: base.Role(options.Role), Security: options.Security, Dictionary: options.Dictionary, LocalApplications: options.LocalApplications})
 	next := CER{
 		HostIPAddresses:             parsed.HostIPAddresses,
 		OriginHost:                  parsed.OriginHost,

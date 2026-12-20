@@ -22,7 +22,7 @@ import (
 
 var (
 	ErrManagerNotRunning  = errors.New("peer: manager is not running")
-	ErrLeaseExpired       = errors.New("peer: discovery lease expired or released")
+	ErrLeaseExpired       = errors.New("peer: lease or security expired or released")
 	ErrDiscoveryOwned     = errors.New("peer: host already has an owner")
 	ErrDiscoveryChanged   = errors.New("peer: changed endpoint configuration requires a replacement lease")
 	ErrDiscoveryAdmission = errors.New("peer: discovered peer admission failed")
@@ -346,7 +346,7 @@ func (a *actor) publishDiscoveryRoutes() {
 		a.m.dynamicRoutes[key] = routes
 	}
 }
-func (a *actor) validateDiscovery(spec Discovery, c diam.Conn, meta *smpeer.Metadata) (time.Time, error) {
+func (a *actor) validateDiscovery(spec Discovery, c diam.Conn, security diam.SecurityState, meta *smpeer.Metadata) (time.Time, error) {
 	if !a.m.cfg.Now().Before(spec.ExpiresAt) {
 		return time.Time{}, ErrLeaseExpired
 	}
@@ -376,24 +376,27 @@ func (a *actor) validateDiscovery(spec Discovery, c diam.Conn, meta *smpeer.Meta
 	if !capAt.IsZero() && capAt.Before(expires) {
 		expires = capAt
 	}
-	if state := c.TLS(); state != nil {
-		if len(state.VerifiedChains) == 0 {
-			return time.Time{}, fmt.Errorf("%w: TLS chain is unverified", ErrDiscoveryAdmission)
+	// RFC 6733 §§13.1–13.2. Refresh cannot extend the physical credentials.
+	if security.Kind == diam.SecurityTLS || security.Kind == diam.SecurityDTLS {
+		if !security.PeerVerified || security.ValidUntil.IsZero() {
+			return time.Time{}, fmt.Errorf("%w: unverified peer certificate", ErrDiscoveryAdmission)
 		}
-		for _, chain := range state.VerifiedChains {
-			for _, cert := range chain {
-				if cert.NotAfter.Before(expires) {
-					expires = cert.NotAfter
-				}
-			}
-		}
+	}
+	if until := security.ValidUntil; !until.IsZero() && until.Before(expires) {
+		expires = until
 	}
 	if !a.m.cfg.Now().Before(expires) {
 		return time.Time{}, ErrLeaseExpired
 	}
 	return expires, nil
 }
-func (a *actor) admitDiscovery(s *session, meta *smpeer.Metadata) error {
+func (a *actor) admitSession(s *session, meta *smpeer.Metadata) error {
+	if !s.securityLive() {
+		return ErrLeaseExpired
+	}
+	if !securityFloor(a.cfg.Endpoints).allows(s.security) {
+		return diam.ErrUnauthorizedPeer
+	}
 	d := a.discovery.Load()
 	if d == nil {
 		return nil
@@ -401,7 +404,7 @@ func (a *actor) admitDiscovery(s *session, meta *smpeer.Metadata) error {
 	if !a.leaseLive() {
 		return ErrLeaseExpired
 	}
-	expires, err := a.validateDiscovery(d.spec, s.c, meta)
+	expires, err := a.validateDiscovery(d.spec, s.c, s.security, meta)
 	if err != nil {
 		return err
 	}
@@ -467,7 +470,7 @@ func (a *actor) refreshDiscovery(ctx context.Context, spec Discovery) error {
 	if s == nil || s.meta == nil || s.isRetired() {
 		return fmt.Errorf("%w: no admitted connection", ErrDiscoveryAdmission)
 	}
-	expires, err := a.validateDiscovery(spec, s.c, s.meta)
+	expires, err := a.validateDiscovery(spec, s.c, s.security, s.meta)
 	if err != nil {
 		return err
 	}
@@ -525,6 +528,9 @@ func sameDiscoveryPeer(a, b Discovery, customDial bool) bool {
 	}
 	for i, e := range a.Peer.Endpoints {
 		old := b.Peer.Endpoints[i]
+		if (e.Endpoint.Valid() || old.Endpoint.Valid()) && !e.Endpoint.EqualPolicy(old.Endpoint) {
+			return false
+		}
 		comparePR := customDial || e.Network == "sctp" || e.Network == "sctp4" || e.Network == "sctp6"
 		if comparePR && e.SCTPPartialReliability != old.SCTPPartialReliability {
 			return false

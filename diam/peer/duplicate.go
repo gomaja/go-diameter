@@ -419,7 +419,7 @@ func duplicateLive(s *session, a *actor, gen uint64, req *diam.Message) bool {
 	}
 	bound, generation := s.binding()
 	return bound == a && gen == generation && req.Context().Err() == nil && !s.isRetired() &&
-		!s.closing.Load() && !s.c.Closed() && !a.retiring.Load() && a.leaseLive()
+		s.securityLive() && !s.closing.Load() && !s.c.Closed() && !a.retiring.Load() && a.leaseLive()
 }
 
 func (d *duplicateSuppressor) wait(s *session, a *actor, req *diam.Message, e *duplicateEntry) bool {

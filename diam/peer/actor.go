@@ -270,7 +270,7 @@ func (a *actor) advanceFailedDialEndpoint() {
 
 func (a *actor) snapshot() PeerSnapshot {
 	v := a.snapshotValue.Load().(PeerSnapshot)
-	v.Eligible = v.Eligible && !a.retiring.Load()
+	v.Eligible = v.Eligible && !a.retiring.Load() && (v.SecurityValidUntil.IsZero() || a.m.cfg.Now().Before(v.SecurityValidUntil))
 	if d := a.discovery.Load(); d != nil {
 		v.Dynamic = true
 		v.ExpiresAt = d.expires
@@ -302,7 +302,12 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 	}
 	p := PeerSnapshot{Host: a.cfg.Host, State: a.state, Generation: gen, Watchdog: health}
 	publishedActive := a.active != nil && (!a.active.inbound || (a.active.ceaWritten.Load() && !a.deferRoutingPublish))
-	readyActive := publishedActive && !a.active.terminal.Load()
+	if a.active != nil {
+		p.Security = a.active.security
+		p.SecurityValidUntil = p.Security.ValidUntil
+		p.ExpiresAt = p.SecurityValidUntil
+	}
+	readyActive := publishedActive && a.active.securityLive() && !a.active.terminal.Load()
 	p.Eligible = (a.state == IOpen || a.state == ROpen) && readyActive && health == WatchdogOkay && !a.retiring.Load() && a.leaseLive() && !a.ownStop
 	if d := a.discovery.Load(); d != nil {
 		p.Dynamic = true
@@ -704,12 +709,18 @@ func (a *actor) startDial() {
 		defer m.wg.Done()
 		defer cancel()
 		var lastErr error
+		// Keep the configured security floor across retries, even when rotation
+		// starts the next dial at a weaker endpoint after authentication failed.
+		floor := securityFloor(endpoints)
 		for offset := range len(endpoints) {
 			if err := ctx.Err(); err != nil {
 				lastErr = errors.Join(lastErr, err)
 				break
 			}
 			idx := (startIdx + offset) % len(endpoints)
+			if endpoints[idx].securityLevel() < floor {
+				continue
+			}
 			epCtx, epCancel := context.WithTimeout(ctx, perEndpoint)
 			s, err := m.dialEndpoint(epCtx, endpoints[idx], a, gen)
 			epCancel()
@@ -771,7 +782,17 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 	}
 	var c diam.Conn
 	var err error
-	if m.cfg.Dial != nil {
+	if e.Endpoint.Valid() {
+		if m.cfg.Dial == nil {
+			c, err = srv.DialEndpoint(ctx, e.Endpoint)
+		} else {
+			raw, dialErr := m.cfg.Dial(ctx, e)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			c, err = srv.AdoptConn(ctx, raw, e.Endpoint, diam.RoleClient)
+		}
+	} else if m.cfg.Dial != nil {
 		raw, dialErr := m.cfg.Dial(ctx, e)
 		if dialErr != nil {
 			return nil, dialErr
@@ -889,7 +910,7 @@ func (a *actor) onCER(e event) {
 		a.protocolError(e.s.c, e.msg, diam.ProtocolCERRejected, 0, true, diam.ProtocolReplyNone, 0)
 		return
 	}
-	if err := a.admitDiscovery(e.s, e.meta); err != nil {
+	if err := a.admitSession(e.s, e.meta); err != nil {
 		a.signalReady(err)
 		a.m.report(e.s, e.msg, err)
 		e.s.applyProtocol(protocol.Input{Kind: protocol.RejectCandidate, Token: e.s.protocolSnapshot().Candidate(), ResultCode: diam.UnknownPeer, Message: e.msg}, a.delivery)

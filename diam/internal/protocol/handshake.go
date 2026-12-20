@@ -16,7 +16,7 @@ func (c *Core) candidate(es []Effect, in Input) []Effect {
 	// A genuine CER owns all later admission decisions (RFC 6733 §§5.3, 5.6).
 	c.passiveResponder = false
 	var parsed base.CER
-	_, err := parsed.Parse(in.Message, base.ParseOptions{Role: base.Server, TLS: c.cfg.TLS, Dictionary: c.cfg.Dictionary, LocalApplications: c.caps.LocalApplications})
+	_, err := parsed.Parse(in.Message, base.ParseOptions{Role: base.Server, Security: c.cfg.Security, Dictionary: c.cfg.Dictionary, LocalApplications: c.caps.LocalApplications})
 	if err != nil {
 		return c.rejectCER(es, in, err)
 	}
@@ -144,7 +144,7 @@ func (c *Core) cea(es []Effect, in Input) []Effect {
 		return c.fail(es, in, kind, err.ResultCode)
 	}
 	var parsed base.CEA
-	err := parsed.Parse(in.Message, base.ParseOptions{Role: base.Client, Dictionary: c.cfg.Dictionary, LocalApplications: c.caps.LocalApplications})
+	err := parsed.Parse(in.Message, base.ParseOptions{Role: base.Client, Security: c.cfg.Security, Dictionary: c.cfg.Dictionary, LocalApplications: c.caps.LocalApplications})
 	c.handshake = newHandshakeResult(err, &parsed)
 	if err != nil {
 		var code uint32
@@ -152,6 +152,8 @@ func (c *Core) cea(es []Effect, in Input) []Effect {
 		var malformed *diam.MessageError
 		if errors.As(err, &failed) {
 			code = failed.ResultCode
+		} else if errors.Is(err, base.ErrNoCommonSecurity) {
+			code = diam.NoCommonSecurity
 		} else if errors.As(err, &malformed) {
 			code = malformed.ResultCode
 		}

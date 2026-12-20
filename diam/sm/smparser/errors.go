@@ -32,7 +32,7 @@ var (
 	// the Vendor-Specific-Application-Id AVP.
 	ErrMissingApplication = base.ErrMissingApplication
 
-	// ErrNoCommonSecurity reports that none of the CER security offers is
+	// ErrNoCommonSecurity reports that none of the CER or CEA security offers is
 	// usable on this transport (RFC 6733 §§5.3, 6.10).
 	ErrNoCommonSecurity = base.ErrNoCommonSecurity
 

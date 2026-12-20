@@ -355,7 +355,7 @@ func (s *acceptedHandshake) selectWatchdog(e protocol.Effect) {
 		HasOriginStateID:   hasOSID,
 		Applications:       caps.RemoteApplications,
 		CommonApplications: caps.CommonApplications,
-		TLS:                caps.TLS,
+		Security:           caps.Security,
 		CER:                cer,
 	}
 	baseCfg := WatchdogConfig{

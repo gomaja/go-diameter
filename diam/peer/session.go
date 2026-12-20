@@ -13,6 +13,7 @@ import (
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
+	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
@@ -131,6 +132,7 @@ func releaseHeldInputs(held []heldInput) {
 }
 
 type session struct {
+	security              diam.SecurityState
 	execMu                sync.Mutex
 	execClosed            bool
 	appExec               *peerAppExecutor
@@ -195,6 +197,7 @@ func (m *Manager) newSession(c diam.Conn, a *actor, gen uint64, inbound bool) *s
 	writeCap := m.writeQueueCap()
 	ctrlReserve := max(16, min(writeCap, 64))
 	s := &session{
+		security:      base.ConnectionSecurity(c),
 		m:             m,
 		c:             c,
 		actor:         a,
@@ -216,7 +219,7 @@ func (m *Manager) newSession(c diam.Conn, a *actor, gen uint64, inbound bool) *s
 	}
 	// Close sets closing under this lock before it waits for session workers.
 	m.mu.Lock()
-	if m.closing || c.Closed() || a != nil && (a.retiring.Load() || !a.leaseLive()) {
+	if m.closing || c.Closed() || !s.securityLive() || a != nil && (a.retiring.Load() || !a.leaseLive()) {
 		m.mu.Unlock()
 		s.close()
 		return nil
@@ -714,14 +717,35 @@ func isMessageLocalWriteError(err error, c diam.Conn) bool {
 	return true
 }
 
+// RFC 6733 §§13.1–13.2: fence traffic at the deadline independently of
+// callback scheduling. Expiry belongs to this generation, never its replacement.
+func (s *session) securityLive() bool {
+	until := s.security.ValidUntil
+	return until.IsZero() || s.m.cfg.Now().Before(until)
+}
+
 func (s *session) watch() {
 	defer s.m.wg.Done()
+	var expired chan struct{}
+	if until := s.security.ValidUntil; !until.IsZero() {
+		expired = make(chan struct{})
+		timer := s.m.cfg.Clock.AfterFunc(until.Sub(s.m.cfg.Now()), func() { close(expired) })
+		defer timer.Stop()
+	}
+	var timedOut bool
 	select {
 	case <-connectionDone(s.c):
 	case <-s.closed:
+	case <-expired:
+		timedOut = true
 	}
 	if !s.isRetired() {
-		s.closeObserved()
+		if timedOut {
+			s.sealClose(true, true)
+			s.closeTransport(true)
+		} else {
+			s.closeObserved()
+		}
 	}
 	// A local close seals s.closed before Conn.Close finishes. That Close
 	// can be fenced by Server retirement while this watcher joins closeOnce.
@@ -762,6 +786,9 @@ func connectionDone(c diam.Conn) <-chan struct{} {
 // the peer's requests, including protocol errors (RFC 6733 §7.1.3).
 // Expiry permits only disconnect and terminal rejection, never application traffic.
 func (s *session) leaseAllowsWrite(w writeRequest) bool {
+	if !s.securityLive() {
+		return false
+	}
 	msg := w.msg
 	a, _ := s.binding()
 	if a == nil {

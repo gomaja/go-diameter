@@ -95,3 +95,22 @@ func receiveClientTestActivity(state *acceptedHandshake) {
 	state.apply(protocol.Input{Kind: protocol.Receive,
 		Message: diam.NewRequest(999, 4, state.conn.Dictionary()).Answer(diam.Success), At: time.Now()})
 }
+
+type dtlsClientConn struct{ *errWriteConn }
+
+func (c dtlsClientConn) Security() diam.SecurityState {
+	return diam.SecurityState{Kind: diam.SecurityDTLS, HandshakeComplete: true}
+}
+func (c dtlsClientConn) Transport() diam.Transport { return diam.DTLSOverSCTP }
+func (c dtlsClientConn) Streams() diam.StreamInfo  { return diam.StreamInfo{} }
+
+func TestDTLSClientCapabilities(t *testing.T) {
+	cli := newLivenessClient(t)
+	cli.InbandSecurityID = 1
+	c := dtlsClientConn{newErrWriteConn(cli.Dict)}
+	state := primeClientTestCore(t, cli, c)
+	caps := state.snapshot().Capabilities()
+	if caps.Security.Kind != diam.SecurityDTLS || caps.Local.InbandSecurityID != 1 {
+		t.Fatalf("capabilities: %+v", caps)
+	}
+}

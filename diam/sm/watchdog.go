@@ -46,7 +46,7 @@ type WatchdogPeer struct {
 	HasOriginStateID   bool
 	Applications       []uint32
 	CommonApplications []uint32
-	TLS                bool
+	Security           diam.SecurityState
 	CER                *smparser.CER
 }
 

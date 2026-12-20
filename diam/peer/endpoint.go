@@ -35,6 +35,12 @@ func validateEndpoint(e Endpoint) error {
 	if err := validateEndpointTLS(e); err != nil {
 		return err
 	}
+	if e.Endpoint.Valid() {
+		if e.Address != "" || e.Network != "" || e.LocalAddr != "" || e.TLSConfig != nil || e.SCTPPartialReliability {
+			return errors.New("peer: typed endpoint cannot be combined with legacy fields")
+		}
+		return nil
+	}
 	if e.Address == "" {
 		return errors.New("peer: empty endpoint address")
 	}
@@ -114,4 +120,51 @@ func endpointLocalAddr(e Endpoint) (net.Addr, error) {
 		return &net.TCPAddr{Port: int(port)}, nil
 	}
 	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(port))), nil
+}
+
+// A peer's strongest configured authentication requirement also applies to
+// fallback candidates and inbound connections competing in an election.
+type securityLevel uint8
+
+const (
+	plainTransport securityLevel = iota
+	externalIPsecTransport
+	secureTransport
+	mutualTransport
+)
+
+func (e Endpoint) securityLevel() securityLevel {
+	if e.Endpoint.RequiresMutualX509() {
+		return mutualTransport
+	}
+	if e.TLSConfig != nil || e.Endpoint.Transport().IsSecure() {
+		return secureTransport
+	}
+	if e.Endpoint.Valid() && e.Endpoint.Protection() == diam.ExternalIPsec {
+		return externalIPsecTransport
+	}
+	return plainTransport
+}
+
+func securityFloor(endpoints []Endpoint) securityLevel {
+	var floor securityLevel
+	for _, e := range endpoints {
+		floor = max(floor, e.securityLevel())
+	}
+	return floor
+}
+
+func (floor securityLevel) allows(s diam.SecurityState) bool {
+	switch floor {
+	case plainTransport:
+		return true
+	case externalIPsecTransport:
+		return s.Kind == diam.SecurityExternalIPsec || s.SupportsInbandSecurityID(1)
+	case secureTransport:
+		return s.SupportsInbandSecurityID(1)
+	case mutualTransport:
+		return s.SupportsInbandSecurityID(1) && s.MutualAuth
+	default:
+		return false
+	}
 }

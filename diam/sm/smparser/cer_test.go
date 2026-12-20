@@ -321,7 +321,7 @@ func TestCER_InbandSecurity_TLSActive(t *testing.T) {
 	mustCERAVP(t, m, avp.InbandSecurityID, avp.Mbit, 0, datatype.Unsigned32(1))
 	mustCERAVP(t, m, avp.AcctApplicationID, avp.Mbit, 0, datatype.Unsigned32(1001))
 	cer := new(CER)
-	_, err := cer.Parse(m, ParseOptions{Role: Client, TLS: true})
+	_, err := cer.Parse(m, ParseOptions{Role: Client, Security: diam.SecurityState{Kind: diam.SecurityTLS, HandshakeComplete: true}})
 	if err != nil {
 		t.Fatalf("Expected no error when TLS active, got: %v", err)
 	}
@@ -337,7 +337,7 @@ func TestCER_InbandSecurity_NoTLS(t *testing.T) {
 	mustCERAVP(t, m, avp.OriginStateID, avp.Mbit, 0, datatype.Unsigned32(1))
 	mustCERAVP(t, m, avp.InbandSecurityID, avp.Mbit, 0, datatype.Unsigned32(1))
 	cer := new(CER)
-	_, err := cer.Parse(m, ParseOptions{Role: Server, TLS: false})
+	_, err := cer.Parse(m, ParseOptions{Role: Server})
 	if err != ErrNoCommonSecurity {
 		t.Fatalf("Expected ErrNoCommonSecurity, got: %v", err)
 	}

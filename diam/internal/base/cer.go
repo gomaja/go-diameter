@@ -30,8 +30,8 @@ type CER struct {
 // ParseOptions selects the local capabilities used to validate a CER or CEA.
 type ParseOptions struct {
 	Role Role
-	// TLS reports whether transport security is already established (RFC 6733 §6.10).
-	TLS bool
+	// Security describes the established transport (RFC 6733 §6.10).
+	Security diam.SecurityState
 	// Dictionary defaults to the message dictionary when nil (RFC 6733 §5.3).
 	Dictionary *dict.Parser
 	// LocalApplications overrides dictionary membership when non-nil.
@@ -76,24 +76,8 @@ func (cer *CER) Parse(m *diam.Message, options ParseOptions) (failedAVP *diam.AV
 		failed := diam.NewAVP(code, avp.Mbit, 0, datatype.DiameterIdentity("\x00"))
 		return failed, &diam.MessageError{ResultCode: diam.MissingAVP, FailedAVP: failed, Err: err}
 	}
-	// RFC 6733 §§5.3.1 and 6.10: the AVP may repeat, and omission
-	// means NO_INBAND_SECURITY. Every present AVP must have four bytes.
-	var offered, common bool
-	for _, a := range m.AVP {
-		if a.Code != avp.InbandSecurityID || a.VendorID != 0 {
-			continue
-		}
-		offered = true
-		v, ok := a.Data.(datatype.Unsigned32)
-		if !ok {
-			return a, &diam.MessageError{ResultCode: diam.InvalidAVPLength, FailedAVP: a, Err: fmt.Errorf("Inband-Security-Id must be Unsigned32")}
-		}
-		// RFC 6733 §6.10 defines only 0 and 1; §5.3 requires a common
-		// mechanism even when the transport is already secured.
-		common = common || v == 0 || v == 1 && options.TLS
-	}
-	if offered && !common {
-		return nil, ErrNoCommonSecurity
+	if failed, err := validateSecurity(m, options.Security); err != nil {
+		return failed, err
 	}
 	app := &Application{
 		AcctApplicationID:           cer.AcctApplicationID,
@@ -125,4 +109,27 @@ func (cer *CER) sanityCheck() error {
 // Applications return a list of supported Application IDs.
 func (cer *CER) Applications() []uint32 {
 	return cer.appID
+}
+
+func validateSecurity(m *diam.Message, security diam.SecurityState) (*diam.AVP, error) {
+	// RFC 6733 §§5.3.1–5.3.2 and 6.10: the AVP may repeat, and omission
+	// means NO_INBAND_SECURITY. Every present AVP must have four bytes.
+	var offered, common bool
+	for _, a := range m.AVP {
+		if a.Code != avp.InbandSecurityID || a.VendorID != 0 {
+			continue
+		}
+		offered = true
+		v, ok := a.Data.(datatype.Unsigned32)
+		if !ok {
+			return a, &diam.MessageError{ResultCode: diam.InvalidAVPLength, FailedAVP: a, Err: fmt.Errorf("Inband-Security-Id must be Unsigned32")}
+		}
+		// RFC 6733 §6.10 defines only 0 and 1; §5.3 requires a common
+		// mechanism even when the transport is already secured.
+		common = common || security.SupportsInbandSecurityID(uint32(v))
+	}
+	if offered && !common {
+		return nil, ErrNoCommonSecurity
+	}
+	return nil, nil
 }

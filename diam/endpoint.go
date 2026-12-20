@@ -227,6 +227,11 @@ type Endpoint struct {
 	advanced   bool
 }
 
+// RequiresMutualX509 reports whether both credentials must be verified.
+func (e Endpoint) RequiresMutualX509() bool {
+	return e.kind.IsSecure() && e.security.X509.Authentication == RequireMutualX509
+}
+
 func (e Endpoint) Transport() Transport { return e.kind }
 func (e Endpoint) Address() Address {
 	a := e.address

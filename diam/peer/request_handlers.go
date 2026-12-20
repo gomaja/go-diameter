@@ -519,7 +519,7 @@ func (c *requestHandlerConn) checkWrite(b []byte) error {
 	if len(b) > 4 && b[4]&diam.RequestFlag != 0 {
 		return fmt.Errorf("%w: request handlers must send requests through Manager.Send", ErrInvalidRequest)
 	}
-	if a, _ := c.s.binding(); a != nil && !a.leaseLive() {
+	if a, _ := c.s.binding(); !c.s.securityLive() || a != nil && !a.leaseLive() {
 		return ErrLeaseExpired
 	}
 	return nil

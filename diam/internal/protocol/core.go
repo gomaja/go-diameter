@@ -87,7 +87,7 @@ func New(cfg Config) (*Core, error) {
 	}
 	cfg.Local = copySettings(cfg.Local)
 	c := &Core{cfg: cfg, reservations: make(map[uint64]uint32), controls: make(map[uint32]*control), operations: make(map[uint64]*operation), continuations: make(map[uint64]continuation), closeOutcome: ConnectionClosed, wd: watchdog.Machine{State: watchdog.Initial}}
-	c.caps = Capabilities{Local: copySettings(cfg.Local), LocalApplications: base.AdvertisedApplicationIDs(cfg.Local), TLS: cfg.TLS}
+	c.caps = Capabilities{Local: copySettings(cfg.Local), LocalApplications: base.AdvertisedApplicationIDs(cfg.Local), Security: cfg.Security}
 	// Initiators have a completion obligation from construction, including a
 	// lifecycle event received before Start (RFC 6733 §5.3).
 	c.handshakePending = cfg.Role == Initiator
