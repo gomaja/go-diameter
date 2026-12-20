@@ -15,6 +15,8 @@ import (
 // Runtime shares admission across listeners, dialers and peer managers.
 // Construct it with NewRuntime before sharing it.
 type Runtime struct {
+	Observer        Observer
+	dispatcher      observerDispatcher
 	limits          ServerLimits
 	timeouts        Timeouts
 	controller      *resource.Controller
@@ -56,6 +58,7 @@ func NewRuntime(l ServerLimits, t Timeouts) (*Runtime, error) {
 // RuntimeStats contains independently sampled gauges and cumulative rejection
 // counts. Byte gauges measure frame data, excluding Go object overhead.
 type RuntimeStats struct {
+	ObserverDrops, ObserverFailures                               uint64
 	ActiveConnections, ActiveHandshakes, Unauthenticated          int64
 	ActiveHandlers, QueuedHandlers, PendingRequests, WriteWaiters int64
 	BufferedBytes, QueuedBytes                                    int64
@@ -65,7 +68,7 @@ type RuntimeStats struct {
 // Stats returns a fresh snapshot. Callers may modify its Rejections map.
 func (r *Runtime) Stats() RuntimeStats {
 	c := r.controller
-	return RuntimeStats{
+	return RuntimeStats{ObserverDrops: r.dispatcher.Drops.Load(), ObserverFailures: r.dispatcher.Failures.Load(),
 		ActiveConnections: c.Used(resource.Connections),
 		ActiveHandshakes:  c.Used(resource.Handshakes),
 		Unauthenticated:   c.Used(resource.Unauthenticated),
@@ -87,6 +90,7 @@ func (r *Runtime) Close() {
 	if r.ctx.Err() != nil {
 		return
 	}
+	r.dispatcher.Close()
 	r.controller.Close()
 	r.cancel()
 	for p := range r.live {
@@ -145,6 +149,7 @@ func (s *Server) handlerLimits() (int, int) {
 }
 
 type admission struct {
+	stats              *serverCounters
 	r                  *Runtime
 	connection, unauth *resource.Permit
 	mu                 sync.Mutex
@@ -162,6 +167,9 @@ func (a *admission) authenticate(c *conn) {
 	if c != nil && a.current != c {
 		a.mu.Unlock()
 		return
+	}
+	if !a.admitted && a.stats != nil {
+		a.stats.awaiting.Add(-1)
 	}
 	a.admitted = true
 	if a.timer != nil {
@@ -221,7 +229,8 @@ func (s *Server) reserve(ctx context.Context) (*admission, error) {
 		p.Release()
 		return nil, err
 	}
-	return &admission{r: r, connection: p, unauth: u}, nil
+	s.counters.awaiting.Add(1)
+	return &admission{stats: &s.counters, r: r, connection: p, unauth: u}, nil
 }
 
 func (c *conn) attach(a *admission) bool {
@@ -244,19 +253,42 @@ func (c *conn) attach(a *admission) bool {
 // DialWithContext reserves capacity before invoking a custom transport dialer.
 // A returned TLS connection is negotiated under the same handshake budget.
 func (s *Server) DialWithContext(ctx context.Context, dial func(context.Context) (net.Conn, error)) (Conn, error) {
-	return s.open(ctx, nil, dial, nil, RoleClient)
+	kind := TCP
+	if isSCTPNetwork(s.Network) {
+		kind = SCTP
+	}
+	return s.open(ctx, nil, dial, nil, RoleClient, kind)
 }
 
 // DialEndpointWithContext validates ep and reserves runtime capacity before
 // invoking dial, then enforces ep's transport and security policy on the result.
 func (s *Server) DialEndpointWithContext(ctx context.Context, ep Endpoint, dial func(context.Context) (net.Conn, error)) (Conn, error) {
 	if err := ep.validateRole(RoleClient); err != nil {
-		return nil, err
+		return s.rejectDial(ep.kind, err)
 	}
-	return s.open(ctx, nil, dial, &ep, RoleClient)
+	return s.open(ctx, nil, dial, &ep, RoleClient, ep.kind)
 }
 
-func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Context) (net.Conn, error), ep *Endpoint, role Role) (Conn, error) {
+func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Context) (net.Conn, error), ep *Endpoint, role Role, kind Transport) (result Conn, resultErr error) {
+	var started time.Time
+	if dial != nil {
+		started = time.Now()
+		s.emit(Event{Layer: LayerTransport, Kind: EventDialStarted, Direction: DirectionOutbound, Transport: kind})
+	}
+	defer func() {
+		if resultErr == nil {
+			return
+		}
+		if role == RoleServer {
+			s.rejected(resultErr)
+			return
+		}
+		s.limit(resultErr)
+		if dial != nil {
+			s.emit(Event{Layer: LayerTransport, Kind: EventDialFailed, Direction: DirectionOutbound, Transport: kind, Outcome: OutcomeFailure, Reason: ClassifyReason(resultErr), Duration: time.Since(started)})
+		}
+	}()
+
 	if err := s.initRuntime(); err != nil {
 		closeInspected(raw)
 		return nil, err
@@ -338,6 +370,13 @@ func (s *Server) open(ctx context.Context, raw net.Conn, dial func(context.Conte
 		}
 	}
 	transferred = true
+	c.registered()
+	if c.Transport() != TLSOverTCP || c.owner.security.Load() != nil {
+		c.owner.establishedAt.Store(time.Now().UnixNano())
+	}
+	if dial != nil {
+		c.emit(Event{Kind: EventDialCompleted, Layer: LayerTransport, Outcome: OutcomeSuccess, Duration: time.Since(started)})
+	}
 	go c.serve()
 	return c.writer, nil
 }

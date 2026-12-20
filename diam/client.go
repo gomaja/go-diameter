@@ -95,8 +95,12 @@ func (srv *Server) DialContext(ctx context.Context) (Conn, error) {
 }
 
 func (srv *Server) dialContext(ctx context.Context, laddr net.Addr, timeout time.Duration) (Conn, error) {
+	kind := TCP
+	if isSCTPNetwork(srv.Network) {
+		kind = SCTP
+	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return srv.rejectDial(kind, err)
 	}
 	network := srv.Network
 	if len(network) == 0 {
@@ -106,7 +110,7 @@ func (srv *Server) dialContext(ctx context.Context, laddr net.Addr, timeout time
 
 	dialer, err := getMultistreamDialer(network, timeout, laddr, srv.SCTPPartialReliability, srv.SCTPConfig)
 	if err != nil {
-		return nil, err
+		return srv.rejectDial(kind, err)
 	}
 	return srv.DialWithContext(ctx, func(ctx context.Context) (net.Conn, error) {
 		rw, err := dialer.DialContext(ctx, network, addr)
@@ -177,10 +181,10 @@ func (srv *Server) DialTLSContext(ctx context.Context, certFile, keyFile string)
 
 func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string, timeout time.Duration) (Conn, error) {
 	if isSCTPNetwork(srv.Network) {
-		return nil, ErrTLSOverSCTPUnsupported
+		return srv.rejectDial(SCTP, ErrTLSOverSCTPUnsupported)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return srv.rejectDial(TLSOverTCP, err)
 	}
 	var err error
 	network := srv.Network
@@ -196,43 +200,18 @@ func (srv *Server) dialTLSContext(ctx context.Context, certFile, keyFile string,
 		config.Certificates = make([]tls.Certificate, 1)
 		config.Certificates[0], err = tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
-			return nil, err
+			return srv.rejectDial(TLSOverTCP, err)
 		}
 	}
 
 	dialer := net.Dialer{Timeout: timeout, LocalAddr: srv.LocalAddr}
-	if err := srv.initRuntime(); err != nil {
-		return nil, err
-	}
-	if srv.runtime != nil {
-		return srv.DialWithContext(ctx, func(ctx context.Context) (net.Conn, error) {
-			rw, err := dialer.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, dialContextError(ctx, err)
-			}
-			return transport.TLSClient(rw, addr, config), nil
-		})
-	}
-	rw, err := dialer.DialContext(ctx, network, addr)
-	if err != nil {
-		return nil, dialContextError(ctx, err)
-	}
-	conn := transport.TLSClient(rw, addr, config)
-	// Complete the TLS handshake synchronously before exposing the connection
-	// so handshake failures surface directly and Conn.TLS() is populated
-	// without racing Serve (RFC 6733 §2.1).
-	if err, canceled := handshakeTLSContext(ctx, conn); err != nil {
-		// Preserve genuine TLS negotiation/verification errors even if ctx
-		// expires right after HandshakeContext returns; only coerce to
-		// ctx.Err() when cancellation or timeout actually interrupted it.
-		retErr := err
-		if canceled || isTimeoutError(err) {
-			retErr = dialContextError(ctx, err)
+	return srv.open(ctx, nil, func(ctx context.Context) (net.Conn, error) {
+		rw, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, dialContextError(ctx, err)
 		}
-		_ = abortUnderlying(rw)
-		return nil, retErr
-	}
-	return srv.NewConn(conn)
+		return transport.TLSClient(rw, addr, config), nil
+	}, nil, RoleClient, TLSOverTCP)
 }
 
 // Abort capable transports concurrently when cancellation interrupts TLS.
@@ -347,11 +326,24 @@ func (srv *Server) NewConn(rw net.Conn) (Conn, error) {
 	if rw == nil {
 		return nil, errNilConn
 	}
-	return srv.open(context.Background(), rw, nil, nil, RoleClient)
+	return srv.open(context.Background(), rw, nil, nil, RoleClient, TransportInvalid)
 }
 
 // NewConn is the same as Dial, but using an already open net.Conn.
 func NewConn(rw net.Conn, addr string, handler Handler, dp *dict.Parser) (Conn, error) {
 	srv := &Server{Addr: addr, Handler: handler, Dict: dp}
 	return srv.NewConn(rw)
+}
+
+// rejectDial reports a failure before a dialer can enter the shared open path.
+func (s *Server) rejectDial(kind Transport, err error) (Conn, error) {
+	if s.observing() {
+		e := Event{Kind: EventDialStarted, Layer: LayerTransport, Direction: DirectionOutbound, Transport: kind}
+		s.emit(e)
+		e.Kind = EventDialFailed
+		e.Outcome = OutcomeFailure
+		e.Reason = ClassifyReason(err)
+		s.emit(e)
+	}
+	return nil, err
 }

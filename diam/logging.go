@@ -30,6 +30,9 @@ const (
 // resolved to slog.Default on every call, so a slog.SetDefault made after
 // the Server was configured still applies.
 func (srv *Server) logger() *slog.Logger {
+	if mode := srv.logMode(); mode != 0 {
+		return srv.events.Logger(srv.Logger, mode)
+	}
 	if srv.Logger != nil {
 		return srv.Logger
 	}
@@ -50,6 +53,10 @@ func (c *conn) log(level slog.Level, msg string, attrs ...slog.Attr) {
 // logPanic records a panic recovered from a handler or from the read loop,
 // with the stack of the goroutine that recovered it.
 func (c *conn) logPanic(v any) {
+	if c.server.logMode() != 0 {
+		c.server.events.Log(c.server.Logger, c.server.logMode(), Event{Kind: EventMessageRejected, Layer: LayerProtocol, Outcome: OutcomeFailure, Reason: ReasonInternalError, ConnectionID: c.owner.connID, Generation: c.generation})
+		return
+	}
 	stack := make([]byte, panicStackSize)
 	stack = stack[:runtime.Stack(stack, false)]
 	c.log(slog.LevelError, "diam: panic serving connection",
@@ -77,6 +84,9 @@ func addrAttrs(local, remote net.Addr) []slog.Attr {
 
 // Logger implements Conn.
 func (w *response) Logger() *slog.Logger {
+	if w.conn.server.logMode() != 0 {
+		return w.conn.server.logger()
+	}
 	attrs := append(addrAttrs(w.conn.rwc.LocalAddr(), w.conn.rwc.RemoteAddr()), slog.Uint64("generation", w.conn.generation))
 	args := make([]any, len(attrs))
 	for i, a := range attrs {

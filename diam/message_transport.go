@@ -43,6 +43,7 @@ type transportKind interface{ Transport() Transport }
 type streamCounts interface{ Streams() StreamInfo }
 type unorderedKey struct{}
 
+var ErrInvalidPPID = errors.New("diam: invalid PPID")
 var ErrMessageTooLarge = errors.New("diam: message exceeds transport limit")
 
 type MessageSizeError struct {
@@ -127,4 +128,22 @@ func isMessageTransport(raw net.Conn) bool {
 	_, native := raw.(messageConn)
 	_, multi := raw.(MultistreamConn)
 	return native || multi
+}
+
+type ppidError struct {
+	info      MessageInfo
+	transport string
+}
+
+func (e *ppidError) Error() string {
+	return fmt.Sprintf("diam: invalid %s PPID %d", e.transport, e.info.PPID)
+}
+func (e *ppidError) Unwrap() error { return ErrInvalidPPID }
+
+func observeWriteRejection(writer io.Writer, err error, stream uint, size int) {
+	if c, ok := writer.(Conn); ok {
+		if w, ok := ConnAs[*response](c); ok {
+			w.conn.frameFailure(err, DirectionOutbound, MessageInfo{Stream: uint16(stream)}, size)
+		}
+	}
 }

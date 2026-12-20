@@ -28,8 +28,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-
 	"net"
+	"net/netip"
 	"runtime"
 	"slices"
 	"strings"
@@ -41,6 +41,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/base"
+	"github.com/gomaja/go-diameter/diam/internal/observe"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
@@ -159,7 +160,9 @@ type PeerConfig struct {
 	ClosingTimeout time.Duration
 }
 type Config struct {
-	Runtime *diam.Runtime
+	Observer diam.Observer
+	LogMode  diam.LogMode
+	Runtime  *diam.Runtime
 	// Settings supplies local capabilities and decoding policy. HostIPAddresses
 	// defaults to the connection's resolved TCP/SCTP addresses. Custom transports
 	// must configure HostIPAddresses explicitly when no usable address can be
@@ -210,6 +213,8 @@ type Config struct {
 	// Peers returns the current state independently. Calling Close from
 	// OnPeerEvent is safe.
 	OnPeerEvent func(PeerEvent)
+	// With LogMode or Observer set, only allowlisted event fields are logged.
+	// The descriptions below apply to legacy logging.
 	// Logger receives the records of the connections the Manager dials, as
 	// diam.Server.Logger does, and a panic recovered from OnPeerEvent or a
 	// request handler (Error, with the panic value and stack), and a message or
@@ -238,6 +243,24 @@ type Config struct {
 // WaitConnAck and WaitICEA, and the latest allocated generation in
 // WaitConnAckElect, WaitReturns and Closed.
 type PeerSnapshot struct {
+	Transport       diam.Transport
+	SecuritySummary diam.SecuritySummary
+	LocalAddrs      []netip.AddrPort
+	RemoteAddrs     []netip.AddrPort
+	Streams         diam.StreamInfo
+	ConnectionID    uint64
+
+	PendingRequests   int
+	ActiveHandlers    int
+	QueuedHandlers    int
+	WriteQueueDepth   int
+	IngressQueueDepth int
+
+	LastAuthenticatedAt time.Time
+	NextReconnectAt     time.Time
+	ReconnectAttempts   uint64
+	LastFailureReason   diam.Reason
+
 	Host, Realm  datatype.DiameterIdentity
 	Applications []uint32
 	State        PeerState
@@ -256,7 +279,10 @@ type PeerEvent struct {
 }
 
 type Manager struct {
-	abortPool *resource.Pool
+	observer              observe.Dispatcher[diam.Event]
+	events                diam.EventLogger
+	failovers, reconnects atomic.Uint64
+	abortPool             *resource.Pool
 	transport.ProtocolControlMarker
 	transport.DictionarySnapshot
 	handlerMux       *diam.ServeMux
@@ -297,6 +323,9 @@ type Manager struct {
 }
 
 func New(cfg Config) (*Manager, error) {
+	if cfg.LogMode == 0 && (cfg.Observer != nil || cfg.Runtime != nil && cfg.Runtime.Observer != nil) {
+		cfg.LogMode = diam.SafeStructuredLog
+	}
 	if cfg.Runtime != nil && cfg.Runtime.ResourceController() == nil {
 		return nil, diam.ErrInvalidLimits
 	}
@@ -447,7 +476,7 @@ func New(cfg Config) (*Manager, error) {
 	}
 	m.closingCh = make(chan struct{})
 	if opts := cfg.DuplicateSuppression; opts != nil {
-		m.duplicates = &duplicateSuppressor{cfg: *opts, entries: make(map[duplicateKey]*duplicateEntry)}
+		m.duplicates = &duplicateSuppressor{owner: m, cfg: *opts, entries: make(map[duplicateKey]*duplicateEntry)}
 	}
 	if cfg.EndToEnd != nil {
 		m.endToEndSem = make(chan struct{}, max(cfg.Limits.Events, 64))
@@ -788,6 +817,12 @@ func (m *Manager) BindServer(s *diam.Server) error {
 	if s.WriteTimeout <= 0 || s.WriteTimeout > m.cfg.Timers.Write {
 		s.WriteTimeout = m.cfg.Timers.Write
 	}
+	if s.Observer == nil {
+		s.Observer = m.transportObserver()
+	}
+	if s.LogMode == 0 {
+		s.LogMode = m.cfg.LogMode
+	}
 	m.server = s
 	return nil
 }
@@ -817,11 +852,16 @@ func (m *Manager) Start(ctx context.Context) error {
 }
 func (m *Manager) Peers() []PeerSnapshot {
 	m.mu.RLock()
-	out := make([]PeerSnapshot, 0, len(m.peers))
+	actors := make([]*actor, 0, len(m.peers))
 	for _, a := range m.peers {
-		out = append(out, a.snapshot())
+		actors = append(actors, a)
 	}
 	m.mu.RUnlock()
+	out := make([]PeerSnapshot, len(actors))
+	for i, a := range actors {
+		out[i] = a.snapshot()
+		a.diagnostics(&out[i])
+	}
 	// A stable order keeps health and test snapshots deterministic.
 	slices.SortFunc(out, func(a, b PeerSnapshot) int {
 		return compareIdentity(a.Host, b.Host)
@@ -960,6 +1000,7 @@ func (m *Manager) Close(ctx context.Context, cause sm.DisconnectCause) error {
 		m.failoverAllPending()
 		close(m.done)
 		m.wg.Wait()
+		m.observer.Close()
 		close(m.closed)
 		m.signalDrainedIfIdle()
 		close(finished)
@@ -1070,6 +1111,10 @@ func (m *Manager) reportFailure(s *session, msg *diam.Message, level slog.Level,
 // logFailure records a decision without publishing an observer event. Actors
 // that change state publish their updated snapshot after the decision instead.
 func (m *Manager) logFailure(s *session, msg *diam.Message, host string, level slog.Level, text string, err error) {
+	if m.cfg.LogMode != 0 {
+		m.events.Log(m.cfg.Logger, m.cfg.LogMode, diam.Event{Layer: diam.LayerProtocol, Kind: diam.EventMessageRejected, Reason: peerReason(err), Outcome: diam.OutcomeFailure})
+		return
+	}
 	ctx := context.Background()
 	if msg != nil {
 		ctx = msg.Context()
@@ -1118,6 +1163,10 @@ func (m *Manager) deliverEvents() {
 func (m *Manager) deliverEvent(e PeerEvent) {
 	defer func() {
 		if v := recover(); v != nil {
+			if m.cfg.LogMode != 0 {
+				m.events.Log(m.cfg.Logger, m.cfg.LogMode, diam.Event{Layer: diam.LayerObservation, Kind: diam.EventObserverFailed, Reason: diam.ReasonInternalError, Outcome: diam.OutcomeFailure})
+				return
+			}
 			stack := make([]byte, panicStackSize)
 			stack = stack[:runtime.Stack(stack, false)]
 			m.logger().LogAttrs(context.Background(), slog.LevelError, "peer: panic in OnPeerEvent",
@@ -1134,6 +1183,9 @@ const panicStackSize = 64 << 10
 
 // logger returns Config.Logger, or slog.Default when it is nil.
 func (m *Manager) logger() *slog.Logger {
+	if m.cfg.LogMode != 0 {
+		return m.events.Logger(m.cfg.Logger, m.cfg.LogMode)
+	}
 	if m.cfg.Logger != nil {
 		return m.cfg.Logger
 	}
@@ -1157,6 +1209,10 @@ func (m *Manager) queueEvent(e PeerEvent) bool {
 }
 
 func (m *Manager) logDroppedEvent(e PeerEvent) {
+	if m.cfg.LogMode != 0 {
+		m.events.Log(m.cfg.Logger, m.cfg.LogMode, diam.Event{Layer: diam.LayerObservation, Kind: diam.EventObserverDropped, Reason: diam.ReasonQueueFull, Outcome: diam.OutcomeDropped})
+		return
+	}
 	m.logger().LogAttrs(context.Background(), slog.LevelWarn, "peer: event queue full; event dropped",
 		slog.String("peer_host", string(e.Peer.Host)), slog.Any("error", e.Reason))
 }

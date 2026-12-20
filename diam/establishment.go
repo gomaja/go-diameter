@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 	"github.com/gomaja/go-sctp"
@@ -78,9 +79,9 @@ func (e Endpoint) dial(ctx context.Context) (net.Conn, error) {
 // DialEndpoint uses ctx through authorization, then transfers ownership to Conn.
 func (srv *Server) DialEndpoint(ctx context.Context, ep Endpoint) (Conn, error) {
 	if err := ep.validateRole(RoleClient); err != nil {
-		return nil, err
+		return srv.rejectDial(ep.kind, err)
 	}
-	return srv.open(ctx, nil, ep.dial, &ep, RoleClient)
+	return srv.open(ctx, nil, ep.dial, &ep, RoleClient, ep.kind)
 }
 
 // ListenAndServeEndpoint owns the listener. Host or RemoteAddrs specifies
@@ -143,7 +144,7 @@ func (srv *Server) ServeEndpoint(ctx context.Context, l net.Listener, ep Endpoin
 // AdoptConn takes exclusive ownership, closing the transport on failure.
 // Malformed chains remain caller-owned because Close may itself recurse.
 func (srv *Server) AdoptConn(ctx context.Context, raw net.Conn, ep Endpoint, role Role) (Conn, error) {
-	return srv.open(ctx, raw, nil, &ep, role)
+	return srv.open(ctx, raw, nil, &ep, role, ep.kind)
 }
 
 func (srv *Server) adoptConn(raw net.Conn) (*conn, error) {
@@ -280,12 +281,34 @@ type tlsSetup struct {
 
 // establish is shared by synchronous adoption and the tracked accept loop.
 // Publish evidence before allowing Diameter callbacks or reads.
-func (c *conn) establish(ctx context.Context) (string, error) {
+func (c *conn) establish(ctx context.Context) (stageName string, resultErr error) {
 	p := c.owner
 	tc, ok := c.rwc.(*tls.Conn)
 	if !ok || p.security.Load() != nil {
 		return "", ctx.Err()
 	}
+	started := time.Now()
+	completed := false
+	c.server.counters.handshakes.Add(1)
+	c.emit(Event{Kind: EventHandshakeStarted, Layer: LayerSecurity})
+	defer func() {
+		c.server.counters.handshakes.Add(-1)
+		e := Event{Kind: EventHandshakeCompleted, Layer: LayerSecurity, Outcome: OutcomeSuccess, Duration: time.Since(started)}
+		if resultErr != nil || !completed {
+			c.server.counters.failed.Add(1)
+			e.Kind = EventHandshakeFailed
+			e.Outcome = OutcomeFailure
+			if resultErr != nil {
+				e.Reason = ClassifyReason(resultErr)
+			} else {
+				e.Reason = ReasonInternalError
+			}
+			if stageName == "authorization" {
+				c.emit(Event{Kind: EventAuthenticationRejected, Layer: LayerSecurity, Reason: e.Reason, Outcome: OutcomeRejected})
+			}
+		}
+		c.emit(e)
+	}()
 	if c.tlsState.Load() == nil {
 		defer close(c.handshakeDone)
 		if stage, err := c.handshakeTLS(ctx, tc); err != nil {
@@ -310,5 +333,6 @@ func (c *conn) establish(ctx context.Context) (string, error) {
 	}
 	p.security.Store(&state)
 	c.tlsState.Store(&cs)
+	completed = true
 	return "", nil
 }

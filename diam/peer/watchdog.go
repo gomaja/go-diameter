@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"time"
 
+	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
 )
 
@@ -41,6 +42,7 @@ func (a *actor) watchdogInterval() time.Duration {
 }
 
 func (a *actor) stopReconnect() {
+	a.nextReconnect.Store(0)
 	a.tcToken++
 	if a.tcTimer != nil {
 		a.tcTimer.Stop()
@@ -73,6 +75,9 @@ func (a *actor) scheduleReconnect() {
 	}
 	a.stopReconnect()
 	d := a.reconnectInterval()
+	a.nextReconnect.Store(a.m.now().Add(d).UnixNano())
+	a.m.reconnects.Add(1)
+	a.m.emit(diam.Event{Kind: diam.EventPeerReconnectScheduled, Layer: diam.LayerPeer, Duration: d, Generation: a.nextGen})
 	if a.failures < 32 {
 		a.failures++
 	}
@@ -80,6 +85,7 @@ func (a *actor) scheduleReconnect() {
 	a.tcTimer = a.m.cfg.Clock.AfterFunc(d, func() { a.post(event{kind: reconnectTimeout, token: token}) })
 }
 func (a *actor) reconnectTick() {
+	a.nextReconnect.Store(0)
 	// RFC 3539 Appendix A INITIAL/DOWN Timer expires: AttemptOpen. RFC 6733 §12
 	// supplies Tc as the retry timer while there is no live connection.
 	if a.retiring.Load() || !a.leaseLive() || a.state != Closed || a.m.isClosing() || a.ownStop || a.suppressReconnect || len(a.cfg.Endpoints) == 0 || !a.m.hasStarted() {
@@ -89,6 +95,7 @@ func (a *actor) reconnectTick() {
 		a.scheduleReconnect()
 		return
 	}
+	a.reconnectAttempts.Add(1)
 	a.startDial()
 }
 func (a *actor) publishWatchdog(next WatchdogState, reason error) {

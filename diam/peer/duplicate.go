@@ -104,6 +104,8 @@ type duplicateEntry struct {
 }
 
 type duplicateSuppressor struct {
+	owner          *Manager
+	totals         DuplicateStats
 	cfg            DuplicateSuppressionConfig
 	mu             sync.Mutex
 	entries        map[duplicateKey]*duplicateEntry
@@ -276,6 +278,7 @@ func (d *duplicateSuppressor) serve(s *session, handler diam.Handler, req *diam.
 		e = nil
 	}
 	if e == nil {
+		d.count(diam.EventDuplicateMiss)
 		if len(d.entries) >= d.cfg.MaxEntries {
 			d.mu.Unlock()
 			s.rejectOverloadedRequest(req)
@@ -299,9 +302,11 @@ func (d *duplicateSuppressor) serve(s *session, handler diam.Handler, req *diam.
 		s.rejectDuplicate(req, diam.UnableToComply, nil)
 		return
 	}
+	d.count(diam.EventDuplicateHit)
 	wait := e.state == duplicateInFlight
 	if wait {
 		if d.waiters >= d.cfg.MaxWaiters {
+			d.count(diam.EventDuplicateWaiterRejected)
 			d.mu.Unlock()
 			s.rejectOverloadedRequest(req)
 			return
@@ -322,7 +327,15 @@ func (d *duplicateSuppressor) serve(s *session, handler diam.Handler, req *diam.
 			return
 		}
 	}
-	if err := d.replay(s, a, gen, req, e); err != nil {
+	err = d.replay(s, a, gen, req, e)
+	d.mu.Lock()
+	if err != nil {
+		d.count(diam.EventDuplicateReplayFailed)
+	} else {
+		d.totals.Replays++
+	}
+	d.mu.Unlock()
+	if err != nil {
 		s.m.logFailure(s, req, "", slog.LevelDebug, "peer: duplicate request replay failed", err)
 	}
 }
@@ -483,6 +496,7 @@ func (d *duplicateSuppressor) expire(now time.Time) {
 }
 
 func (d *duplicateSuppressor) remove(e *duplicateEntry) {
+	d.count(diam.EventDuplicateEvicted)
 	delete(d.entries, e.key)
 	d.discard(e)
 	if d.sweep == e {
@@ -517,6 +531,7 @@ func (d *duplicateSuppressor) reserve(n int, source *duplicateEntry) bool {
 	for cur := d.answers.Front(); n > d.cfg.MaxBytes-d.bytes && cur != nil; {
 		next := cur.Next()
 		if entry := cur.Value.(*duplicateEntry); entry != source {
+			d.count(diam.EventDuplicateEvicted)
 			d.discard(entry)
 		}
 		cur = next

@@ -1,0 +1,239 @@
+package peer
+
+import (
+	"errors"
+	"time"
+
+	"github.com/gomaja/go-diameter/diam"
+	"github.com/gomaja/go-diameter/diam/internal/observe"
+	"github.com/gomaja/go-diameter/diam/internal/protocol"
+)
+
+// DuplicateStats reports cache occupancy, completed replays, and cumulative decisions.
+type DuplicateStats struct {
+	Entries, InFlight, RetainedBytes, Waiters                          int
+	Hits, Misses, Evictions, WaiterRejections, Replays, ReplayFailures uint64
+}
+
+// ManagerStats combines peer and session gauges with cumulative operation counts.
+type ManagerStats struct {
+	TotalPeers, EligiblePeers, OpenPeers, ConnectingPeers, ClosedPeers, ClosingPeers int
+	ActiveSessions, PendingRequests                                                  int
+	Failovers, ReconnectsScheduled, ObserverDrops, ObserverFailures                  uint64
+	Duplicates                                                                       DuplicateStats
+}
+
+// Stats samples each accounting domain separately. A request retransmitted
+// on multiple sessions counts once.
+func (m *Manager) Stats() ManagerStats {
+	v := ManagerStats{Failovers: m.failovers.Load(), ReconnectsScheduled: m.reconnects.Load(), ObserverDrops: m.observer.Drops.Load(), ObserverFailures: m.observer.Failures.Load()}
+	m.mu.RLock()
+	v.TotalPeers = len(m.peers)
+	v.ActiveSessions = len(m.sessions)
+	for _, a := range m.peers {
+		p := a.publishedSnapshot()
+		if p.Eligible {
+			v.EligiblePeers++
+		}
+		switch p.State {
+		case Closed:
+			v.ClosedPeers++
+		case IOpen, ROpen:
+			v.OpenPeers++
+		case Closing:
+			v.ClosingPeers++
+		default:
+			v.ConnectingPeers++
+		}
+	}
+	m.mu.RUnlock()
+	m.pendingMu.Lock()
+	seen := make(map[*pendingRequest]struct{})
+	for _, requests := range m.pending {
+		for _, p := range requests {
+			if p != nil && !p.done {
+				seen[p] = struct{}{}
+			}
+		}
+	}
+	v.PendingRequests = len(seen)
+	m.pendingMu.Unlock()
+	if d := m.duplicates; d != nil {
+		d.mu.Lock()
+		v.Duplicates = d.totals
+		v.Duplicates.Entries = len(d.entries)
+		v.Duplicates.RetainedBytes = d.bytes
+		v.Duplicates.Waiters = d.waiters
+		for _, e := range d.entries {
+			if e.state == duplicateInFlight {
+				v.Duplicates.InFlight++
+			}
+		}
+		d.mu.Unlock()
+	}
+	return v
+}
+
+func (m *Manager) transportObserver() diam.Observer {
+	if m.cfg.Observer == nil {
+		return nil
+	}
+	return observe.Sink[diam.Event](m.enqueueObservation)
+}
+func (m *Manager) enqueueObservation(e diam.Event) {
+	m.observer.Emit(m.cfg.Observer, e, func(n uint64) diam.Event {
+		return diam.Event{Kind: diam.EventObserverDropped, Layer: diam.LayerObservation, Outcome: diam.OutcomeDropped, Reason: diam.ReasonQueueFull, Current: int64(n)}
+	})
+}
+func (m *Manager) emit(e diam.Event) {
+	if m.cfg.Observer != nil {
+		m.enqueueObservation(e)
+	}
+	if m.cfg.LogMode != 0 {
+		m.events.Log(m.cfg.Logger, m.cfg.LogMode, e)
+	}
+}
+
+func peerReason(err error) diam.Reason {
+	switch {
+	case errors.Is(err, ErrInvalidRequest):
+		return diam.ReasonProtocolRejected
+	case errors.Is(err, ErrPendingFull):
+		return diam.ReasonCapacity
+	case errors.Is(err, ErrDraining):
+		return diam.ReasonLocalShutdown
+	case errors.Is(err, ErrLeaseExpired), errors.Is(err, ErrRequestTimeout):
+		return diam.ReasonTimeout
+	case errors.Is(err, ErrDiscoveryAdmission):
+		return diam.ReasonProtocolRejected
+	}
+	return diam.ClassifyReason(err)
+}
+
+func (a *actor) transitions(prev, p PeerSnapshot, err error) {
+	if a.m.cfg.Observer == nil && a.m.cfg.LogMode == 0 {
+		return
+	}
+	e := diam.Event{Layer: diam.LayerPeer, Generation: p.Generation, Transport: p.Transport, Security: p.SecuritySummary, ConnectionID: p.ConnectionID, Reason: peerReason(err)}
+	if prev.State != p.State {
+		e.Kind = diam.EventPeerStateChanged
+		a.m.emit(e)
+	}
+	if prev.Eligible != p.Eligible {
+		e.Kind = diam.EventPeerIneligible
+		if p.Eligible {
+			e.Kind = diam.EventPeerEligible
+			e.Outcome = diam.OutcomeSuccess
+			e.Reason = diam.ReasonNone
+		}
+		a.m.emit(e)
+	}
+	if prev.Watchdog != p.Watchdog {
+		e.Layer = diam.LayerWatchdog
+		switch {
+		case p.Watchdog == WatchdogSuspect:
+			e.Kind = diam.EventWatchdogSuspect
+			e.Outcome = diam.OutcomeFailure
+			e.Reason = diam.ReasonTimeout
+		case p.Watchdog == WatchdogOkay && (prev.Watchdog == WatchdogSuspect || prev.Watchdog == WatchdogReopen):
+			e.Kind = diam.EventWatchdogRecovered
+			e.Outcome = diam.OutcomeSuccess
+			e.Reason = diam.ReasonNone
+		default:
+			return
+		}
+		a.m.emit(e)
+	}
+}
+
+func (s *session) observe(k diam.EventKind, l diam.Layer, o diam.Outcome, r diam.Reason) {
+	if s.m.cfg.Observer == nil && s.m.cfg.LogMode == 0 {
+		return
+	}
+	dir := diam.DirectionOutbound
+	if s.inbound {
+		dir = diam.DirectionInbound
+	}
+	e := diam.Event{Kind: k, Layer: l, Outcome: o, Reason: r, ConnectionID: diam.ConnectionID(s.c), Direction: dir, Security: s.security.Summary()}
+	if c, ok := diam.ConnAs[diam.TransportConn](s.c); ok {
+		e.Transport = c.Transport()
+	}
+	_, e.Generation = s.binding()
+	s.m.emit(e)
+}
+func (s *session) observation(n protocol.Notification) {
+	if s.m.cfg.Observer == nil && s.m.cfg.LogMode == 0 {
+		return
+	}
+	if k, r := s.exchange.Result(n); k != diam.EventUnknown {
+		outcome := diam.OutcomeSuccess
+		if k == diam.EventCapabilitiesFailed {
+			outcome = diam.OutcomeFailure
+		}
+		s.observe(k, diam.LayerProtocol, outcome, r)
+	}
+	switch {
+	case n.Protocol == diam.ProtocolWatchdogTimeout:
+		s.observe(diam.EventWatchdogTimedOut, diam.LayerWatchdog, diam.OutcomeFailure, diam.ReasonTimeout)
+	case n.Kind == protocol.WatchdogNotice && n.Diagnostic == "answer":
+		s.observe(diam.EventWatchdogAnswerReceived, diam.LayerWatchdog, diam.OutcomeSuccess, diam.ReasonNone)
+	}
+}
+
+func (a *actor) diagnostics(p *PeerSnapshot) {
+	p.ReconnectAttempts = a.reconnectAttempts.Load()
+	if t := a.nextReconnect.Load(); t != 0 {
+		p.NextReconnectAt = time.Unix(0, t)
+	}
+	s := a.activeSession.Load()
+	if s == nil {
+		return
+	}
+	_, gen := s.binding()
+	if gen != p.Generation {
+		return
+	}
+	v := diam.Snapshot(s.c)
+	p.LocalAddrs, p.RemoteAddrs, p.Streams = v.Local, v.Remote, v.Streams
+	p.WriteQueueDepth, p.IngressQueueDepth = len(s.writes), len(s.ingress)
+	s.m.pendingMu.Lock()
+	p.PendingRequests = len(s.m.pending[s])
+	s.m.pendingMu.Unlock()
+	s.execMu.Lock()
+	e := s.appExec
+	s.execMu.Unlock()
+	if e != nil {
+		e.mu.Lock()
+		p.ActiveHandlers, p.QueuedHandlers = e.running, e.count
+		e.mu.Unlock()
+	}
+}
+
+func (d *duplicateSuppressor) count(k diam.EventKind) {
+	e := diam.Event{Kind: k, Layer: diam.LayerDuplicate}
+	switch k {
+	case diam.EventDuplicateHit:
+		d.totals.Hits++
+	case diam.EventDuplicateMiss:
+		d.totals.Misses++
+	case diam.EventDuplicateEvicted:
+		d.totals.Evictions++
+	case diam.EventDuplicateWaiterRejected:
+		d.totals.WaiterRejections++
+		e.Outcome = diam.OutcomeRejected
+		e.Reason = diam.ReasonCapacity
+	case diam.EventDuplicateReplayFailed:
+		d.totals.ReplayFailures++
+		e.Outcome = diam.OutcomeFailure
+		e.Reason = diam.ReasonProtocolRejected
+	}
+	if d.owner != nil && d.owner.cfg.Observer != nil {
+		d.owner.enqueueObservation(e)
+	}
+}
+
+func (s *session) observeQueue(result *error) {
+	if errors.Is(*result, ErrQueueFull) {
+		s.observe(diam.EventQueueFull, diam.LayerAdmission, diam.OutcomeRejected, diam.ReasonQueueFull)
+	}
+}

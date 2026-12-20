@@ -116,6 +116,9 @@ func (s *acceptedHandshake) run(batch acceptedBatch) {
 			recorded = true
 		}
 		if e.Kind == protocol.Notify {
+			if k, r := s.exchange.Result(e.Notification); k != diam.EventUnknown {
+				diam.ObserveCapabilities(s.conn, k, r)
+			}
 			switch e.Notification.Protocol {
 			case diam.ProtocolInvalidDWA, diam.ProtocolRejectedDWA:
 				observer.call(func() { s.emit(WatchdogInvalidAnswer) })

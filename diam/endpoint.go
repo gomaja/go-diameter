@@ -22,6 +22,7 @@ import (
 var (
 	ErrInvalidEndpoint     = errors.New("diam: invalid endpoint")
 	ErrDTLSSCTPUnsupported = errors.New("diam: DTLS over SCTP is not available")
+	ErrCertificateMissing  = errors.New("diam: missing certificate")
 	ErrMutualAuthRequired  = errors.New("diam: mutual X.509 authentication required")
 	ErrUnauthorizedPeer    = errors.New("diam: unauthorized peer")
 )
