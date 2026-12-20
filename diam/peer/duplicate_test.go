@@ -149,24 +149,28 @@ func TestDuplicateIssue192(t *testing.T) {
 		{"independent", 0, 0, 123, "other.example.test", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := &DuplicateSuppressionConfig{}
-			if tc.name == "disabled" {
-				cfg = nil
-			}
-			var calls atomic.Int32
-			m := duplicateManager(t, cfg, duplicateCounter(t, &calls))
-			c := duplicatePipe(t, m, duplicateClient)
-			first := duplicateRequest(1, tc.end, duplicateClient)
-			first.Header.CommandFlags |= tc.first
-			write(t, c, first)
-			checkDuplicateAnswer(t, read(t, c), 1, tc.end, diam.Success)
-			second := duplicateRequest(2, tc.end, tc.host)
-			second.Header.CommandFlags |= tc.second
-			write(t, c, second)
-			checkDuplicateAnswer(t, read(t, c), 2, tc.end, diam.Success)
-			if calls.Load() != tc.want {
-				t.Fatalf("handler calls = %d, want %d", calls.Load(), tc.want)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				cfg := &DuplicateSuppressionConfig{}
+				if tc.name == "disabled" {
+					cfg = nil
+				}
+				var calls atomic.Int32
+				m := duplicateManager(t, cfg, duplicateCounter(t, &calls))
+				c := duplicatePipe(t, m, duplicateClient)
+				first := duplicateRequest(1, tc.end, duplicateClient)
+				first.Header.CommandFlags |= tc.first
+				write(t, c, first)
+				checkDuplicateAnswer(t, read(t, c), 1, tc.end, diam.Success)
+				synctest.Wait()
+				second := duplicateRequest(2, tc.end, tc.host)
+				second.Header.CommandFlags |= tc.second
+				write(t, c, second)
+				checkDuplicateAnswer(t, read(t, c), 2, tc.end, diam.Success)
+				synctest.Wait()
+				if calls.Load() != tc.want {
+					t.Fatalf("handler calls = %d, want %d", calls.Load(), tc.want)
+				}
+			})
 		})
 	}
 }

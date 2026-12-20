@@ -323,7 +323,7 @@ type Manager struct {
 }
 
 func New(cfg Config) (*Manager, error) {
-	if cfg.LogMode == 0 && cfg.Observer != nil {
+	if cfg.LogMode == 0 && (cfg.Observer != nil || cfg.Runtime != nil && cfg.Runtime.Observer != nil) {
 		cfg.LogMode = diam.SafeStructuredLog
 	}
 	if cfg.Runtime != nil && cfg.Runtime.ResourceController() == nil {

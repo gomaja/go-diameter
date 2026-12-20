@@ -91,7 +91,6 @@ func (w *response) MaxMessageSize() int { return messageLimit(w.conn.rwc) }
 // CheckMessageSize rejects impossible writes before reserving resources.
 func CheckMessageSize(w io.Writer, size int) error {
 	if limit := messageLimit(w); limit > 0 && size > limit {
-		observeWriteRejection(w, ErrMessageTooLarge, 0, size)
 		return &WriteError{Stage: WriteGate, Delivery: NotSent, Err: &MessageSizeError{Transport: kindOf(w), Size: size, Maximum: limit}}
 	}
 	return nil

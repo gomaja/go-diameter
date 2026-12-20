@@ -379,6 +379,8 @@ func ClassifyReason(err error) Reason {
 		return ReasonQueueFull
 	case errors.Is(err, ErrLimitReached):
 		return ReasonCapacity
+	case errors.Is(err, errDecodeComplexity):
+		return ReasonInvalidFrame
 	case errors.Is(err, ErrMessageTooLarge), errors.Is(err, ErrDecodeLimit), errors.Is(err, io.ErrShortBuffer):
 		return ReasonMessageTooLarge
 	case errors.Is(err, ErrInvalidStream):

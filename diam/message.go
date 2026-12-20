@@ -44,6 +44,8 @@ type DecodeLimits struct {
 // ErrDecodeLimit reports that an incoming message exceeded a configured DecodeLimits bound.
 var ErrDecodeLimit = errors.New("diam: decode limit exceeded")
 
+var errDecodeComplexity = errors.New("diam: decode complexity limit exceeded")
+
 type decodeBudget struct {
 	maxAVPs         int
 	count           int
@@ -56,7 +58,7 @@ func (b *decodeBudget) consumeAVP() error {
 	}
 	b.count++
 	if b.count > b.maxAVPs {
-		return fmt.Errorf("%w: AVP count exceeds limit %d", ErrDecodeLimit, b.maxAVPs)
+		return fmt.Errorf("%w: %w: AVP count exceeds limit %d", ErrDecodeLimit, errDecodeComplexity, b.maxAVPs)
 	}
 	return nil
 }
@@ -819,6 +821,11 @@ func (m *Message) writeWithOptions(ctx context.Context, writer io.Writer, stream
 		return 0, err
 	}
 	if err := CheckMessageSize(writer, l); err != nil {
+		obsStream := stream
+		if obsStream == InvalidStreamID {
+			obsStream = 0
+		}
+		observeWriteRejection(writer, err, obsStream, l)
 		return 0, err
 	}
 	if stream != InvalidStreamID && stream != 0 {

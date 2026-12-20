@@ -1195,6 +1195,11 @@ func (w *response) writeContext(ctx context.Context, b []byte, stream uint, expl
 // applies consistently regardless of outbound queue residence time.
 func (w *response) writeContextWithTimeoutDeadline(ctx context.Context, b []byte, stream uint, explicitStream bool, managerDeadline time.Time) (int, error) {
 	if err := CheckMessageSize(w, len(b)); err != nil {
+		obsStream := stream
+		if !explicitStream || obsStream == InvalidStreamID {
+			obsStream = 0
+		}
+		observeWriteRejection(w, err, obsStream, len(b))
 		return 0, err
 	}
 	if ctx == nil {

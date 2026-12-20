@@ -280,3 +280,104 @@ func TestObserverDialHandshakeFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestObserverCheckMessageSizePure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var events int
+		s := &Server{Observer: ObserverFunc(func(e Event) {
+			if e.Kind == EventMessageRejected {
+				events++
+			}
+		})}
+		raw := newSynthetic(t)
+		w := s.newConn(raw).writer
+		if err := CheckMessageSize(w, raw.maximum+1); !errors.Is(err, ErrMessageTooLarge) {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if v := s.Stats(); v.OversizeRejections != 0 {
+			t.Fatalf("CheckMessageSize mutated OversizeRejections: %+v", v)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if events != 0 {
+			t.Fatalf("CheckMessageSize emitted %d rejection events", events)
+		}
+	})
+}
+
+func TestObserverDecodeComplexityNotOversize(t *testing.T) {
+	b := &decodeBudget{maxAVPs: 1}
+	if err := b.consumeAVP(); err != nil {
+		t.Fatal(err)
+	}
+	err := b.consumeAVP()
+	if !errors.Is(err, ErrDecodeLimit) {
+		t.Fatalf("err = %v, want ErrDecodeLimit", err)
+	}
+	if got := ClassifyReason(err); got != ReasonInvalidFrame {
+		t.Fatalf("ClassifyReason(MaxAVPs) = %s, want %s", got, ReasonInvalidFrame)
+	}
+	s := new(Server)
+	a, peer := net.Pipe()
+	defer func() { _ = a.Close(); _ = peer.Close() }()
+	c := s.newConn(a)
+	c.frameFailure(err, DirectionInbound, MessageInfo{}, 64)
+	if v := s.Stats(); v.OversizeRejections != 0 {
+		t.Fatalf("complexity error incremented OversizeRejections: %+v", v)
+	}
+}
+
+func TestObserverAuthorizePanicReportsFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var got []EventKind
+		s := &Server{Observer: ObserverFunc(func(e Event) { got = append(got, e.Kind) })}
+		x := endpointIdentity(t)
+		clientEp, err := NewTLS(Address{Host: "127.0.0.1"}, x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x.AuthorizePeer = func(context.Context, SecurityState) error {
+			panic("authorizer bug")
+		}
+		serverEp, err := NewTLS(Address{Host: "127.0.0.1"}, x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b := net.Pipe()
+		defer func() { _ = a.Close(); _ = b.Close() }()
+		clientEv := &tlsEvidence{}
+		serverEv := &tlsEvidence{}
+		doneClient := make(chan struct{})
+		go func() {
+			defer close(doneClient)
+			cc := clientEp.wrapTLS(b, RoleClient, clientEv)
+			_ = cc.HandshakeContext(t.Context())
+		}()
+		tc := serverEp.wrapTLS(a, RoleServer, serverEv)
+		c := s.newConn(tc)
+		c.owner.pendingTLS = &tlsSetup{policy: &serverEp, role: RoleServer, evidence: serverEv}
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _ = c.establish(t.Context())
+		}()
+		if recovered != "authorizer bug" {
+			t.Fatalf("recovered = %v, want authorizer bug", recovered)
+		}
+		_ = a.Close()
+		<-doneClient
+		synctest.Wait()
+		if !slices.Equal(got, []EventKind{EventHandshakeStarted, EventHandshakeFailed}) {
+			t.Fatalf("events = %v, want [handshake_started handshake_failed]", got)
+		}
+		if stats := s.Stats(); stats.Handshakes != 0 || stats.HandshakeFailures != 1 {
+			t.Fatalf("stats = %+v, want Handshakes=0 HandshakeFailures=1", stats)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

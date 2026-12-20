@@ -96,3 +96,23 @@ func TestManagerObserverCapabilitiesAndEligibility(t *testing.T) {
 		}
 	})
 }
+
+func TestManagerRuntimeObserverEnablesSafeLogging(t *testing.T) {
+	rt, err := diam.NewRuntime(diam.ServerLimits{}, diam.Timeouts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	rt.Observer = diam.ObserverFunc(func(diam.Event) {})
+	m, err := New(Config{
+		Settings: testSettings("server.example.test"),
+		Runtime:  rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeManager(t, m, nil) })
+	if m.cfg.LogMode != diam.SafeStructuredLog {
+		t.Fatalf("LogMode = %v, want SafeStructuredLog", m.cfg.LogMode)
+	}
+}

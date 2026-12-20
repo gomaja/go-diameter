@@ -288,16 +288,21 @@ func (c *conn) establish(ctx context.Context) (stageName string, resultErr error
 		return "", ctx.Err()
 	}
 	started := time.Now()
+	completed := false
 	c.server.counters.handshakes.Add(1)
 	c.emit(Event{Kind: EventHandshakeStarted, Layer: LayerSecurity})
 	defer func() {
 		c.server.counters.handshakes.Add(-1)
 		e := Event{Kind: EventHandshakeCompleted, Layer: LayerSecurity, Outcome: OutcomeSuccess, Duration: time.Since(started)}
-		if resultErr != nil {
+		if resultErr != nil || !completed {
 			c.server.counters.failed.Add(1)
 			e.Kind = EventHandshakeFailed
 			e.Outcome = OutcomeFailure
-			e.Reason = ClassifyReason(resultErr)
+			if resultErr != nil {
+				e.Reason = ClassifyReason(resultErr)
+			} else {
+				e.Reason = ReasonInternalError
+			}
 			if stageName == "authorization" {
 				c.emit(Event{Kind: EventAuthenticationRejected, Layer: LayerSecurity, Reason: e.Reason, Outcome: OutcomeRejected})
 			}
@@ -328,5 +333,6 @@ func (c *conn) establish(ctx context.Context) (stageName string, resultErr error
 	}
 	p.security.Store(&state)
 	c.tlsState.Store(&cs)
+	completed = true
 	return "", nil
 }

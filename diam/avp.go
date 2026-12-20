@@ -267,7 +267,7 @@ func (a *AVP) decodeFromBytes(data []byte, application uint32, dictionary *dict.
 		if depth >= maxDepth {
 			a.Data = fallbackData(payload[:bodyLen], depth)
 			if budget != nil && budget.maxGroupedDepth > 0 && depth >= budget.maxGroupedDepth {
-				return fmt.Errorf("%w: grouped AVP nesting exceeds limit %d", ErrDecodeLimit, budget.maxGroupedDepth)
+				return fmt.Errorf("%w: %w: grouped AVP nesting exceeds limit %d", ErrDecodeLimit, errDecodeComplexity, budget.maxGroupedDepth)
 			}
 			return newAVPDecodeError(a, dictAVP.Data.Type, fmt.Errorf("%s(%d): %w", dictAVP.Name, dictAVP.Code, errGroupedTooDeep))
 		}
