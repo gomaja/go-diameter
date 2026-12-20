@@ -361,14 +361,17 @@ type tlsSetup struct {
 // Publish evidence before allowing Diameter callbacks or reads.
 func (c *conn) establish(ctx context.Context) (stageName string, resultErr error) {
 	p := c.owner
-	if setup := p.pendingDTLS; setup != nil {
+	setup := p.pendingDTLS
+	var tc *tls.Conn
+	if setup != nil {
 		p.pendingDTLS = nil
 		defer close(c.handshakeDone)
-		return c.establishDTLS(ctx, setup)
-	}
-	tc, ok := c.rwc.(*tls.Conn)
-	if !ok || p.security.Load() != nil {
-		return "", ctx.Err()
+	} else {
+		var ok bool
+		tc, ok = c.rwc.(*tls.Conn)
+		if !ok || p.security.Load() != nil {
+			return "", ctx.Err()
+		}
 	}
 	started := time.Now()
 	completed := false
@@ -392,6 +395,14 @@ func (c *conn) establish(ctx context.Context) (stageName string, resultErr error
 		}
 		c.emit(e)
 	}()
+	if setup != nil {
+		stage, err := c.establishDTLS(ctx, setup)
+		if err != nil {
+			return stage, err
+		}
+		completed = true
+		return "", nil
+	}
 	if c.tlsState.Load() == nil {
 		defer close(c.handshakeDone)
 		if stage, err := c.handshakeTLS(ctx, tc); err != nil {

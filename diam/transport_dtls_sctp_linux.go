@@ -4,7 +4,9 @@ package diam
 
 import (
 	"context"
+	"errors"
 	"net"
+	"syscall"
 
 	dtlssctp "github.com/gomaja/go-dtls-sctp"
 	"github.com/gomaja/go-sctp"
@@ -25,13 +27,32 @@ type dtlsListener struct {
 	ctx context.Context
 }
 
+// isDTLSAssociationAdmissionError identifies per-association admission errors
+// returned after an accepted socket was aborted. These reject only the offending
+// peer association and must not terminate the listening socket.
+func isDTLSAssociationAdmissionError(err error) bool {
+	return errors.Is(err, dtlssctp.ErrAuthRequired) ||
+		errors.Is(err, dtlssctp.ErrAuthKeyMismatch) ||
+		errors.Is(err, dtlssctp.ErrAuthKeyUnavailable) ||
+		errors.Is(err, dtlssctp.ErrAssociationRestart) ||
+		errors.Is(err, dtlssctp.ErrInvalidStream) ||
+		errors.Is(err, dtlssctp.ErrMessageTooLarge) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ENOTCONN)
+}
+
 func (l *dtlsListener) Accept() (net.Conn, error) {
-	// Handshake only after the server has admitted and tracked the connection.
-	raw, err := l.AcceptContext(l.ctx)
-	if err != nil {
-		return nil, err
+	for {
+		// Handshake only after the server has admitted and tracked the connection.
+		raw, err := l.AcceptContext(l.ctx)
+		if err == nil {
+			return &dtlsSCTPConn{dtlsConn: raw}, nil
+		}
+		if l.ctx.Err() != nil || !isDTLSAssociationAdmissionError(err) {
+			return nil, err
+		}
 	}
-	return &dtlsSCTPConn{dtlsConn: raw}, nil
 }
 
 func (e Endpoint) listenDTLS(ctx context.Context, addr *sctp.Addr) (net.Listener, error) {

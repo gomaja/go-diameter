@@ -148,3 +148,65 @@ func TestDTLSKernel(t *testing.T) {
 		}
 	}
 }
+
+func TestDTLSKernelPlaintextPeerDoesNotKillListener(t *testing.T) {
+	if _, err := os.Stat("/.dockerenv"); err != nil && os.Getenv("DTLSSCTP_KERNEL") != "1" {
+		t.Skip("run in Linux Docker with DTLSSCTP_KERNEL=1")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	x := endpointIdentity(t)
+	opts := SCTPOptions{InitMsg: sctp.InitMsg{OutStreams: 2, MaxInStreams: 2}}
+	addr := Address{RemoteAddrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, Family: IPv4Only}
+	listen, err := NewDTLSSCTP(addr, opts, DTLSSCTPConfig{X509: x, HandshakeTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen.address.Port = 0
+	accepted := make(chan Conn, 2)
+	srv := &Server{OnNewConnection: func(c Conn) { accepted <- c }}
+	done := make(chan error, 1)
+	go func() { done <- srv.ListenAndServeEndpoint(ctx, listen) }()
+	for addr.Port == 0 {
+		srv.mu.Lock()
+		for l := range srv.listeners {
+			addr.Port = l.Addr().(*sctp.Addr).Port
+		}
+		srv.mu.Unlock()
+		select {
+		case err := <-done:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	// Dial a raw SCTP association without SCTP-AUTH against the DTLS listener.
+	plainCfg := &sctp.Config{InitMsg: sctp.InitMsg{OutStreams: 2, MaxInStreams: 2}}
+	if raw, dialErr := plainCfg.Dial(ctx, "sctp4", nil, &sctp.Addr{IPs: addr.RemoteAddrs, Port: addr.Port}); dialErr == nil {
+		_ = raw.Close()
+	}
+	// Listener must stay healthy and accept the next valid DTLS/SCTP client.
+	clientEp, err := NewDTLSSCTP(addr, opts, DTLSSCTPConfig{X509: x, HandshakeTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Server{}
+	c, err := client.DialEndpoint(ctx, clientEp)
+	if err != nil {
+		t.Fatalf("listener failed after plaintext peer attempt: %v", err)
+	}
+	defer c.Close()
+	select {
+	case peer := <-accepted:
+		defer peer.Close()
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrServerClosed) {
+		t.Fatal(err)
+	}
+}

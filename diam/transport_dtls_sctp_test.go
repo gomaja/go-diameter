@@ -489,3 +489,71 @@ func TestDTLSLifetime(t *testing.T) {
 		t.Fatal("expired connection still usable")
 	}
 }
+
+func TestDTLSDeadlinesRejectedAfterClose(t *testing.T) {
+	x := endpointIdentity(t)
+	d, _ := mockDTLSTransport(x)
+	if err := d.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour)
+	if err := d.SetReadDeadline(future); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("SetReadDeadline after Abort = %v, want net.ErrClosed", err)
+	}
+	if err := d.SetWriteDeadline(future); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("SetWriteDeadline after Abort = %v, want net.ErrClosed", err)
+	}
+	if err := d.SetDeadline(future); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("SetDeadline after Abort = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestDTLSObserverEventsAndPPIDClassification(t *testing.T) {
+	x := endpointIdentity(t)
+	d, m := mockDTLSTransport(x)
+	got := make(chan EventKind, 32)
+	srv := &Server{Observer: ObserverFunc(func(e Event) {
+		got <- e.Kind
+	})}
+	ep := testDTLSEndpoint(t, x)
+	c, err := srv.AdoptConn(t.Context(), d, ep, RoleClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := Snapshot(c)
+	if len(snap.Local) == 0 || len(snap.Remote) == 0 || snap.Transport != DTLSOverSCTP {
+		t.Fatalf("Snapshot missing DTLS addresses: %+v", snap)
+	}
+	close(m.restart)
+	select {
+	case <-c.(*response).DispatchDone():
+	case <-time.After(time.Second):
+		t.Fatal("restart did not finish connection")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := srv.Stats(); stats.AssociationRestarts != 1 {
+		t.Fatalf("AssociationRestarts = %d, want 1", stats.AssociationRestarts)
+	}
+	seen := make(map[EventKind]bool)
+	deadline := time.After(time.Second)
+	for !seen[EventHandshakeStarted] || !seen[EventHandshakeCompleted] || !seen[EventAssociationRestarted] || !seen[EventSecurityGenerationRetired] {
+		select {
+		case k := <-got:
+			seen[k] = true
+		case <-deadline:
+			t.Fatalf("missing DTLS observer events; seen=%v", seen)
+		}
+	}
+	// Invalid PPID classifies cleanly as ReasonInvalidPPID.
+	d2, m2 := mockDTLSTransport(x)
+	m2.records <- dtlssctp.Message{Payload: make([]byte, 20), PPID: DiameterSCTPPPID}
+	_, _, ppidErr := d2.ReadMessage(make([]byte, 64))
+	if !errors.Is(ppidErr, ErrInvalidPPID) || ClassifyReason(ppidErr) != ReasonInvalidPPID {
+		t.Fatalf("ppidErr = %v (reason=%s), want ErrInvalidPPID", ppidErr, ClassifyReason(ppidErr))
+	}
+	if ClassifyReason(ErrDTLSAssociationRestart) != ReasonAssociationRestart || ClassifyReason(dtlssctp.ErrAuthRequired) != ReasonSCTPAuthUnavailable {
+		t.Fatal("DTLS reason classification mismatch")
+	}
+}

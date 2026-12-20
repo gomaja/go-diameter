@@ -201,7 +201,7 @@ func (c *dtlsSCTPConn) ReadMessage(dst []byte) (int, MessageInfo, error) {
 	info := MessageInfo{Stream: m.Stream, PPID: m.PPID, Unordered: m.Unordered}
 	// RFC 6733 §§2.1.1, 11.5. Plaintext and unspecified PPIDs are never DTLS.
 	if m.PPID != DiameterDTLSSCTPPPID {
-		return 0, info, fmt.Errorf("diam: invalid DTLS/SCTP PPID %d", m.PPID)
+		return 0, info, &ppidError{info: info, transport: "DTLS/SCTP"}
 	}
 	if limit := min(len(dst), MaxDTLSSCTPMessageBytes); len(m.Payload) > limit {
 		return 0, info, &MessageSizeError{Transport: DTLSOverSCTP, Size: len(m.Payload), Maximum: limit}
@@ -251,8 +251,8 @@ func (c *dtlsSCTPConn) check(err error) error {
 	return err
 }
 func (c *dtlsSCTPConn) stopTimers() {
-	c.read.set(time.Time{})
-	c.write.set(time.Time{})
+	c.read.close()
+	c.write.close()
 	if timer := c.lifetime.Load(); timer != nil {
 		timer.Stop()
 	}
@@ -279,6 +279,7 @@ func (c *dtlsSCTPConn) CloseContext(ctx context.Context) error {
 type dtlsDeadline struct {
 	mu     sync.Mutex
 	at     time.Time
+	closed bool
 	active map[context.Context]context.CancelCauseFunc
 	timer  *time.Timer
 }
@@ -286,6 +287,11 @@ type dtlsDeadline struct {
 func (d *dtlsDeadline) begin(parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(parent)
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		cancel(net.ErrClosed)
+		return ctx, func() { cancel(nil) }
+	}
 	if d.active == nil {
 		d.active = make(map[context.Context]context.CancelCauseFunc)
 	}
@@ -301,34 +307,60 @@ func (d *dtlsDeadline) begin(parent context.Context) (context.Context, func()) {
 		cancel(nil)
 	}
 }
-func (d *dtlsDeadline) set(t time.Time) {
+func (d *dtlsDeadline) close() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.closed = true
+	d.at = time.Time{}
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	for _, cancel := range d.active {
+		cancel(net.ErrClosed)
+	}
+}
+func (d *dtlsDeadline) set(t time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return net.ErrClosed
+	}
 	d.at = t
 	if d.timer != nil {
 		d.timer.Stop()
+		d.timer = nil
 	}
 	if !t.IsZero() {
 		d.timer = time.AfterFunc(time.Until(t), func() {
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if d.at.Equal(t) {
+			if !d.closed && d.at.Equal(t) {
 				for _, cancel := range d.active {
 					cancel(os.ErrDeadlineExceeded)
 				}
 			}
 		})
 	}
+	return nil
 }
 func deadlineError(ctx context.Context, err error) error {
-	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), os.ErrDeadlineExceeded) {
-		return os.ErrDeadlineExceeded
+	if errors.Is(err, context.Canceled) {
+		cause := context.Cause(ctx)
+		if errors.Is(cause, os.ErrDeadlineExceeded) {
+			return os.ErrDeadlineExceeded
+		}
+		if errors.Is(cause, net.ErrClosed) {
+			return net.ErrClosed
+		}
 	}
 	return err
 }
-func (c *dtlsSCTPConn) SetDeadline(t time.Time) error      { c.read.set(t); c.write.set(t); return nil }
-func (c *dtlsSCTPConn) SetReadDeadline(t time.Time) error  { c.read.set(t); return nil }
-func (c *dtlsSCTPConn) SetWriteDeadline(t time.Time) error { c.write.set(t); return nil }
+func (c *dtlsSCTPConn) SetDeadline(t time.Time) error {
+	return errors.Join(c.read.set(t), c.write.set(t))
+}
+func (c *dtlsSCTPConn) SetReadDeadline(t time.Time) error  { return c.read.set(t) }
+func (c *dtlsSCTPConn) SetWriteDeadline(t time.Time) error { return c.write.set(t) }
 
 type dtlsSetup struct {
 	ep       Endpoint
@@ -443,11 +475,18 @@ func (p *physicalConn) restartDTLS() {
 		p.mu.Lock()
 		c := p.current
 		c.retirement.Store(uint32(DTLSAssociationRestart))
-		p.security.Store(nil)
+		prev := p.security.Swap(nil)
 		c.fenceWrites()
 		c.closed.Store(true)
 		p.closed = true
 		p.mu.Unlock()
+		c.server.counters.restarts.Add(1)
+		var sec SecuritySummary
+		if prev != nil {
+			sec = prev.Summary()
+		}
+		c.emit(Event{Kind: EventAssociationRestarted, Layer: LayerDTLS, Security: sec, Outcome: OutcomeFailure, Reason: ReasonAssociationRestart})
+		c.emit(Event{Kind: EventSecurityGenerationRetired, Layer: LayerDTLS, Security: sec, Outcome: OutcomeFailure, Reason: ReasonAssociationRestart})
 		_ = p.abort()
 	})
 }
