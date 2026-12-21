@@ -277,6 +277,16 @@ func (s *acceptedHandshake) snapshot() protocol.Snapshot {
 }
 
 func (s *acceptedHandshake) prepare(in protocol.Input) acceptedBatch {
+	// DispatchDone can race the retirement callback. Both must terminate
+	// this generation with the same cause, even while waiting for CEA.
+	if in.Kind == protocol.TransportLost {
+		if l, ok := diam.ConnAs[diam.ConnLifecycle](s.conn); ok && l.RetirementReason() == diam.DTLSAssociationRestart {
+			in.Kind, in.Reason = protocol.Retire, diam.DTLSAssociationRestart
+		}
+	}
+	if in.Kind == protocol.Retire && in.Reason == diam.DTLSAssociationRestart {
+		in.Err = diam.ErrDTLSAssociationRestart
+	}
 	if (in.Kind == protocol.Receive || in.Kind == protocol.Continue) && len(s.sm.baseCaps.HostIPAddresses) == 0 && s.phase() == protocol.PreCER {
 		in.RefreshLocalAddresses = true
 		in.LocalAddresses, in.Err = getLocalAddresses(s.conn)

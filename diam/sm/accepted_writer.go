@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
+	"github.com/gomaja/go-diameter/diam/avp"
+	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
@@ -87,8 +89,15 @@ func (s *acceptedHandshake) send(e protocol.Effect, source protocol.Input, obser
 		s.record(source, e.Notification)
 	}
 	if m.Header.CommandFlags&diam.RequestFlag == 0 {
-		if m.Header.CommandCode == diam.CapabilitiesExchange && s.sm.cfg.OnCEA != nil {
-			s.sm.cfg.OnCEA(s.conn, m)
+		if m.Header.CommandCode == diam.CapabilitiesExchange {
+			// RFC 6733 §§5.3.2, 6.10. Advertise the established association only.
+			security := base.ConnectionSecurity(s.conn)
+			if security.Kind == diam.SecurityDTLS && security.SupportsInbandSecurityID(1) && protocolAnswerCode(m) == diam.Success {
+				m.AddAVP(diam.NewAVP(avp.InbandSecurityID, avp.Mbit, 0, datatype.Unsigned32(1)))
+			}
+			if s.sm.cfg.OnCEA != nil {
+				s.sm.cfg.OnCEA(s.conn, m)
+			}
 		}
 		if e.AnswerHook && m.Header.CommandCode == diam.DeviceWatchdog && s.sm.cfg.OnDWA != nil {
 			s.sm.cfg.OnDWA(s.conn, m)

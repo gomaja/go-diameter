@@ -40,6 +40,10 @@ func protocolMetadata(snapshot protocol.Snapshot) *smpeer.Metadata {
 func (s *session) initProtocol() error {
 	local := s.m.baseSettings(s.c)
 	local.ResolveHostIPAddresses = nil
+	// RFC 6733 §§5.3.1, 6.10. DTLS is already established before CER.
+	if s.security.Kind == diam.SecurityDTLS && s.security.SupportsInbandSecurityID(1) {
+		local.InbandSecurityID = 1
+	}
 	role := protocol.Initiator
 	if s.inbound {
 		role = protocol.Responder
@@ -584,6 +588,11 @@ effects:
 
 func (s *session) sendProtocol(e protocol.Effect, in protocol.Input, d *protocolDelivery) {
 	m := e.Message
+	// RFC 6733 §§5.3.2, 6.10. The shared CEA builder omits this optional AVP.
+	if m.Header.CommandCode == diam.CapabilitiesExchange && s.security.Kind == diam.SecurityDTLS &&
+		s.security.SupportsInbandSecurityID(1) && answerCode(m) == diam.Success {
+		m.AddAVP(diam.NewAVP(avp.InbandSecurityID, avp.Mbit, 0, datatype.Unsigned32(1)))
+	}
 	if e.Notification.Protocol != "" {
 		s.recordProtocol(in, e.Notification)
 	}

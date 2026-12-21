@@ -43,6 +43,7 @@ type pendingAttempt struct {
 	write        *diam.RequestWrite
 }
 type pendingRequest struct {
+	floor                       securityLevel
 	permit                      *resource.Permit
 	msg                         *diam.Message
 	ctx                         context.Context
@@ -138,10 +139,10 @@ func (m *Manager) selectPeer(msg *diam.Message, excluded map[string]bool) (*acto
 	now := m.clockNow()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.selectPeerLocked(now, msg, excluded)
+	return m.selectPeerLocked(now, msg, excluded, plainTransport)
 }
 
-func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
+func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded map[string]bool, floor securityLevel) (*actor, *session, error) {
 	if msg == nil || msg.Header == nil {
 		return nil, nil, ErrInvalidRequest
 	}
@@ -163,7 +164,7 @@ func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded ma
 		// RFC 6733 §5.5.4: no alternate peer can deliver to an unavailable
 		// configured final destination.
 		if !excluded[host] && a.discoveryRealm(realm) && a.discoveryMessageIdentities(msg) {
-			if s := m.usableAt(a, msg.Header.ApplicationID, now); s != nil {
+			if s := m.usableAt(a, msg.Header.ApplicationID, now); s != nil && floor.allows(s.security) {
 				if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
 					return nil, nil, err
 				}
@@ -172,7 +173,7 @@ func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded ma
 		}
 		return nil, nil, ErrUnableToDeliver
 	}
-	a, s, err := m.selectRouteLocked(now, realm, msg.Header.ApplicationID, msg, excluded)
+	a, s, err := m.selectRouteLocked(now, realm, msg.Header.ApplicationID, msg, excluded, floor)
 	if host != "" && errors.Is(err, ErrNoRoute) {
 		return nil, nil, ErrUnableToDeliver
 	}
@@ -181,7 +182,7 @@ func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded ma
 
 // selectRouteLocked requires m.mu.RLock and the normalized destination realm.
 // A nil message queries realm and application eligibility only.
-func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
+func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg *diam.Message, excluded map[string]bool, floor securityLevel) (*actor, *session, error) {
 	if realm == "" {
 		return nil, nil, ErrNoRoute
 	}
@@ -208,8 +209,15 @@ func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg
 		if a == nil || excluded[identity(a.cfg.Host)] || !a.discoveryRealm(realm) || (msg != nil && !a.discoveryMessageIdentities(msg)) {
 			return nil
 		}
+		// Preserve the preferred peer's policy when it is unavailable or
+		// rejects the frame before transmission (RFC 6733 §§3, 5.5.4, 13.1).
+		floor = max(floor, securityFloor(a.cfg.Endpoints))
 		s := m.usableAt(a, app, now)
-		if s != nil && msg != nil {
+		if s == nil || !floor.allows(s.security) {
+			return nil
+		}
+		if msg != nil {
+			floor = max(floor, sessionFloor(s.security))
 			if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
 				sizeErr = err
 				return nil
@@ -241,14 +249,14 @@ func (m *Manager) selectAlternate(p *pendingRequest, excluded map[string]bool) (
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	m.pendingMu.Lock()
-	direct := p.directHost != ""
+	direct, floor := p.directHost != "", p.floor
 	m.pendingMu.Unlock()
 	if direct {
 		return nil, nil, ErrUnableToDeliver
 	}
 	// Route lookup uses the pre-captured timestamp to avoid invoking the
-	// application clock under m.mu. Only the pin needs pendingMu.
-	a, s, err := m.selectPeerLocked(now, p.msg, excluded)
+	// application clock under m.mu. The destination pin and security floor share pendingMu.
+	a, s, err := m.selectPeerLocked(now, p.msg, excluded, floor)
 	if err == nil {
 		// RFC 6733 §5.5.4. A final destination can be added after the
 		// first send. Pin it before removal can race this reservation.
@@ -357,7 +365,7 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		return nil, err
 	}
 	copy.Header.EndToEndID = id
-	p := &pendingRequest{permit: permit, msg: copy, ctx: ctx, attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
+	p := &pendingRequest{floor: sessionFloor(s.security), permit: permit, msg: copy, ctx: ctx, attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
 	// The selected actor is immutable. A match proves that the locked lookup
 	// selected a configured final destination, even if it has since disappeared.
 	if host == identity(a.cfg.Host) {
@@ -466,6 +474,7 @@ func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retran
 	a.pendingCount++
 	p.lastHop = hop
 	p.current = s
+	p.floor = max(p.floor, sessionFloor(s.security))
 	p.unsentRetry = false
 	p.unsentCause = nil
 	p.attemptedHosts[identity(a.cfg.Host)] = true

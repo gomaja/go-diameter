@@ -97,7 +97,7 @@ type Client struct {
 	AcctApplicationID           []*diam.AVP
 	AuthApplicationID           []*diam.AVP
 	VendorSpecificApplicationID []*diam.AVP
-	InbandSecurityID            uint32      // Inband-Security-Id for CER: 0=omitted default, 1=established TLS or DTLS (RFC 6733 §§5.3.1, 6.10)
+	InbandSecurityID            uint32      // Inband-Security-Id for CER: 0=omit unless DTLS, 1=established TLS or DTLS (RFC 6733 §§5.3.1, 6.10)
 	TLSConfig                   *tls.Config // Used by DialTLS methods. Incompatible with SCTP.
 
 	// SCTPPartialReliability offers PR-SCTP when dialing SCTP; ignored for TCP.

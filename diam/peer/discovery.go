@@ -514,7 +514,7 @@ func (m *Manager) HasRoute(realm datatype.DiameterIdentity, app uint32) bool {
 	if m.closing || m.draining.Load() {
 		return false
 	}
-	_, _, err := m.selectRouteLocked(now, norm, app, nil, nil)
+	_, _, err := m.selectRouteLocked(now, norm, app, nil, nil, plainTransport)
 	return err == nil
 }
 

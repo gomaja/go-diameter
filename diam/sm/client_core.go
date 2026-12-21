@@ -75,6 +75,9 @@ func (cli *Client) newCore(c diam.Conn, local base.Settings) (*acceptedHandshake
 	interval := max(twinit, watchdog.MinimumTw)
 	security := base.ConnectionSecurity(c)
 	// RFC 6733 §6.10. Never advertise a post-CER upgrade.
+	if security.Kind == diam.SecurityDTLS && local.InbandSecurityID == 0 {
+		local.InbandSecurityID = 1
+	}
 	if !security.SupportsInbandSecurityID(local.InbandSecurityID) {
 		return nil, acceptedBatch{}, fmt.Errorf("Inband-Security-Id=%d requires established TLS or DTLS: %w", local.InbandSecurityID, base.ErrNoCommonSecurity)
 	}
@@ -86,7 +89,7 @@ func (cli *Client) newCore(c diam.Conn, local base.Settings) (*acceptedHandshake
 		Local: local, Dictionary: cli.Dict, Security: security, Hooks: true,
 		CERInterval: max(cli.RetransmitInterval, time.Nanosecond), MaxRetransmits: cli.MaxRetransmits,
 		ClosingTimeout: closingTimeout, LocalDisconnectInClosing: true, SkipDWRGrammarAfterHook: true,
-		KeepCERDeadlineAfterTransportLoss: true,
+		KeepCERDeadlineAfterTransportLoss: security.Kind != diam.SecurityDTLS,
 		RequireAnswerOwnership:            pendingRequests(c) != nil && !cli.Handler.cfg.AllowUntrackedAnswers,
 		Watchdog:                          wd.Enabled, WatchdogInterval: interval,
 		ValidateRequests: cli.Handler.cfg.ValidateRequests, RejectUnknownMandatoryAVPs: cli.Handler.cfg.RejectUnknownMandatoryAVPs})
