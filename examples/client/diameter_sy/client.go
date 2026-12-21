@@ -6,9 +6,9 @@
 // The synthetic initial Sy request demonstrates encoding and exchange; a real
 // PCRF also needs an active IP-CAN session (TS 29.219 V19.0.0 §4.4.1).
 //
-// If you'd like to test diameter over SSL, make sure the server supports
-// it and add -ssl to the command line. To use client certificates,
-// run the client with -ssl -cert_file cert.pem -key_file key.pem.
+// Use -ssl for TLS over TCP. Supply -cert_file and -key_file together
+// if the peer requests a client certificate. Use external protection
+// outside an isolated lab when connecting without TLS.
 //
 // When the client connects, the underlying state machine (diam/sm package)
 // performs the handshake (CER/CEA) and returns a connection. If the
@@ -16,15 +16,7 @@
 // handles DWA in background.
 //
 // The -hello command line flag makes the client connect, handshake,
-// send a hello message, and disconnect. This is to demonstrate how to
-// use custom dictionaries.
-//
-//
-//
-//
-// By default this client runs in a single OS thread. If you want to
-// make it run on more, set the GOMAXPROCS=n environment variable.
-// See Go's FAQ for details: http://golang.org/doc/faq#Why_no_multi_CPU
+// send a Spending-Limit-Request and wait for its answer.
 
 package main
 
@@ -59,6 +51,12 @@ func main() {
 	// appID := flag.Uint("app", 16777302, "AuthApplicationID")
 
 	flag.Parse()
+	if *ssl && *networkType != "tcp" && *networkType != "tcp4" && *networkType != "tcp6" {
+		log.Fatal("-ssl requires TCP. See examples/dtls_sctp for DTLS over SCTP")
+	}
+	if (*certFile == "") != (*keyFile == "") || (!*ssl && *certFile != "") {
+		log.Fatal("client credentials require -ssl, -cert_file and -key_file together")
+	}
 	if len(*addr) == 0 {
 		flag.Usage()
 	}
@@ -126,7 +124,7 @@ func main() {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			log.Fatal("timeout: no hello answer received")
+			log.Fatal("timeout: no Spending-Limit-Answer received")
 		}
 		return
 	}

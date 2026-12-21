@@ -4,14 +4,8 @@
 
 // Diameter server example. This is by no means a complete server.
 //
-// If you'd like to test diameter over SSL, generate SSL certificates:
-//   go run $GOROOT/src/crypto/tls/generate_cert.go --host localhost
-//
-// And start the server with `-cert_file cert.pem -key_file key.pem`.
-//
-// By default this server runs in a single OS thread. If you want to
-// make it run on more, set the GOMAXPROCS=n environment variable.
-// See Go's FAQ for details: http://golang.org/doc/faq#Why_no_multi_CPU
+// For TLS over TCP, pass -cert_file and -key_file together. Use an
+// isolated lab or external protection for connections without TLS.
 
 package main
 
@@ -44,6 +38,12 @@ func main() {
 	keyFile := flag.String("key_file", "", "TLS/TCP key file (optional)")
 	networkType := flag.String("network_type", "tcp", "tcp or sctp (TLS requires tcp)")
 	flag.Parse()
+	if (*certFile == "") != (*keyFile == "") {
+		log.Fatal("supply both -cert_file and -key_file for TLS/TCP")
+	}
+	if *certFile != "" && *networkType != "tcp" && *networkType != "tcp4" && *networkType != "tcp6" {
+		log.Fatal("TLS requires TCP. See examples/dtls_sctp for DTLS over SCTP")
+	}
 
 	dictionary, err := dict.New(s6a.Dictionary())
 	if err != nil {
