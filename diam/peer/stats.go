@@ -27,10 +27,10 @@ type ManagerStats struct {
 // on multiple sessions counts once.
 func (m *Manager) Stats() ManagerStats {
 	v := ManagerStats{Failovers: m.failovers.Load(), ReconnectsScheduled: m.reconnects.Load(), ObserverDrops: m.observer.Drops.Load(), ObserverFailures: m.observer.Failures.Load()}
-	m.mu.RLock()
-	v.TotalPeers = len(m.peers)
-	v.ActiveSessions = len(m.sessions)
-	for _, a := range m.peers {
+	actors, sessions := m.snapshotActors()
+	v.TotalPeers = len(actors)
+	v.ActiveSessions = sessions
+	for _, a := range actors {
 		p := a.publishedSnapshot()
 		if p.Eligible {
 			v.EligiblePeers++
@@ -46,7 +46,6 @@ func (m *Manager) Stats() ManagerStats {
 			v.ConnectingPeers++
 		}
 	}
-	m.mu.RUnlock()
 	m.pendingMu.Lock()
 	seen := make(map[*pendingRequest]struct{})
 	for _, requests := range m.pending {
@@ -203,9 +202,7 @@ func (a *actor) diagnostics(p *PeerSnapshot) {
 	e := s.appExec
 	s.execMu.Unlock()
 	if e != nil {
-		e.mu.Lock()
-		p.ActiveHandlers, p.QueuedHandlers = e.running, e.count
-		e.mu.Unlock()
+		p.ActiveHandlers, p.QueuedHandlers = e.Stats()
 	}
 }
 

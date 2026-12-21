@@ -1,14 +1,15 @@
 package sm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/internal/base"
+	"github.com/gomaja/go-diameter/diam/internal/executor"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
@@ -27,153 +28,31 @@ type appWorkItem struct {
 	observer *acceptedObservation
 }
 
-// boundedExecutor bounds concurrent worker goroutines and queued work items
-// using an O(1) ring buffer. It supports both one-step submission and two-step
-// reserve/commit so callers can check capacity before consuming external state
-// (such as PendingRequests answer ownership). If a worker terminates abnormally
-// (for example via runtime.Goexit inside a user callback), a replacement worker
-// is spawned for any remaining queued work so capacity and work-tracker tokens
-// are never leaked.
-type boundedExecutor struct {
-	mu         sync.Mutex
-	maxWorkers int
-	maxQueue   int
-	running    int
-	reserved   int
-	ring       []appWorkItem
-	head       int
-	count      int
-	runItem    func(appWorkItem)
-}
+type boundedExecutor = executor.Executor[appWorkItem]
 
-func newBoundedExecutor(maxWorkers, maxQueue int, runItem func(appWorkItem)) *boundedExecutor {
-	if maxQueue <= 0 {
-		maxQueue = max(maxWorkers*4, 64)
+func (s *acceptedHandshake) applicationExecutor(workers, queue int) *boundedExecutor {
+	if queue <= 0 {
+		queue = max(workers*4, 64)
 	}
-	return &boundedExecutor{
-		maxWorkers: maxWorkers,
-		maxQueue:   maxQueue,
-		runItem:    runItem,
+	hooks := executor.Hooks[appWorkItem]{
+		Panic: func(item appWorkItem, v any) {
+			logMessage(s.conn, item.m, slog.LevelError, "sm: application handler panicked", fmt.Errorf("%v", v))
+		},
+		Release: func(item appWorkItem) {
+			item.work.Release()
+			if item.done != nil {
+				item.done()
+			}
+		},
 	}
-}
-
-func (e *boundedExecutor) pushLocked(item appWorkItem) {
-	if e.count == len(e.ring) {
-		newCap := min(max(len(e.ring)*2, 8), e.maxQueue)
-		next := make([]appWorkItem, newCap)
-		if e.count > 0 {
-			n := copy(next, e.ring[e.head:])
-			copy(next[n:], e.ring[:e.head])
+	if c := s.controller(); c != nil {
+		hooks.Admit = func(item appWorkItem, queued bool) (appWorkItem, bool) {
+			work, err := c.Admit(context.Background(), s.aborted, int64(item.m.Len()), queued, true)
+			item.work = work
+			return item, err == nil
 		}
-		e.ring = next
-		e.head = 0
 	}
-	tail := (e.head + e.count) % len(e.ring)
-	e.ring[tail] = item
-	e.count++
-}
-
-func (e *boundedExecutor) popLocked() (appWorkItem, bool) {
-	if e.count == 0 {
-		return appWorkItem{}, false
-	}
-	item := e.ring[e.head]
-	e.ring[e.head] = appWorkItem{}
-	e.head++
-	if e.head == len(e.ring) {
-		e.head = 0
-	}
-	e.count--
-	if e.count == 0 {
-		e.head = 0
-	}
-	return item, true
-}
-
-func (e *boundedExecutor) submit(item appWorkItem) bool {
-	e.mu.Lock()
-	if e.running+e.count+e.reserved >= e.maxWorkers+e.maxQueue {
-		e.mu.Unlock()
-		return false
-	}
-	if e.running < e.maxWorkers {
-		e.running++
-		e.mu.Unlock()
-		go e.worker(item)
-		return true
-	}
-	e.pushLocked(item)
-	e.mu.Unlock()
-	return true
-}
-
-func (e *boundedExecutor) reserve() bool {
-	e.mu.Lock()
-	if e.running+e.count+e.reserved >= e.maxWorkers+e.maxQueue {
-		e.mu.Unlock()
-		return false
-	}
-	e.reserved++
-	e.mu.Unlock()
-	return true
-}
-
-func (e *boundedExecutor) cancelReservation() {
-	e.mu.Lock()
-	if e.reserved > 0 {
-		e.reserved--
-	}
-	e.mu.Unlock()
-}
-
-func (e *boundedExecutor) commit(item appWorkItem) {
-	e.mu.Lock()
-	if e.reserved > 0 {
-		e.reserved--
-	}
-	if e.running < e.maxWorkers {
-		e.running++
-		e.mu.Unlock()
-		go e.worker(item)
-		return
-	}
-	e.pushLocked(item)
-	e.mu.Unlock()
-}
-
-func (e *boundedExecutor) worker(first appWorkItem) {
-	item := first
-	normalReturn := false
-	defer func() {
-		if normalReturn {
-			return
-		}
-		// Abnormal worker exit (e.g. runtime.Goexit inside a user callback):
-		// transfer queued work to a replacement worker so capacity and
-		// tracked work tokens cannot leak.
-		e.mu.Lock()
-		next, ok := e.popLocked()
-		if !ok {
-			e.running--
-			e.mu.Unlock()
-			return
-		}
-		e.mu.Unlock()
-		go e.worker(next)
-	}()
-	for {
-		e.runItem(item)
-		e.mu.Lock()
-		next, ok := e.popLocked()
-		if !ok {
-			e.running--
-			normalReturn = true
-			e.mu.Unlock()
-			return
-		}
-		item = next
-		e.mu.Unlock()
-	}
+	return executor.New(workers, queue, s.runQueuedApplication, hooks)
 }
 
 func connectionDispatchLimits(c diam.Conn) (maxConcurrent, maxQueued int, ok bool) {
@@ -228,12 +107,12 @@ func (s *acceptedHandshake) executorForLocked(m *diam.Message) *boundedExecutor 
 	}
 	if m.Header.CommandFlags&diam.RequestFlag != 0 {
 		if s.reqExec == nil {
-			s.reqExec = newBoundedExecutor(maxC, maxQ, s.runQueuedApplication)
+			s.reqExec = s.applicationExecutor(maxC, maxQ)
 		}
 		return s.reqExec
 	}
 	if s.ansExec == nil {
-		s.ansExec = newBoundedExecutor(maxC, maxQ, s.runQueuedApplication)
+		s.ansExec = s.applicationExecutor(maxC, maxQ)
 	}
 	return s.ansExec
 }
@@ -247,7 +126,7 @@ func (s *acceptedHandshake) overloadExecutor() *boundedExecutor {
 	}
 	if s.overloadExec == nil {
 		overloadCap := max(maxQ*2, 64)
-		s.overloadExec = newBoundedExecutor(1, overloadCap, s.runOverloadRejection)
+		s.overloadExec = executor.New(1, overloadCap, s.runOverloadRejection, executor.Hooks[appWorkItem]{})
 	}
 	return s.overloadExec
 }
@@ -261,7 +140,7 @@ func (s *acceptedHandshake) controlReplyExecutor() *boundedExecutor {
 	}
 	if s.controlReplyExec == nil {
 		replyCap := max(maxQ*2, 64)
-		s.controlReplyExec = newBoundedExecutor(1, replyCap, s.runControlReply)
+		s.controlReplyExec = executor.New(1, replyCap, s.runControlReply, executor.Hooks[appWorkItem]{})
 	}
 	return s.controlReplyExec
 }
@@ -277,7 +156,7 @@ func (s *acceptedHandshake) enqueueControlReply(e protocol.Effect, source protoc
 		s.apply(protocol.Input{Kind: protocol.WriteResult, Token: e.Token, Stage: protocol.SkippedStage, Message: source.Message, Err: diam.ErrConnectionRetired, ReplyCode: protocolAnswerCode(e.Message), Error: source.Error})
 		return true
 	}
-	if !exec.submit(appWorkItem{done: done, effect: e, source: source, observer: observer}) {
+	if exec.Submit(appWorkItem{done: done, effect: e, source: source, observer: observer}) != executor.Admitted {
 		done()
 		observer.finish()
 		logMessage(s.conn, e.Message, slog.LevelWarn, "sm: control reply writer saturated; dropping reply", errControlReplyQueueFull)
@@ -294,21 +173,12 @@ func (s *acceptedHandshake) runControlReply(item appWorkItem) {
 }
 
 func (s *acceptedHandshake) runQueuedApplication(item appWorkItem) {
-	if item.done != nil {
-		defer item.done()
-	}
-	defer item.work.Release()
 	if item.work.Start(s.aborted) != nil {
 		if item.request {
 			s.runningHandlers.Add(-1)
 		}
 		return
 	}
-	defer func() {
-		if v := recover(); v != nil {
-			logMessage(s.conn, item.m, slog.LevelError, "sm: application handler panicked", fmt.Errorf("%v", v))
-		}
-	}()
 	s.serveApplicationInline(item.h, item.m)
 }
 
@@ -325,7 +195,7 @@ func (s *acceptedHandshake) enqueueOverloadRejection(m *diam.Message) {
 	if !ok {
 		return
 	}
-	if !exec.submit(appWorkItem{m: m, done: done}) {
+	if exec.Submit(appWorkItem{m: m, done: done}) != executor.Admitted {
 		done()
 		logMessage(s.conn, m, slog.LevelWarn, "sm: overload error writer saturated; dropping overload response", nil)
 	}

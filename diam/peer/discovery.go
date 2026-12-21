@@ -214,7 +214,12 @@ func (l *Lease) Refresh(ctx context.Context, spec Discovery) error {
 }
 func (a *actor) leaseLive() bool {
 	d := a.discovery.Load()
-	return d == nil || !d.revoked && a.m.cfg.Now().Before(d.expires)
+	return d == nil || !d.revoked && a.m.clockNow().Before(d.expires)
+}
+
+func (a *actor) leaseLiveAt(now time.Time) bool {
+	d := a.discovery.Load()
+	return d == nil || !d.revoked && now.Before(d.expires)
 }
 
 // RFC 6733 §4.3.1 requires ASCII Diameter identities, including A-labels for
@@ -503,12 +508,13 @@ func (m *Manager) HasRoute(realm datatype.DiameterIdentity, app uint32) bool {
 		return false
 	}
 	norm := identity(realm)
+	now := m.clockNow()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.closing || m.draining.Load() {
 		return false
 	}
-	_, _, err := m.selectRouteLocked(norm, app, nil, nil)
+	_, _, err := m.selectRouteLocked(now, norm, app, nil, nil)
 	return err == nil
 }
 

@@ -1,7 +1,6 @@
 package peer
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/internal/executor"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
 )
 
@@ -75,8 +75,32 @@ func destination(msg *diam.Message, code uint32) (string, error) {
 	return value, nil
 }
 
+func (m *Manager) clockNow() time.Time {
+	if m.cfg.Now != nil {
+		return m.cfg.Now()
+	}
+	return m.now()
+}
+
 func (m *Manager) usable(a *actor, app uint32) *session {
-	if a == nil || a.retiring.Load() || !a.leaseLive() || !a.discoveryAllows(app) {
+	return m.usableAt(a, app, m.clockNow())
+}
+
+func (m *Manager) usableAt(a *actor, app uint32, now time.Time) *session {
+	s := m.routeSession(a, app)
+	if s == nil || !a.leaseLiveAt(now) || !s.securityLiveAt(now) || s.isRetired() {
+		return nil
+	}
+	return s
+}
+
+// routeSession rechecks published eligibility without calling the configured
+// clock or transport. Those checks must run before taking pendingMu.
+func (m *Manager) routeSession(a *actor, app uint32) *session {
+	if a == nil || a.retiring.Load() || !a.discoveryAllows(app) {
+		return nil
+	}
+	if d := a.discovery.Load(); d != nil && d.revoked {
 		return nil
 	}
 	rs := a.routing.Load()
@@ -96,7 +120,7 @@ func (m *Manager) usable(a *actor, app uint32) *session {
 		return nil
 	}
 	s := a.activeSession.Load()
-	if s == nil || !s.securityLive() || s.gen != rs.gen || s.isRetired() || s.closing.Load() || s.terminal.Load() || (s.inbound && !s.ceaWritten.Load()) {
+	if s == nil || s.gen != rs.gen || s.retired.Load() || s.closing.Load() || s.terminal.Load() || (s.inbound && !s.ceaWritten.Load()) {
 		return nil
 	}
 	select {
@@ -111,12 +135,13 @@ func (m *Manager) usable(a *actor, app uint32) *session {
 // A configured Destination-Host is the final destination and cannot fail over.
 // An unconfigured Destination-Host can be carried through a routed agent.
 func (m *Manager) selectPeer(msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
+	now := m.clockNow()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.selectPeerLocked(msg, excluded)
+	return m.selectPeerLocked(now, msg, excluded)
 }
 
-func (m *Manager) selectPeerLocked(msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
+func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
 	if msg == nil || msg.Header == nil {
 		return nil, nil, ErrInvalidRequest
 	}
@@ -138,7 +163,7 @@ func (m *Manager) selectPeerLocked(msg *diam.Message, excluded map[string]bool) 
 		// RFC 6733 §5.5.4: no alternate peer can deliver to an unavailable
 		// configured final destination.
 		if !excluded[host] && a.discoveryRealm(realm) && a.discoveryMessageIdentities(msg) {
-			if s := m.usable(a, msg.Header.ApplicationID); s != nil {
+			if s := m.usableAt(a, msg.Header.ApplicationID, now); s != nil {
 				if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
 					return nil, nil, err
 				}
@@ -147,7 +172,7 @@ func (m *Manager) selectPeerLocked(msg *diam.Message, excluded map[string]bool) 
 		}
 		return nil, nil, ErrUnableToDeliver
 	}
-	a, s, err := m.selectRouteLocked(realm, msg.Header.ApplicationID, msg, excluded)
+	a, s, err := m.selectRouteLocked(now, realm, msg.Header.ApplicationID, msg, excluded)
 	if host != "" && errors.Is(err, ErrNoRoute) {
 		return nil, nil, ErrUnableToDeliver
 	}
@@ -156,7 +181,7 @@ func (m *Manager) selectPeerLocked(msg *diam.Message, excluded map[string]bool) 
 
 // selectRouteLocked requires m.mu.RLock and the normalized destination realm.
 // A nil message queries realm and application eligibility only.
-func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
+func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
 	if realm == "" {
 		return nil, nil, ErrNoRoute
 	}
@@ -183,7 +208,7 @@ func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message,
 		if a == nil || excluded[identity(a.cfg.Host)] || !a.discoveryRealm(realm) || (msg != nil && !a.discoveryMessageIdentities(msg)) {
 			return nil
 		}
-		s := m.usable(a, app)
+		s := m.usableAt(a, app, now)
 		if s != nil && msg != nil {
 			if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
 				sizeErr = err
@@ -199,7 +224,7 @@ func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message,
 		}
 	}
 	for _, r := range dynamic {
-		if m.cfg.Now().Before(r.expires) {
+		if now.Before(r.expires) {
 			if s := candidate(r.actor); s != nil {
 				return r.actor, s, nil
 			}
@@ -212,36 +237,38 @@ func (m *Manager) selectRouteLocked(realm string, app uint32, msg *diam.Message,
 }
 
 func (m *Manager) selectAlternate(p *pendingRequest, excluded map[string]bool) (*actor, *session, error) {
+	now := m.clockNow()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	m.pendingMu.Lock()
-	defer m.pendingMu.Unlock()
-	if p.directHost != "" {
+	direct := p.directHost != ""
+	m.pendingMu.Unlock()
+	if direct {
 		return nil, nil, ErrUnableToDeliver
 	}
-	a, s, err := m.selectPeerLocked(p.msg, excluded)
+	// Route lookup uses the pre-captured timestamp to avoid invoking the
+	// application clock under m.mu. Only the pin needs pendingMu.
+	a, s, err := m.selectPeerLocked(now, p.msg, excluded)
 	if err == nil {
 		// RFC 6733 §5.5.4. A final destination can be added after the
 		// first send. Pin it before removal can race this reservation.
 		if host, _ := destination(p.msg, avp.DestinationHost); host == identity(a.cfg.Host) {
+			m.pendingMu.Lock()
 			p.directHost = host
+			m.pendingMu.Unlock()
 		}
 	}
 	return a, s, err
 }
 
 func (m *Manager) cloneRequest(msg *diam.Message) (*diam.Message, error) {
-	wire, err := msg.Serialize()
-	if err != nil {
-		return nil, err
-	}
 	// Requests on the negotiated dictionary keep its generation across retries.
 	dictionary := msg.Dictionary()
 	snap := m.dictSnapshot
 	if dictionary != m.dictionary() || snap == nil {
 		snap = msg.DictionarySnapshot()
 	}
-	return diam.ReadMessageWithSnapshot(bytes.NewReader(wire), dictionary, snap, diam.DecodeLimits{})
+	return msg.CloneWithSnapshot(snap)
 }
 
 func ensureOrigin(msg *diam.Message, code uint32, local datatype.DiameterIdentity, name string) error {
@@ -392,18 +419,23 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 }
 
 func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retransmission, inRetry bool) error {
+	// Keep transport callbacks and AVP length calculation outside pendingMu.
+	if !a.leaseLive() || !s.securityLive() || s.isRetired() {
+		return ErrFailover
+	}
+	sizeErr := diam.CheckMessageSize(s.c, p.msg.Len())
 	m.pendingMu.Lock()
 	if p.done {
 		m.pendingMu.Unlock()
 		return ErrFailover
 	}
-	if m.usable(a, p.msg.Header.ApplicationID) != s {
+	if m.routeSession(a, p.msg.Header.ApplicationID) != s {
 		m.pendingMu.Unlock()
 		return ErrFailover
 	}
-	if err := diam.CheckMessageSize(s.c, p.msg.Len()); err != nil {
+	if sizeErr != nil {
 		m.pendingMu.Unlock()
-		return err
+		return sizeErr
 	}
 	if a.pendingCount >= m.cfg.Limits.PendingPerPeer {
 		m.pendingMu.Unlock()
@@ -534,14 +566,50 @@ func (m *Manager) failoverUnsentAttempt(s *session, p *pendingRequest, cause err
 	p.failovering = true
 	p.current = nil
 	m.pendingMu.Unlock()
+	m.scheduleRetry(p, cause)
+}
+
+func (m *Manager) scheduleRetries(requests []*pendingRequest) {
+	for _, p := range requests {
+		m.scheduleRetry(p, nil)
+	}
+}
+
+type retryTask struct {
+	request *pendingRequest
+	cause   error
+}
+
+// The caller has claimed p.failovering and released pendingMu. Never park
+// a writer, actor or retirement callback waiting for a worker (RFC 6733 §5.5.4).
+func (m *Manager) scheduleRetry(p *pendingRequest, cause error) {
 	if !m.tryAddWork() {
 		m.complete(p, nil, ErrFailover)
 		return
 	}
-	go func() {
-		defer m.wg.Done()
-		m.retryWithCause(p, cause)
-	}()
+	status := m.retries.Submit(retryTask{p, cause})
+	if status == executor.Admitted {
+		return
+	}
+	defer m.wg.Done()
+	if status == executor.Full {
+		// Preserve answer grace when an administrative transfer cannot start.
+		m.pendingMu.Lock()
+		p.failovering = false
+		waiting := p.done || p.finishRemovalTransferLocked(false)
+		m.pendingMu.Unlock()
+		if waiting {
+			return
+		}
+		m.complete(p, nil, errors.Join(ErrFailover, ErrQueueFull))
+		return
+	}
+	m.complete(p, nil, ErrFailover)
+}
+
+func (m *Manager) runRetry(task retryTask) {
+	defer m.wg.Done()
+	m.retryWithCause(task.request, task.cause)
 }
 
 func (m *Manager) nextHopIDLocked(s *session, avoid uint32, skipAvoid bool) uint32 {
@@ -709,7 +777,7 @@ func (m *Manager) closeAdmission(s *session) {
 		delete(m.pending, s)
 	}
 	m.pendingMu.Unlock()
-	m.retryRetiredRequests(unsent)
+	m.scheduleRetries(unsent)
 }
 
 func (m *Manager) hasInFlightRequests(s *session) bool {
@@ -798,9 +866,7 @@ func (m *Manager) failoverSession(s *session) {
 	for _, p := range failed {
 		m.complete(p, nil, ErrFailover)
 	}
-	for _, p := range requests {
-		m.retry(p)
-	}
+	m.scheduleRetries(requests)
 }
 
 // failoverAllPending settles every remaining logical request when the Manager
@@ -825,10 +891,6 @@ func (m *Manager) failoverAllPending() {
 	for _, p := range pending {
 		m.complete(p, nil, ErrFailover)
 	}
-}
-
-func (m *Manager) retry(p *pendingRequest) {
-	m.retryWithCause(p, nil)
 }
 
 func isSessionClosed(s *session) bool {
@@ -904,6 +966,8 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 			excluded[identity(a.cfg.Host)] = true
 			continue
 		}
+		retired := s.isRetired()
+		live := a.leaseLive() && s.securityLive()
 		m.pendingMu.Lock()
 		if p.done {
 			p.failovering = false
@@ -930,12 +994,13 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 			}
 			needsRetry = true
 		} else if p.current == s {
-			sessionDead := s.isRetired() || isSessionClosed(s)
+			sessionDead := retired || s.retired.Load() || isSessionClosed(s)
 			closingUnsent := s.closing.Load() && !attempt.drain
 			// Removal can commit while this loop still owns the retry.
 			// A sent leg may retain answer ownership in Closing even when
 			// the loop must immediately transfer the request to another peer.
-			unusable := !attempt.grace && (a.removal.Load() != nil || !s.closing.Load() && m.usable(a, p.msg.Header.ApplicationID) != s)
+			lostRoute := !s.closing.Load() && (!live || m.routeSession(a, p.msg.Header.ApplicationID) != s)
+			unusable := !attempt.grace && (a.removal.Load() != nil || lostRoute)
 			if sessionDead || closingUnsent || unusable {
 				unsent := !attempt.writing || attempt.unsent || closingUnsent
 				if attempt.write != nil && attempt.write.CancelIfUnsent() {

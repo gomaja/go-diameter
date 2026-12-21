@@ -238,7 +238,7 @@ func (m *Manager) HandleRetire(c diam.Conn, reason diam.RetirementReason) error 
 			m.retiredSessions[c] = s
 		}
 		m.mu.Unlock()
-		m.retryRetiredRequests(requests)
+		m.scheduleRetries(requests)
 	})
 	return s.retireErr
 }
@@ -325,24 +325,6 @@ func (m *Manager) claimRetiredRequests(s *session) []*pendingRequest {
 	}
 	delete(m.controls, s)
 	return requests
-}
-
-func (m *Manager) retryRetiredRequests(requests []*pendingRequest) {
-	if len(requests) == 0 {
-		return
-	}
-	if !m.tryAddWork() {
-		for _, p := range requests {
-			m.complete(p, nil, ErrFailover)
-		}
-		return
-	}
-	go func() {
-		defer m.wg.Done()
-		for _, p := range requests {
-			m.retry(p)
-		}
-	}()
 }
 
 var _ diam.AcceptHandler = (*Manager)(nil)

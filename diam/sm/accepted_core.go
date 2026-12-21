@@ -9,6 +9,7 @@ import (
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/internal/base"
+	"github.com/gomaja/go-diameter/diam/internal/executor"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/watchdog"
@@ -474,8 +475,10 @@ func (s *acceptedHandshake) prepareLockedWithMessage(effects []protocol.Effect, 
 			}
 			isRequest := e.Message.Header.CommandFlags&diam.RequestFlag != 0
 			if exec := s.executorForLocked(e.Message); exec != nil {
-				work, err := s.admitWork(exec, e.Message)
-				if err != nil {
+				// Reserve before consuming answer ownership, including the
+				// Runtime slot and byte budget when this item must wait.
+				item, status := exec.Reserve(appWorkItem{m: e.Message, request: isRequest})
+				if status != executor.Admitted {
 					if isRequest && overloaded != nil {
 						*overloaded = append(*overloaded, e.Message)
 					}
@@ -484,48 +487,21 @@ func (s *acceptedHandshake) prepareLockedWithMessage(effects []protocol.Effect, 
 					}
 					continue
 				}
-				if isRequest {
-					done, ok := trackConnectionWork(s.conn)
-					if !ok {
-						work.Release()
-						continue
-					}
-					h, _ := s.sm.mux.Handler(e.Message)
-					s.runningHandlers.Add(1)
-					if !exec.submit(appWorkItem{work: work, h: h, m: e.Message, done: done, request: true}) {
-						work.Release()
-						s.runningHandlers.Add(-1)
-						done()
-						if overloaded != nil {
-							*overloaded = append(*overloaded, e.Message)
-						}
-					}
-					continue
-				}
-				// Reserve answer-lane capacity BEFORE consuming PendingRequests
-				// ownership so answer-queue saturation never silently discards
-				// ownership of an answer whose handler could not run.
-				if !exec.reserve() {
-					work.Release()
-					if droppedAnswers != nil {
-						*droppedAnswers = append(*droppedAnswers, e.Message)
-					}
-					continue
-				}
 				done, ok := trackConnectionWork(s.conn)
 				if !ok {
-					work.Release()
-					exec.cancelReservation()
+					exec.Cancel(item)
 					continue
 				}
-				if e.Ownership != 0 && !completePendingAnswer(s.conn, e.Message) {
-					done()
-					work.Release()
-					exec.cancelReservation()
+				item.done = done
+				if !isRequest && e.Ownership != 0 && !completePendingAnswer(s.conn, e.Message) {
+					exec.Cancel(item)
 					continue
 				}
-				h, _ := s.sm.mux.Handler(e.Message)
-				exec.commit(appWorkItem{work: work, h: h, m: e.Message, done: done, request: false})
+				item.h, _ = s.sm.mux.Handler(e.Message)
+				if isRequest {
+					s.runningHandlers.Add(1)
+				}
+				exec.Commit(item)
 				continue
 			}
 			if !isRequest && e.Ownership != 0 {
@@ -597,14 +573,4 @@ func (s *acceptedHandshake) clearHeld() {
 	s.heldPermits = nil
 	s.held = nil
 	s.heldBytes = 0
-}
-func (s *acceptedHandshake) admitWork(e *boundedExecutor, m *diam.Message) (*resource.Work, error) {
-	c := s.controller()
-	if c == nil {
-		return nil, nil
-	}
-	e.mu.Lock()
-	full := e.running+e.reserved >= e.maxWorkers
-	e.mu.Unlock()
-	return c.Admit(context.Background(), s.aborted, int64(m.Len()), full, true)
 }
