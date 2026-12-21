@@ -342,8 +342,8 @@ func (p probe) dial(plain bool) {
 		h.HandleFunc(cmd, func(_ diam.Conn, m *diam.Message) {
 			select {
 			case s.replies <- m:
-			default:
-				log.Fatal("unexpected reply")
+			case <-ctx.Done():
+				log.Fatal("unexpected reply after cancellation")
 			}
 		})
 	}
