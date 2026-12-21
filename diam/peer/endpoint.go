@@ -163,8 +163,23 @@ func (floor securityLevel) allows(s diam.SecurityState) bool {
 	case secureTransport:
 		return s.SupportsInbandSecurityID(1)
 	case mutualTransport:
-		return s.SupportsInbandSecurityID(1) && s.MutualAuth
+		return s.SupportsInbandSecurityID(1) && s.MutualAuth && s.PeerVerified
 	default:
 		return false
+	}
+}
+
+// Keep the verified protection of a live leg on retries, even when the
+// originating actor is removed before the next route lookup.
+func sessionFloor(s diam.SecurityState) securityLevel {
+	switch {
+	case mutualTransport.allows(s):
+		return mutualTransport
+	case secureTransport.allows(s):
+		return secureTransport
+	case s.Kind == diam.SecurityExternalIPsec:
+		return externalIPsecTransport
+	default:
+		return plainTransport
 	}
 }

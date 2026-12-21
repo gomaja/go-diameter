@@ -461,10 +461,16 @@ func (sm *StateMachine) HandleRetire(c diam.Conn, reason diam.RetirementReason) 
 	return nil
 }
 
+// RFC 6083 §4.2. A new DTLS generation needs a fresh association and handshake.
+func isDTLSConnection(c diam.Conn) bool {
+	tc, ok := diam.ConnAs[diam.TransportConn](c)
+	return ok && tc.Transport() == diam.DTLSOverSCTP
+}
+
 // CanRenewAcceptedCER consults the generation core's admission and phase.
 // This is opt-in compatibility, not RFC 6737 capabilities-update support.
 func (sm *StateMachine) CanRenewAcceptedCER(c diam.Conn) bool {
-	if c.Closed() {
+	if c == nil || c.Closed() || isDTLSConnection(c) {
 		return false
 	}
 	if _, accepted := sm.accepted.Load(c); !accepted {
@@ -480,7 +486,7 @@ func (sm *StateMachine) CanRenewAcceptedCER(c diam.Conn) bool {
 // claiming renewal ownership under the connection's serialization lock so a
 // concurrent Disconnect cannot enter Closing while renewal is in progress.
 func (sm *StateMachine) BeginAcceptedCERRenewal(c diam.Conn) (func(committed bool), bool) {
-	if c == nil || c.Closed() {
+	if c == nil || c.Closed() || isDTLSConnection(c) {
 		return nil, false
 	}
 	if _, accepted := sm.accepted.Load(c); !accepted {

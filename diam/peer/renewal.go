@@ -176,13 +176,13 @@ func retiredConnection(c diam.Conn) bool {
 	l, ok := diam.ConnAs[diam.ConnLifecycle](c)
 	return ok && l.RetirementReason() != 0
 }
-func (s *session) isRetired() bool { return s.retired.Load() || (s.inbound && retiredConnection(s.c)) }
+func (s *session) isRetired() bool { return s.retired.Load() || retiredConnection(s.c) }
 
 // CanRenewAcceptedCER is a pure eligibility check. Ordered actor admission
 // commits a preceding DPR before this check (RFC 6733 §§5.4, 5.6).
 func (m *Manager) CanRenewAcceptedCER(c diam.Conn) bool {
 	s := m.getSession(c)
-	if s == nil || !s.inbound || s.isRetired() || s.terminal.Load() || c.Closed() || !s.admitted.Load() || m.isClosing() {
+	if s == nil || !s.inbound || s.security.Kind == diam.SecurityDTLS || s.isRetired() || s.terminal.Load() || c.Closed() || !s.admitted.Load() || m.isClosing() {
 		return false
 	}
 	a, _ := s.binding()
@@ -211,7 +211,7 @@ func (m *Manager) HandleRetire(c diam.Conn, reason diam.RetirementReason) error 
 		// Closing seals ingress and joins any local close already in flight.
 		// Read the veto afterward: that close or a queued terminal answer may
 		// have committed while retirement was waiting for the admission lock.
-		if s.terminal.Load() {
+		if reason != diam.DTLSAssociationRestart && s.terminal.Load() {
 			s.retireErr = fmt.Errorf("peer: terminal session decision cannot renew")
 		}
 		requests := m.claimRetiredRequests(s)
@@ -234,7 +234,7 @@ func (m *Manager) HandleRetire(c diam.Conn, reason diam.RetirementReason) error 
 		if m.retiredSessions == nil {
 			m.retiredSessions = make(map[diam.Conn]*session)
 		}
-		if !s.acceptCleaned {
+		if reason != diam.DTLSAssociationRestart && s.inbound && !s.acceptCleaned {
 			m.retiredSessions[c] = s
 		}
 		m.mu.Unlock()
@@ -243,13 +243,23 @@ func (m *Manager) HandleRetire(c diam.Conn, reason diam.RetirementReason) error 
 	return s.retireErr
 }
 
-// retireResponder maps only the current R leg to transport loss. In election
-// states the I leg and its dial remain intact (RFC 6733 §§5.6, 5.6.4).
+// Retire the affected leg, preserving a competing election candidate
+// (RFC 6733 §§5.6, 5.6.4). Only plain SCTP can renew in place after restart.
 func (a *actor) retireResponder(cmd retirementCommand) {
 	s := cmd.s
 	_, gen := s.binding()
 	if s.core != nil {
 		s.applyProtocol(protocol.Input{Kind: protocol.Retire, Reason: cmd.reason}, nil)
+	}
+	// RFC 6083 §4.2, RFC 6733 §§5.5.4, 5.6. Either leg can lose its
+	// association. Use the normal disconnect transition, including election
+	// and backoff, since no replacement CER can arrive on this socket.
+	if cmd.reason == diam.DTLSAssociationRestart {
+		err := fmt.Errorf("peer: generation %d retired: %w: %w", gen, diam.ErrConnectionRetired, diam.ErrDTLSAssociationRestart)
+		a.onGoneWithReason(s, err)
+		s.cerRequest, s.meta = nil, nil
+		close(cmd.done)
+		return
 	}
 	wasActive := a.active == s
 	current := a.r == s

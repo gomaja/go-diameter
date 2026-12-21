@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,8 +40,8 @@ func (l *onceCloseListener) Close() error {
 	return err
 }
 
-// A Server is a Diameter server listening on a system-chosen port on the
-// local loopback interface, for use in end-to-end tests.
+// A Server is a Diameter server for end-to-end tests. Legacy constructors
+// choose a loopback port. NewEndpointServer uses the endpoint's bind address.
 type Server struct {
 	Network  string
 	Addr     string
@@ -52,6 +54,71 @@ type Server struct {
 	started   bool
 	closed    bool
 	serveDone chan struct{}
+	serveErr  error // read only after serveDone closes
+}
+
+// NewEndpointServer starts a server with the endpoint's transport and security
+// policy. The endpoint owns its port (zero selects the Diameter default).
+// Config owns the listener, so Listener remains nil. Call Close when finished.
+func NewEndpointServer(ep diam.Endpoint, handler diam.Handler, parser *dict.Parser) (*Server, error) {
+	if !ep.Valid() {
+		return nil, diam.ErrInvalidEndpoint
+	}
+	a := ep.Address()
+	addr := net.JoinHostPort(a.Host, strconv.Itoa(int(a.Port)))
+	if len(a.RemoteAddrs) != 0 {
+		hosts := make([]string, len(a.RemoteAddrs))
+		for i, ip := range a.RemoteAddrs {
+			hosts[i] = ip.String()
+			if ip.Is6() {
+				hosts[i] = "[" + hosts[i] + "]"
+			}
+		}
+		addr = strings.Join(hosts, "/") + ":" + strconv.Itoa(int(a.Port))
+	}
+	network := a.Family.Network(ep.Transport())
+	s := &Server{
+		Network: network, Addr: addr, started: true, serveDone: make(chan struct{}),
+		Config: &diam.Server{Network: network, Addr: addr, Handler: handler, Dict: parser},
+	}
+	parent, cancel := context.WithCancel(context.Background())
+	ctx := &listenContext{Context: parent, ready: make(chan struct{})}
+	go func() {
+		defer close(s.serveDone)
+		defer cancel()
+		s.serveErr = s.Config.ListenAndServeEndpoint(ctx, ep)
+	}()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.ready:
+		return s, nil
+	case <-s.serveDone:
+		return nil, s.serveErr
+	case <-timer.C:
+		cancel()
+		_ = s.Config.Close()
+		<-s.serveDone
+		return nil, fmt.Errorf("diamtest: starting %s: %w", addr, context.DeadlineExceeded)
+	}
+}
+
+// ListenAndServeEndpoint registers its listener-close callback with
+// context.AfterFunc after binding. Use that point as the startup barrier
+// without opening a probe association or reserving the port twice.
+type listenContext struct {
+	context.Context
+	once  sync.Once
+	ready chan struct{}
+}
+
+// The private parent carries only cancellation. Keep registration on this
+// context so context.AfterFunc calls the method below.
+func (*listenContext) Value(any) any { return nil }
+func (c *listenContext) AfterFunc(f func()) func() bool {
+	stop := context.AfterFunc(c.Context, f)
+	c.once.Do(func() { close(c.ready) })
+	return stop
 }
 
 // NewServer starts and returns a new Server.
@@ -282,6 +349,9 @@ func (s *Server) CloseContext(ctx context.Context) error {
 	if serveDone != nil {
 		select {
 		case <-serveDone:
+			if err := s.serveErr; err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
 		case <-ctx.Done():
 			errs = append(errs, ctx.Err())
 		}

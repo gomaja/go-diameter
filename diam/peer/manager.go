@@ -1,6 +1,7 @@
 // Package peer provides opt-in configured and leased Diameter peer management.
 // It owns the RFC 6733 §5.6 base-message state machine on bound connections.
-// Accepted SCTP restart renews a session on the same socket (RFC 9260 §5.2.4;
+// DTLS/SCTP always requires a fresh association and handshake after restart.
+// Plain accepted SCTP restart renews a session on the same socket (RFC 9260 §5.2.4;
 // RFC 6458 §6.1.1), preserving outbound election legs (RFC 6733 §5.6.4).
 // Pending requests fail over under RFC 6733 §5.5.4. Server.RenewAcceptedCER
 // optionally applies the same renewal to an admitted active responder's CER.
@@ -187,10 +188,12 @@ type Config struct {
 	// DuplicateSuppression enables bounded replay for inbound application
 	// requests. Nil delivers each request independently.
 	DuplicateSuppression *DuplicateSuppressionConfig
-	// Dial replaces the built-in dialer. AddPeer and AcquireDiscovered
-	// validate LocalAddr first. Dial receives the original endpoint including
-	// LocalAddr and owns socket creation and binding. The manager never
-	// rebinds or falls back to another dialer. It still handles optional TLS.
+	// Dial replaces the built-in dialer except for DTLS/SCTP, which must
+	// configure SCTP-AUTH before association setup (RFC 6083 §§4.5, 4.8).
+	// AddPeer and AcquireDiscovered validate LocalAddr first. Dial receives
+	// the original endpoint including LocalAddr and owns socket creation
+	// and binding. The manager handles optional TLS without rebinding or
+	// falling back to another dialer.
 	Dial DialFunc
 	// EndToEnd optionally supplies a concurrency-safe End-to-End ID generator.
 	// It must keep (Origin-Host, End-to-End ID) unique for at least four

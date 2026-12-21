@@ -773,7 +773,7 @@ func (m *Manager) dialEndpoint(ctx context.Context, e Endpoint, a *actor, gen ui
 	var c diam.Conn
 	var err error
 	if e.Endpoint.Valid() {
-		if m.cfg.Dial == nil {
+		if e.Endpoint.Transport() == diam.DTLSOverSCTP || m.cfg.Dial == nil {
 			c, err = srv.DialEndpoint(ctx, e.Endpoint)
 		} else {
 			c, err = srv.DialEndpointWithContext(ctx, e.Endpoint, func(ctx context.Context) (net.Conn, error) {
@@ -964,6 +964,10 @@ func (a *actor) onWire(e event) {
 }
 
 func (a *actor) onGone(s *session) {
+	a.onGoneWithReason(s, nil)
+}
+
+func (a *actor) onGoneWithReason(s *session, reason error) {
 	if s == nil {
 		return
 	}
@@ -979,7 +983,10 @@ func (a *actor) onGone(s *session) {
 		}
 		a.step(iDisc, s, nil)
 		if a.state == Closed && (wasActive || old == WaitICEA) {
-			a.lostConnection(errors.New("peer: initiator transport closed"))
+			if reason == nil {
+				reason = errors.New("peer: initiator transport closed")
+			}
+			a.lostConnection(reason)
 		}
 		return
 	}
@@ -991,7 +998,10 @@ func (a *actor) onGone(s *session) {
 		a.r = nil
 		a.step(rDisc, s, nil)
 		if wasActive && a.state == Closed {
-			a.lostConnection(errors.New("peer: responder transport closed"))
+			if reason == nil {
+				reason = errors.New("peer: responder transport closed")
+			}
+			a.lostConnection(reason)
 		}
 		return
 	}
