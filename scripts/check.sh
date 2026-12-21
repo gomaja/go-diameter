@@ -176,13 +176,7 @@ check_module_modes() (
 	local m=$1 temp=$2 dep=github.com/gomaja/go-diameter status=0
 	local mod="$temp/$m.mod"
 	echo "== $m (workspace)"
-	# The local root can have newer dependencies than the declared pin.
-	# Let workspace version selection resolve them without editing either module.
-	local workspace
-	workspace=$(mktemp -d "$temp/$m.workspace.XXXXXX") || return 1
-	(cd "$workspace" && go work init "$OLDPWD/.." "$OLDPWD") || return 1
-	GOWORK="$workspace/go.work" go build -mod=readonly ./... &&
-		GOWORK="$workspace/go.work" go test -mod=readonly ./... || status=1
+	go build -mod=readonly ./... && go test -mod=readonly ./... || status=1
 
 	echo "== $m (declared pin)"
 	cp go.mod "$mod" && cp go.sum "$temp/$m.sum" || return 1
