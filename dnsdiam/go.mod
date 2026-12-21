@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	codeberg.org/miekg/dns v0.6.97
-	github.com/gomaja/go-diameter v0.0.0-20261220193757-3ccb87bb1e89
+	github.com/gomaja/go-diameter v0.0.0-20261221001138-47edf12a689a
 )
 
 require (

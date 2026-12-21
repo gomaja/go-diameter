@@ -44,7 +44,7 @@ func TestPlainDialRejectsClosedAuthorizationAndUnicodeIdentity(t *testing.T) {
 			var admitted atomic.Bool
 			settings := fixtureSettings("client.example.net", "example.net")
 			settings.OnHandshake = func(diam.Conn, *smpeer.Metadata) { admitted.Store(true) }
-			policy := Policy{AllowPlaintext: true, Authorize: authorizeFixture}
+			policy := Policy{External: developmentProtection(), Authorize: authorizeFixture}
 			if host == "peek.example.net" {
 				policy.Authorize = func(_ Candidate, c diam.Conn, _ *smpeer.Metadata) error { c.Close(); return nil }
 			}
@@ -75,7 +75,7 @@ func TestPlainDialExpiryIndependentOfTimer(t *testing.T) {
 	clock := &heldClock{}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}, Clock: clock})
+	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{TLS: clientProfile(clientTLS), Authorize: authorizeFixture}, Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestDialPlaintextRequiresOptIn(t *testing.T) {
 		}
 		t.Fatalf("plaintext implicit=%v,%v", conn, err)
 	}
-	cfg.Policy.AllowPlaintext = true
+	cfg.Policy.External = developmentProtection()
 	conn, err := d.DialContext(ctx, request, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +123,7 @@ func TestPlainDialScopeAndRemoteClosure(t *testing.T) {
 	clock := &heldClock{}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{AllowPlaintext: true, Authorize: authorizeFixture}, Clock: clock})
+	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{External: developmentProtection(), Authorize: authorizeFixture}, Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestPlainDialBaseHooksCannotBypassExpiry(t *testing.T) {
 	settings.OnDWR = func(diam.Conn, *diam.Message) { calls.Add(1) }
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: settings, Policy: Policy{AllowPlaintext: true, Authorize: authorizeFixture}, Clock: clock})
+	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: settings, Policy: Policy{External: developmentProtection(), Authorize: authorizeFixture}, Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}

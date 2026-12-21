@@ -38,7 +38,7 @@ func TestControllerTLSSharedNamingChainsRefresh(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	c, err := NewController(d, m, Policy{TLSConfig: clientTLS, Authorize: authorizeFixture})
+	c, err := NewController(d, m, Policy{TLS: clientProfile(clientTLS), Authorize: authorizeFixture})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,8 +55,8 @@ func TestControllerTLSSharedNamingChainsRefresh(t *testing.T) {
 		}
 	}
 	for _, binding := range c.owned["peer.example.net"].bindings {
-		if binding.evidence.config != c.owned["peer.example.net"].spec.Peer.Endpoints[0].TLSConfig {
-			t.Fatal("shared binding uses a different configuration's TLS evidence")
+		if !sameEndpoint(binding.spec.Peer, c.owned["peer.example.net"].spec.Peer) {
+			t.Fatal("shared binding uses different endpoint credentials")
 		}
 	}
 	old := c.owned["peer.example.net"].lease

@@ -22,22 +22,26 @@ import (
 // expiry-checked Conn. Settings.OnHandshake runs after the same validation.
 // Clock and the Discoverer's Now may be replaced together in tests.
 type DialConfig struct {
-	Settings               sm.Settings
-	Policy                 Policy
-	Handler                diam.Handler
-	Clock                  peer.Clock
-	ReadTimeout            time.Duration
-	WriteTimeout           time.Duration
-	MaxRetransmits         uint
-	RetransmitInterval     time.Duration
-	EnableWatchdog         bool
-	WatchdogInterval       time.Duration
-	WatchdogStream         uint
-	Watchdog               *sm.WatchdogConfig
-	OnWatchdogEvent        func(sm.WatchdogEvent)
-	OnWatchdogConnEvent    func(diam.Conn, sm.WatchdogEvent)
-	MaxConcurrentHandlers  int
-	MaxQueuedHandlers      int
+	// InbandSecurityID is normally omitted (RFC 6733 §6.10). Set it to 1
+	// for a peer requiring explicit TLS/DTLS capability advertisement.
+	InbandSecurityID      uint32
+	Settings              sm.Settings
+	Policy                Policy
+	Handler               diam.Handler
+	Clock                 peer.Clock
+	ReadTimeout           time.Duration
+	WriteTimeout          time.Duration
+	MaxRetransmits        uint
+	RetransmitInterval    time.Duration
+	EnableWatchdog        bool
+	WatchdogInterval      time.Duration
+	WatchdogStream        uint
+	Watchdog              *sm.WatchdogConfig
+	OnWatchdogEvent       func(sm.WatchdogEvent)
+	OnWatchdogConnEvent   func(diam.Conn, sm.WatchdogEvent)
+	MaxConcurrentHandlers int
+	MaxQueuedHandlers     int
+	// SCTPConfig supplies defaults for profiles without their own SCTP.Config.
 	SCTPConfig             *diam.SCTPConfig
 	SCTPWriteTimeoutPolicy diam.SCTPWriteTimeoutPolicy
 	DecodeLimits           diam.DecodeLimits
@@ -46,11 +50,37 @@ type DialConfig struct {
 // DialContext discovers, connects and validates CER/CEA before returning a
 // usable connection (RFC 6733 §§5.2, 13.1–13.2). It tries candidates and their
 // literal addresses in discovery order. Canceling ctx after success has no
-// effect. The returned connection expires at the earliest DNS/certificate
-// deadline; callers rediscover and dial again to refresh it.
-// Write and WriteStream accept complete Diameter frames (Message.WriteTo),
+// effect. The returned connection expires at the earliest DNS, credential,
+// transport or role deadline. Rediscover and dial again to refresh it.
+// All four write methods accept complete Diameter frames (Message.WriteTo),
 // enforcing the discovered application and requested destination realm.
 func (d *Discoverer) DialContext(ctx context.Context, request Request, cfg DialConfig) (diam.Conn, error) {
+	if ctx == nil || d == nil {
+		return nil, ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cfg.SCTPConfig != nil {
+		if dtls := cfg.Policy.DTLS; dtls != nil && dtls.SCTP.Config == nil {
+			cfg.Policy.DTLS = new(*dtls)
+			cfg.Policy.DTLS.SCTP.Config = cfg.SCTPConfig
+		}
+		if ext := cfg.Policy.External; ext != nil && ext.SCTP.Config == nil {
+			cfg.Policy.External = new(*ext)
+			cfg.Policy.External.SCTP.Config = cfg.SCTPConfig
+		}
+	}
+	policy, err := cfg.Policy.freeze()
+	if err != nil {
+		return nil, err
+	}
+	cfg.Policy = policy
+	constraints, err := policy.normalizeConstraints(request)
+	if err != nil {
+		return nil, err
+	}
+	request.Transports = constraints.order
 	candidates, err := d.Discover(ctx, request)
 	if err != nil {
 		return nil, err
@@ -62,26 +92,12 @@ func (d *Discoverer) DialContext(ctx context.Context, request Request, cfg DialC
 			failures = append(failures, err)
 			continue
 		}
-		// Freeze the ordered endpoint sequence once per candidate; for TLS,
-		// create independent per-attempt TLS evidence without re-invoking
-		// Policy.OrderAddresses or falling back to an earlier attempt's state.
-		endpoints := spec.Peer.Endpoints
-		for i, endpoint := range endpoints {
+		// DialEndpoint records independent handshake evidence on each connection.
+		for _, endpoint := range spec.Peer.Endpoints {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			attemptSpec := spec
-			attemptEndpoint := endpoint
-			if i > 0 && candidate.Transport == TLS {
-				fresh, prepErr := cfg.Policy.prepareForEndpoint(candidate, endpoint, d.cfg.Now)
-				if prepErr != nil {
-					failures = append(failures, prepErr)
-					continue
-				}
-				attemptSpec = fresh
-				attemptEndpoint = fresh.Peer.Endpoints[0]
-			}
-			conn, err := d.dialCandidate(ctx, attemptSpec, attemptEndpoint, cfg)
+			conn, err := d.dialCandidate(ctx, spec, endpoint.Endpoint, cfg)
 			if err == nil {
 				return conn, nil
 			}
@@ -91,7 +107,7 @@ func (d *Discoverer) DialContext(ctx context.Context, request Request, cfg DialC
 	return nil, errors.Join(append([]error{ErrNoService}, failures...)...)
 }
 
-func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, endpoint peer.Endpoint, cfg DialConfig) (diam.Conn, error) {
+func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, endpoint diam.Endpoint, cfg DialConfig) (diam.Conn, error) {
 	remaining := spec.ExpiresAt.Sub(d.cfg.Now())
 	if remaining <= 0 {
 		return nil, ErrExpired
@@ -243,7 +259,7 @@ func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, end
 	client := &sm.Client{
 		Dict:                   settings.Dict,
 		Handler:                machine,
-		TLSConfig:              endpoint.TLSConfig,
+		Runtime:                cfg.Policy.Runtime,
 		ReadTimeout:            cfg.ReadTimeout,
 		WriteTimeout:           cfg.WriteTimeout,
 		MaxRetransmits:         cfg.MaxRetransmits,
@@ -256,19 +272,22 @@ func (d *Discoverer) dialCandidate(ctx context.Context, spec peer.Discovery, end
 		OnWatchdogConnEvent:    wrappedWatchdogConn,
 		MaxConcurrentHandlers:  cfg.MaxConcurrentHandlers,
 		MaxQueuedHandlers:      cfg.MaxQueuedHandlers,
-		SCTPConfig:             cfg.SCTPConfig,
+		InbandSecurityID:       cfg.InbandSecurityID,
 		SCTPWriteTimeoutPolicy: cfg.SCTPWriteTimeoutPolicy,
 		DecodeLimits:           cfg.DecodeLimits,
 	}
-	var conn diam.Conn
-	if endpoint.TLSConfig != nil {
-		conn, err = client.DialTLSContext(ctx, endpoint.Network, endpoint.Address, "", "", nil)
-	} else {
-		conn, err = client.DialContext(ctx, endpoint.Network, endpoint.Address, nil)
-	}
+	conn, err := client.DialEndpoint(ctx, endpoint)
 	if err != nil {
-		if admitted := admission.Load(); admitted != nil && admitted.conn != nil {
-			admitted.conn.Close()
+		if admitted := admission.Load(); admitted != nil {
+			if admitted.conn != nil {
+				admitted.conn.Close()
+			}
+			if admitted.err != nil {
+				return nil, admitted.err
+			}
+		}
+		if errors.Is(err, diam.ErrMutualAuthRequired) || errors.Is(err, diam.ErrUnauthorizedPeer) {
+			err = errors.Join(ErrUnauthorized, err)
 		}
 		return nil, err
 	}

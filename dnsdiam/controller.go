@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +26,7 @@ const (
 
 const (
 	transportBitTLS uint8 = 1 << iota
+	transportBitDTLS
 	transportBitTCP
 	transportBitSCTP
 )
@@ -46,6 +46,8 @@ func transportBit(t Transport) uint8 {
 	switch t {
 	case TLS:
 		return transportBitTLS
+	case DTLS:
+		return transportBitDTLS
 	case TCP:
 		return transportBitTCP
 	case SCTP:
@@ -55,38 +57,29 @@ func transportBit(t Transport) uint8 {
 	}
 }
 
-func normalizeConstraints(req Request, allowTLS, allowPlaintext bool) (watchConstraints, error) {
+func (p Policy) normalizeConstraints(req Request) (watchConstraints, error) {
+	allowed := p.transports()
 	transports := req.Transports
 	if len(transports) == 0 {
-		transports = []Transport{TLS}
+		transports = allowed
 	}
 	var c watchConstraints
 	c.requireAuthenticated = req.RequireAuthenticated
 	seen := make(map[Transport]bool, len(transports))
-	hasNonDTLS := false
+
 	for _, raw := range transports {
 		t, ok := normalizeTransport(raw)
 		if !ok || seen[t] {
 			return watchConstraints{}, fmt.Errorf("%w: transport %q", ErrInvalid, raw)
 		}
 		seen[t] = true
-		if t == DTLS {
-			continue
-		}
-		hasNonDTLS = true
-		if t == TLS && !allowTLS {
-			continue
-		}
-		if (t == TCP || t == SCTP) && !allowPlaintext {
+		if !slices.Contains(allowed, t) {
 			continue
 		}
 		c.mask |= transportBit(t)
 		c.order = append(c.order, t)
 	}
 	if c.mask == 0 {
-		if !hasNonDTLS {
-			return watchConstraints{}, ErrUnsupportedTransport
-		}
 		return watchConstraints{}, ErrUnauthorized
 	}
 	return c, nil
@@ -137,7 +130,7 @@ func bindingMatchesConstraints(b managedBinding, w watchConstraints) bool {
 type managedBinding struct {
 	candidate     Candidate
 	spec          peer.Discovery
-	evidence      *tlsEvidence
+	revision      uint64
 	authenticated bool
 	gen           uint64
 }
@@ -148,12 +141,27 @@ type managedHost struct {
 	spec     peer.Discovery
 }
 
+// All bindings of one managed host share a single frozen endpoint policy.
+// Call under the host gate and c.mu.
+func (h *managedHost) retained(c Candidate, revision uint64) []peer.Endpoint {
+	if h == nil || len(h.bindings) == 0 {
+		return nil
+	}
+	for _, b := range h.bindings {
+		if b.revision != revision || b.candidate.Transport != c.Transport || b.candidate.Port != c.Port || b.candidate.Host != c.Host {
+			return nil
+		}
+	}
+	return h.spec.Peer.Endpoints
+}
+
 type hostMutation struct {
-	host         string
-	removedOnly  bool
-	hadPriorKey  bool
-	priorBinding managedBinding
-	installedGen uint64
+	host          string
+	removedOnly   bool
+	hadPriorKey   bool
+	priorBinding  managedBinding
+	priorSiblings map[bindingKey]managedBinding
+	installedGen  uint64
 }
 
 type refGate struct {
@@ -206,14 +214,15 @@ type Controller struct {
 }
 
 // NewController binds discovery to an already configured Manager. Start the
-// Manager before calling Ensure or Watch. Policy and TLS credentials are immutable
-// after construction; replace the controller to change credential policy.
+// Manager before calling Ensure or Watch. The controller snapshots its policy
+// and samples dynamic credential revisions on each reconciliation.
 func NewController(discoverer *Discoverer, manager *peer.Manager, policy Policy) (*Controller, error) {
 	if discoverer == nil || manager == nil || policy.Authorize == nil {
 		return nil, ErrInvalid
 	}
-	if policy.TLSConfig == nil && !policy.AllowPlaintext {
-		return nil, ErrUnauthorized
+	policy, err := policy.freeze()
+	if err != nil {
+		return nil, err
 	}
 	if policy.TargetPeers < 0 || policy.TargetPeers > maxTargetPeers {
 		return nil, fmt.Errorf("%w: TargetPeers out of range", ErrInvalid)
@@ -409,11 +418,7 @@ func requestKey(request Request) (bindingKey, error) {
 }
 
 func (c *Controller) defaultRequest(realm string, app uint32) Request {
-	r := Request{Realm: realm, ApplicationID: app, Transports: []Transport{TLS}}
-	if c.policy.AllowPlaintext {
-		r.Transports = append(r.Transports, TCP, SCTP)
-	}
-	return r
+	return Request{Realm: realm, ApplicationID: app, Transports: c.policy.transports()}
 }
 
 // collectiveConstraintsLocked folds the transport and authentication
@@ -463,7 +468,7 @@ func (c *Controller) effectiveRequestLocked(key bindingKey, fallback Request) (R
 		return fallback, nil
 	}
 	// Preserve caller's preferred transport ordering within the intersected mask.
-	if fallbackNorm, err := normalizeConstraints(fallback, c.policy.TLSConfig != nil, c.policy.AllowPlaintext); err == nil {
+	if fallbackNorm, err := c.policy.normalizeConstraints(fallback); err == nil {
 		if ordered, valid := intersectConstraints(fallbackNorm, merged); valid {
 			merged.order = ordered.order
 		}
@@ -569,16 +574,11 @@ func (c *Controller) reconcileKey(ctx context.Context, request Request, key bind
 	if (!force || !c.owns(key)) && c.manager.HasRoute(datatype.DiameterIdentity(key.realm), key.app) {
 		return nil, nil
 	}
-	request.Realm = key.realm
-	if len(request.Transports) > 0 {
-		request.Transports = slices.DeleteFunc(slices.Clone(request.Transports), func(t Transport) bool {
-			norm, _ := normalizeTransport(t)
-			return norm == DTLS
-		})
-		if len(request.Transports) == 0 {
-			return nil, ErrUnsupportedTransport
-		}
+	constraints, err := c.policy.normalizeConstraints(request)
+	if err != nil {
+		return nil, err
 	}
+	request = constraints.toRequest(key)
 	// DNS discovery executes completely outside c.mu and host locks.
 	candidates, err := c.discoverer.Discover(ctx, request)
 	if err != nil {
@@ -596,7 +596,7 @@ func (c *Controller) reconcileKey(ctx context.Context, request Request, key bind
 		if err = ctx.Err(); err != nil {
 			return mutations, err
 		}
-		if candidate.Transport == DTLS || protocol != "" && candidate.Transport != protocol {
+		if protocol != "" && candidate.Transport != protocol {
 			continue
 		}
 		host := identityName(candidate.Host)
@@ -754,22 +754,12 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 	}
 	defer c.unlockHost(hostKey)
 
+	revision := c.policy.revision(candidate.Transport)
 	c.mu.Lock()
 	old := c.owned[hostKey]
-	var retained *tlsEvidence
-	if old != nil {
-		for _, binding := range old.bindings {
-			prior := binding.candidate
-			prior.ApplicationID = candidate.ApplicationID
-			if sameProof(prior, candidate) {
-				retained = binding.evidence
-				break
-			}
-		}
-	}
+	retained := old.retained(candidate, revision)
 	c.mu.Unlock()
-
-	spec, evidence, prepareErr := c.policy.prepareWithEvidence(candidate, c.discoverer.cfg.Now, retained)
+	spec, prepareErr := c.policy.prepareRevision(candidate, c.discoverer.cfg.Now, revision, retained)
 	if prepareErr != nil {
 		return hostMutation{}, prepareErr
 	}
@@ -787,7 +777,7 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 	newBinding := managedBinding{
 		candidate:     candidate,
 		spec:          spec,
-		evidence:      evidence,
+		revision:      revision,
 		authenticated: authenticated,
 		gen:           newGen,
 	}
@@ -816,39 +806,34 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 			}
 		}
 		priorBinding, hadPriorKey = prevBindings[key]
-		replacement = !sameEndpoint(spec.Peer, old.spec.Peer) || hadPriorKey && !sameProof(priorBinding.candidate, candidate)
+		replacement = retained == nil || !sameEndpoint(spec.Peer, old.spec.Peer) || hadPriorKey && !sameProof(priorBinding.candidate, candidate)
 		if !replacement {
-			// Equality concerns the address set. Retained leases keep their dial
-			// attempt order and the TLS configuration coupled to its evidence.
-			if evidence != nil && len(old.spec.Peer.Endpoints) > 0 && evidence.config != old.spec.Peer.Endpoints[0].TLSConfig {
-				replacement = true
-			} else {
-				spec.Peer.Endpoints = slices.Clone(old.spec.Peer.Endpoints)
-				newBinding.spec = spec
-			}
+			// Preserve Manager's original attempt order on a DNS permutation.
+			spec.Peer.Endpoints = slices.Clone(old.spec.Peer.Endpoints)
+			newBinding.spec = spec
 		}
 	}
 	beforeAcquire := c.testBeforeAcquire
 	c.mu.Unlock()
 
 	bindings[key] = newBinding
-	if replacement && evidence != nil {
-		// A replacement uses one TLS configuration for every application. Rebind
-		// all validators to that configuration's selection evidence, preserving
-		// each application's DNS proof, expiry, authentication provenance, and
-		// routing rank.
-		for existing, binding := range bindings {
-			if binding.evidence == evidence {
-				continue
-			}
-			renewed, _, err := c.policy.prepareWithEvidence(binding.candidate, c.discoverer.cfg.Now, evidence)
-			if err != nil {
-				return hostMutation{}, err
-			}
-			renewed.RouteOrder = binding.spec.RouteOrder
-			binding.spec, binding.evidence = renewed, evidence
-			bindings[existing] = binding
+	var priorSiblings map[bindingKey]managedBinding
+	// Rebind sibling DNS proofs to the new credential revision together.
+	for existing, b := range bindings {
+		if existing == key || b.revision == revision || b.candidate.Transport != candidate.Transport {
+			continue
 		}
+		if priorSiblings == nil {
+			priorSiblings = make(map[bindingKey]managedBinding)
+		}
+		priorSiblings[existing] = b
+		renewed, err := c.policy.prepareRevision(b.candidate, c.discoverer.cfg.Now, revision, spec.Peer.Endpoints)
+		if err != nil {
+			return hostMutation{}, err
+		}
+		renewed.RouteOrder = b.spec.RouteOrder
+		b.spec, b.revision = renewed, revision
+		bindings[existing] = b
 	}
 	aggregate, err := aggregateBindings(bindings)
 	if err != nil {
@@ -881,13 +866,13 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 					cur.spec = aggregate
 				}
 				c.mu.Unlock()
-				return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, installedGen: newGen}, nil
+				return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, priorSiblings: priorSiblings, installedGen: newGen}, nil
 			}
 			c.mu.Unlock()
 			if err := c.applyFilteredLeaseLockedHost(hostKey, old.lease, old, filtered); err != nil {
 				return hostMutation{}, err
 			}
-			return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, installedGen: newGen}, nil
+			return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, priorSiblings: priorSiblings, installedGen: newGen}, nil
 		}
 		if ctx.Err() != nil {
 			// Lease.Refresh cancellation may race with actor commit; resynchronize
@@ -950,7 +935,7 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 	if !dropped {
 		c.owned[hostKey] = &managedHost{lease: lease, bindings: bindings, spec: aggregate}
 		c.mu.Unlock()
-		return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, installedGen: newGen}, nil
+		return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, priorSiblings: priorSiblings, installedGen: newGen}, nil
 	}
 	c.mu.Unlock()
 	// One or more sibling bindings became incompatible with a newly registered
@@ -958,7 +943,7 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 	if err := c.applyFilteredLeaseLockedHost(hostKey, lease, nil, filtered); err != nil {
 		return hostMutation{}, err
 	}
-	return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, installedGen: newGen}, nil
+	return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, priorSiblings: priorSiblings, installedGen: newGen}, nil
 }
 
 func (c *Controller) filterCompatibleBindingsLocked(bindings map[bindingKey]managedBinding) (map[bindingKey]managedBinding, bool) {
@@ -1098,42 +1083,45 @@ func (c *Controller) restoreHostBindingsLockedHost(hostKey string, priorBindings
 	if len(filtered) == 0 {
 		return
 	}
-	// Re-prepare TLS evidence cleanly so validators share one fresh TLSConfig.
-	var sharedEvidence *tlsEvidence
-	rebuilt := make(map[bindingKey]managedBinding, len(filtered))
-	keys := make([]bindingKey, 0, len(filtered))
-	for k := range filtered {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].realm != keys[j].realm {
-			return keys[i].realm < keys[j].realm
+	// If credentials rotated before restoration, rebind surviving bindings to
+	// the live revision with shared fresh endpoints so re-acquisition does not
+	// fail the stale-revision check in prepareRevision.
+	var sharedEndpoints []peer.Endpoint
+	var sharedTransport Transport
+	var liveRev uint64
+	rebind := false
+	for _, b := range filtered {
+		if r := c.policy.revision(b.candidate.Transport); r != b.revision {
+			rebind = true
+			liveRev = r
+			sharedTransport = b.candidate.Transport
+			break
 		}
-		return keys[i].app < keys[j].app
-	})
-	for _, k := range keys {
-		b := filtered[k]
-		renewed, ev, err := c.policy.prepareWithEvidence(b.candidate, c.discoverer.cfg.Now, sharedEvidence)
-		if err != nil {
-			continue
-		}
-		if sharedEvidence == nil {
-			sharedEvidence = ev
-		}
-		renewed.RouteOrder = b.spec.RouteOrder
-		b.spec = renewed
-		b.evidence = ev
-		rebuilt[k] = b
 	}
-	if len(rebuilt) == 0 {
-		return
+	if rebind {
+		for k, b := range filtered {
+			if b.candidate.Transport != sharedTransport || b.revision == liveRev {
+				continue
+			}
+			renewed, err := c.policy.prepareRevision(b.candidate, c.discoverer.cfg.Now, liveRev, sharedEndpoints)
+			if err != nil {
+				return
+			}
+			if sharedEndpoints == nil {
+				sharedEndpoints = renewed.Peer.Endpoints
+			}
+			renewed.RouteOrder = b.spec.RouteOrder
+			renewed.ExpiresAt = b.spec.ExpiresAt
+			b.spec, b.revision = renewed, liveRev
+			filtered[k] = b
+		}
 	}
-	aggregate, err := aggregateBindings(rebuilt)
+	aggregate, err := aggregateBindings(filtered)
 	if err != nil {
 		return
 	}
-	aggregate = c.wrapAggregateValidate(hostKey, aggregate, rebuilt)
-	defer c.beginInFlightHost(hostKey, rebuilt)()
+	aggregate = c.wrapAggregateValidate(hostKey, aggregate, filtered)
+	defer c.beginInFlightHost(hostKey, filtered)()
 	lease, err := c.manager.AcquireDiscovered(c.ctx, aggregate)
 	if err != nil {
 		return
@@ -1144,9 +1132,9 @@ func (c *Controller) restoreHostBindingsLockedHost(hostKey string, priorBindings
 		c.retireLease(lease)
 		return
 	}
-	compat, dropped := c.filterCompatibleBindingsLocked(rebuilt)
+	compat, dropped := c.filterCompatibleBindingsLocked(filtered)
 	if !dropped {
-		c.owned[hostKey] = &managedHost{lease: lease, bindings: rebuilt, spec: aggregate}
+		c.owned[hostKey] = &managedHost{lease: lease, bindings: filtered, spec: aggregate}
 		c.scheduleReapLocked()
 		c.mu.Unlock()
 		return
@@ -1204,57 +1192,31 @@ func equalAddressSets(a, b []netip.Addr) bool {
 	return true
 }
 
-func normalizeEndpointAddress(network, address string) string {
-	if ap, err := netip.ParseAddrPort(address); err == nil {
-		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
+// Each candidate has at most one multihomed bootstrap and one attempt per
+// distinct literal. EqualPolicy checks the entire normalized address (including
+// the local bind), credentials, protection, transport and SCTP options.
+func endpointKey(ep diam.Endpoint) string {
+	a := ep.Address()
+	if len(a.RemoteAddrs) == 1 {
+		return a.RemoteAddrs[0].String()
 	}
-	if !strings.HasPrefix(network, "sctp") || !strings.Contains(address, "/") {
-		return address
-	}
-	idx := strings.LastIndexByte(address, ':')
-	if idx <= 0 || idx >= len(address)-1 {
-		return address
-	}
-	hostsPart := address[:idx]
-	portPart := address[idx+1:]
-	parts := strings.Split(hostsPart, "/")
-	normalized := make([]string, 0, len(parts))
-	for _, raw := range parts {
-		h := strings.TrimPrefix(strings.TrimSuffix(raw, "]"), "[")
-		ip, err := netip.ParseAddr(h)
-		if err != nil {
-			return address
-		}
-		normalized = append(normalized, ip.Unmap().String())
-	}
-	sort.Strings(normalized)
-	return strings.Join(normalized, "/") + ":" + portPart
+	return a.Host
 }
 
 func sameEndpoint(a, b peer.PeerConfig) bool {
-	if a.Host != b.Host || a.NoAutoReconnect != b.NoAutoReconnect {
+	if a.Host != b.Host || a.NoAutoReconnect != b.NoAutoReconnect || len(a.Endpoints) != len(b.Endpoints) {
 		return false
 	}
-	type endpointKey struct {
-		network, address string
-		tls              bool
+	byHost := make(map[string]diam.Endpoint, len(a.Endpoints))
+	for _, ep := range a.Endpoints {
+		byHost[endpointKey(ep.Endpoint)] = ep.Endpoint
 	}
-	set := func(endpoints []peer.Endpoint) map[endpointKey]bool {
-		result := make(map[endpointKey]bool, len(endpoints))
-		for _, endpoint := range endpoints {
-			address := normalizeEndpointAddress(endpoint.Network, endpoint.Address)
-			result[endpointKey{endpoint.Network, address, endpoint.TLSConfig != nil}] = true
-		}
-		return result
-	}
-	x, y := set(a.Endpoints), set(b.Endpoints)
-	if len(x) != len(y) {
-		return false
-	}
-	for endpoint := range x {
-		if !y[endpoint] {
+	for _, ep := range b.Endpoints {
+		key := endpointKey(ep.Endpoint)
+		if !ep.Endpoint.EqualPolicy(byHost[key]) {
 			return false
 		}
+		delete(byHost, key)
 	}
 	return true
 }
@@ -1280,7 +1242,7 @@ func aggregateBindings(bindings map[bindingKey]managedBinding) (peer.Discovery, 
 	validators := make([]func(diam.Conn, *smpeer.Metadata) (time.Time, error), 0, len(keys))
 	for _, key := range keys {
 		binding := bindings[key]
-		if binding.spec.Realm != spec.Realm || !sameEndpoint(binding.spec.Peer, spec.Peer) {
+		if binding.revision != bindings[keys[0]].revision || binding.spec.Realm != spec.Realm || !sameEndpoint(binding.spec.Peer, spec.Peer) {
 			return peer.Discovery{}, fmt.Errorf("%w: incompatible shared peer bindings", ErrInvalid)
 		}
 		spec.ExpiresAt = earlier(spec.ExpiresAt, binding.spec.ExpiresAt)
@@ -1329,10 +1291,11 @@ func (c *Controller) Watch(ctx context.Context, request Request) error {
 	if err != nil {
 		return err
 	}
-	constraints, err := normalizeConstraints(request, c.policy.TLSConfig != nil, c.policy.AllowPlaintext)
+	constraints, err := c.policy.normalizeConstraints(request)
 	if err != nil {
 		return err
 	}
+	request = constraints.toRequest(key)
 	if !c.beginOp() {
 		return context.Canceled
 	}
@@ -1701,12 +1664,27 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 			return
 		}
 		restored := cloneBindingsMap(owned.bindings)
-		restored[key] = m.priorBinding
-		sameEp := sameEndpoint(m.priorBinding.spec.Peer, owned.spec.Peer)
-		if sameEp && m.priorBinding.evidence != nil && len(owned.spec.Peer.Endpoints) > 0 && m.priorBinding.evidence.config != owned.spec.Peer.Endpoints[0].TLSConfig {
-			sameEp = false
+		prior := m.priorBinding
+		var targetRev uint64
+		var siblingTransport Transport
+		var hasSibling bool
+		for _, b := range owned.bindings {
+			targetRev = b.revision
+			siblingTransport = b.candidate.Transport
+			hasSibling = true
+			break
 		}
+		ownedEndpoints := slices.Clone(owned.spec.Peer.Endpoints)
+		sameEp := owned.retained(prior.candidate, prior.revision) != nil && sameEndpoint(prior.spec.Peer, owned.spec.Peer)
 		c.mu.Unlock()
+		if hasSibling && prior.revision != targetRev && prior.candidate.Transport == siblingTransport {
+			if renewed, err := c.policy.prepareRevision(prior.candidate, c.discoverer.cfg.Now, targetRev, ownedEndpoints); err == nil {
+				renewed.RouteOrder = prior.spec.RouteOrder
+				prior.spec, prior.revision = renewed, targetRev
+				sameEp = sameEndpoint(prior.spec.Peer, owned.spec.Peer)
+			}
+		}
+		restored[key] = prior
 		if sameEp {
 			if spec, err := aggregateBindings(restored); err == nil {
 				spec = c.wrapAggregateValidate(m.host, spec, restored)
@@ -1724,6 +1702,9 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 					return
 				}
 			}
+		}
+		if _, err := aggregateBindings(restored); err != nil {
+			return
 		}
 		c.mu.Lock()
 		if c.owned[m.host] == owned {
@@ -1757,18 +1738,61 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 		return
 	}
 	restored := make(map[bindingKey]managedBinding, len(owned.bindings))
+	liveRev := c.policy.revision(m.priorBinding.candidate.Transport)
+	keepCurrentRev := m.priorBinding.revision != cur.revision &&
+		m.priorBinding.candidate.Transport == cur.candidate.Transport &&
+		liveRev == cur.revision
+	var independentSibling *managedBinding
 	for k, b := range owned.bindings {
 		if k == key {
 			restored[k] = m.priorBinding
-		} else {
-			restored[k] = b
+			continue
+		}
+		if !keepCurrentRev {
+			if prior, ok := m.priorSiblings[k]; ok && b.gen == prior.gen {
+				restored[k] = prior
+				continue
+			}
+		}
+		restored[k] = b
+		if independentSibling == nil {
+			copyB := b
+			independentSibling = &copyB
 		}
 	}
-	sameEp := sameEndpoint(m.priorBinding.spec.Peer, owned.spec.Peer)
-	if sameEp && m.priorBinding.evidence != nil && len(owned.spec.Peer.Endpoints) > 0 && m.priorBinding.evidence.config != owned.spec.Peer.Endpoints[0].TLSConfig {
-		sameEp = false
-	}
+	ownedEndpoints := slices.Clone(owned.spec.Peer.Endpoints)
+	sameEp := m.priorBinding.revision == cur.revision && sameEndpoint(m.priorBinding.spec.Peer, owned.spec.Peer)
 	c.mu.Unlock()
+
+	// Align restored bindings to the live credential revision when credentials
+	// have already rotated (or when another sibling independently moved to a
+	// newer revision), preserving each binding's prior DNS proof and expiry.
+	if keepCurrentRev || independentSibling != nil {
+		targetRev := cur.revision
+		targetTransport := cur.candidate.Transport
+		if !keepCurrentRev {
+			targetRev = independentSibling.revision
+			targetTransport = independentSibling.candidate.Transport
+		}
+		for k, b := range restored {
+			if b.revision == targetRev || b.candidate.Transport != targetTransport {
+				continue
+			}
+			var retain []peer.Endpoint
+			if targetRev == cur.revision {
+				retain = ownedEndpoints
+			}
+			renewed, err := c.policy.prepareRevision(b.candidate, c.discoverer.cfg.Now, targetRev, retain)
+			if err != nil {
+				continue
+			}
+			renewed.RouteOrder = b.spec.RouteOrder
+			renewed.ExpiresAt = b.spec.ExpiresAt
+			b.spec, b.revision = renewed, targetRev
+			restored[k] = b
+		}
+		sameEp = targetRev == cur.revision && sameEndpoint(restored[key].spec.Peer, owned.spec.Peer)
+	}
 
 	if sameEp {
 		if spec, err := aggregateBindings(restored); err == nil {
@@ -1788,7 +1812,10 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 			}
 		}
 	}
-	// Endpoint or TLS config changed during replacement: release replacement
+	if _, err := aggregateBindings(restored); err != nil {
+		return
+	}
+	// Endpoint or profile changed during replacement: release replacement
 	// lease and re-acquire prior unexpired bindings (including siblings).
 	c.mu.Lock()
 	if c.owned[m.host] == owned {

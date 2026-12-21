@@ -4,9 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
-	"math/big"
-	"net"
 	"net/netip"
 	"os"
 	"sync/atomic"
@@ -19,10 +16,30 @@ import (
 	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
 
-type refreshTLSConn struct {
+type evidenceConn struct {
 	diam.Conn
-	state tls.ConnectionState
-	ctx   context.Context
+	state diam.SecurityState
+}
+
+func (c *evidenceConn) Security() diam.SecurityState { return c.state }
+func (c *evidenceConn) Closed() bool                 { return false }
+func (c *evidenceConn) Transport() diam.Transport {
+	if c.state.Kind == diam.SecurityDTLS {
+		return diam.DTLSOverSCTP
+	}
+	return diam.TLSOverTCP
+}
+func (c *evidenceConn) Streams() diam.StreamInfo { return diam.StreamInfo{} }
+
+func fixtureMetadata() *smpeer.Metadata {
+	return &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
+}
+func testCandidate(t Transport) Candidate {
+	return Candidate{Realm: "example.net", ApplicationID: 4, Transport: t, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: time.Now().Add(2 * time.Hour)}
+}
+func fixtureEvidence(server *tls.Config, local time.Time) diam.SecurityState {
+	leaf := server.Certificates[0].Leaf
+	return diam.SecurityStateFromTLS(tls.ConnectionState{HandshakeComplete: true, VerifiedChains: [][]*x509.Certificate{{leaf}}, PeerCertificates: []*x509.Certificate{leaf}}, true, local)
 }
 
 // Shorten watchdog recovery while leaving certificate and DNS expiry timers
@@ -36,89 +53,25 @@ func (refreshWatchdogClock) AfterFunc(delay time.Duration, callback func()) peer
 	return time.AfterFunc(delay, callback)
 }
 
-func (c *refreshTLSConn) Closed() bool                   { return false }
-func (c *refreshTLSConn) Connection() net.Conn           { return nil }
-func (c *refreshTLSConn) TLS() *tls.ConnectionState      { return &c.state }
-func (c *refreshTLSConn) Context() context.Context       { return c.ctx }
-func (c *refreshTLSConn) SetContext(ctx context.Context) { c.ctx = ctx }
-
 func TestTLSRetainedSelectionEvidence(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	serverTLS, clientTLS := fixtureTLS(t, []string{"peer.example.net"})
-	selected := clientTLS.Certificates[0]
-	clientTLS.Certificates = nil
-	clientTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &selected, nil }
-	policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
-	candidate := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
-	clock := func() time.Time { return now }
-	initial, evidence, err := policy.prepareWithEvidence(candidate, clock, nil)
+	server, client := fixtureTLS(t, []string{"peer.example.net"})
+	policy := Policy{TLS: clientProfile(client), Authorize: authorizeFixture}
+	spec, err := policy.prepare(testCandidate(TLS), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf := serverTLS.Certificates[0].Leaf
-	newConn := func() *refreshTLSConn {
-		return &refreshTLSConn{state: tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}}
-	}
-	meta := &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
-	if _, err = initial.Validate(newConn(), meta); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("missing callback selection accepted: %v", err)
-	}
-	if _, err = evidence.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-		t.Fatal(err)
-	}
-	first := newConn()
-	deadline, err := initial.Validate(first, meta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !deadline.Equal(selected.Leaf.NotAfter) {
-		t.Fatalf("initial selected credential deadline: %s, want %s", deadline, selected.Leaf.NotAfter)
-	}
-	if first.Context() == nil {
-		t.Fatal("connection lost selected credential context")
-	}
-	if saved, _ := first.Context().Value(clientExpiryKey{}).(time.Time); !saved.Equal(deadline) {
-		t.Fatalf("connection lost selected credential evidence: %s, want %s", saved, deadline)
-	}
-	refreshed, retained, err := policy.prepareWithEvidence(candidate, clock, evidence)
-	if err != nil || retained != evidence || refreshed.Peer.Endpoints[0].TLSConfig != initial.Peer.Endpoints[0].TLSConfig {
-		t.Fatalf("TLS callback and validator evidence separated: retained=%p old=%p err=%v", retained, evidence, err)
-	}
-	// Rotating to a shorter 30m credential bounds the newly authenticated
-	// connection to 30m without shortening the already-established connection
-	// (which keeps its own 60m pinned credential expiry across refreshes).
-	selected, _, _ = makeCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(10), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(30 * time.Minute), KeyUsage: x509.KeyUsageDigitalSignature}, nil, nil)
-	if _, err = initial.Peer.Endpoints[0].TLSConfig.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-		t.Fatal(err)
-	}
-	second := newConn()
-	if deadline, err = refreshed.Validate(second, meta); err != nil || !deadline.Equal(now.Add(30*time.Minute)) {
-		t.Fatalf("second connection with 30m rotated cert: deadline=%s err=%v", deadline, err)
-	}
-	if deadline, err = refreshed.Validate(first, meta); err != nil || !deadline.Equal(now.Add(time.Hour)) {
-		t.Fatalf("first connection lost its own pinned 60m expiry on refresh: deadline=%s err=%v", deadline, err)
-	}
-
-	// Rotating forward to a 45m credential lets a new connection use the full
-	// 45m lifetime rather than being permanently capped at 30m, while second
-	// keeps its own 30m expiry on refresh.
-	selected, _, _ = makeCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(11), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(45 * time.Minute), KeyUsage: x509.KeyUsageDigitalSignature}, nil, nil)
-	if _, err = initial.Peer.Endpoints[0].TLSConfig.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-		t.Fatal(err)
-	}
-	third := newConn()
-	if deadline, err = refreshed.Validate(third, meta); err != nil || !deadline.Equal(now.Add(45*time.Minute)) {
-		t.Fatalf("third connection capped by stale earlier rotation: deadline=%s want %s err=%v", deadline, now.Add(45*time.Minute), err)
-	}
-	if deadline, err = refreshed.Validate(second, meta); err != nil || !deadline.Equal(now.Add(30*time.Minute)) {
-		t.Fatalf("second connection lost its own pinned 30m expiry on refresh: deadline=%s err=%v", deadline, err)
-	}
-	fresh, freshEvidence, err := policy.prepareWithEvidence(candidate, clock, nil)
-	if err != nil || freshEvidence == evidence {
-		t.Fatalf("independent TLS configuration shared selection evidence: %v", err)
-	}
-	if _, err = fresh.Validate(newConn(), meta); !errors.Is(err, ErrUnauthorized) {
-		t.Fatalf("fresh connection borrowed another configuration's selection: %v", err)
+	now := time.Now()
+	for _, duration := range []time.Duration{20 * time.Minute, 45 * time.Minute, 30 * time.Minute} {
+		conn := &evidenceConn{state: fixtureEvidence(server, now.Add(duration))}
+		t.Run(duration.String(), func(t *testing.T) {
+			t.Parallel()
+			for range 2 {
+				deadline, err := spec.Validate(conn, fixtureMetadata())
+				if err != nil || !deadline.Equal(now.Add(duration)) {
+					t.Fatalf("connection deadline = %s, %v", deadline, err)
+				}
+			}
+		})
 	}
 }
 
@@ -134,7 +87,7 @@ func TestTLSCallbackRefreshReconnect(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		clientTLS.KeyLogWriter = log
+		serverTLS.KeyLogWriter = log
 	}
 	credential := clientTLS.Certificates[0]
 	clientTLS.Certificates = nil
@@ -174,7 +127,7 @@ func TestTLSCallbackRefreshReconnect(t *testing.T) {
 		}
 	})
 	admitted := make(chan diam.Conn, 16)
-	controller, err := NewController(d, manager, Policy{TLSConfig: clientTLS, Authorize: func(_ Candidate, conn diam.Conn, _ *smpeer.Metadata) error {
+	controller, err := NewController(d, manager, Policy{TLS: clientProfile(clientTLS), Authorize: func(_ Candidate, conn diam.Conn, _ *smpeer.Metadata) error {
 		select {
 		case admitted <- conn:
 		default:

@@ -25,7 +25,7 @@ func TestDialAuthorizationCannotCrossDeadline(t *testing.T) {
 	settings.OnHandshake = func(diam.Conn, *smpeer.Metadata) { callbacks.Add(1) }
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: settings, Policy: Policy{AllowPlaintext: true, Authorize: func(Candidate, diam.Conn, *smpeer.Metadata) error { ticks.Add(int64(2 * time.Minute)); return nil }}, Clock: &heldClock{}})
+	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: settings, Policy: Policy{External: developmentProtection(), Authorize: func(Candidate, diam.Conn, *smpeer.Metadata) error { ticks.Add(int64(2 * time.Minute)); return nil }}, Clock: &heldClock{}})
 	if conn != nil {
 		conn.Close()
 	}
@@ -47,7 +47,7 @@ func TestDialZeroTTLTransmitsNoCER(t *testing.T) {
 	resolver.answers[key] = answer
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{AllowPlaintext: true, Authorize: authorizeFixture}})
+	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{External: developmentProtection(), Authorize: authorizeFixture}})
 	if conn != nil {
 		conn.Close()
 	}
@@ -84,7 +84,7 @@ func TestPendingCapabilityExchangeEndsAtDNSDeadline(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{AllowPlaintext: true, Authorize: authorizeFixture}, MaxRetransmits: 10, RetransmitInterval: 5 * time.Second})
+		conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{External: developmentProtection(), Authorize: authorizeFixture}, MaxRetransmits: 10, RetransmitInterval: 5 * time.Second})
 		if conn != nil {
 			conn.Close()
 		}
@@ -121,7 +121,7 @@ func TestIncomingApplicationMustMatchDiscovery(t *testing.T) {
 	var messages atomic.Int32
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, _ := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: local, Policy: Policy{AllowPlaintext: true, Authorize: authorizeFixture}, Handler: diam.HandlerFunc(func(diam.Conn, *diam.Message) { messages.Add(1) })})
+	conn, _ := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{Settings: local, Policy: Policy{External: developmentProtection(), Authorize: authorizeFixture}, Handler: diam.HandlerFunc(func(diam.Conn, *diam.Message) { messages.Add(1) })})
 	if conn != nil {
 		defer conn.Close()
 	}

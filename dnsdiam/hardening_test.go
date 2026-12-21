@@ -93,7 +93,7 @@ func TestControllerConcurrentWatchPolicyIntersectionAndConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := controllerManager(t, time.Now, nil, nil)
-	c, err := NewController(d, m, Policy{TLSConfig: clientTLS, AllowPlaintext: true, Authorize: authorizeFixture})
+	c, err := NewController(d, m, Policy{TLS: clientProfile(clientTLS), External: developmentProtection(), Authorize: authorizeFixture})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestControllerSlowRealmDoesNotBlockUnrelatedRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := controllerManager(t, time.Now, nil, nil)
-	c, err := NewController(d, m, Policy{AllowPlaintext: true, Authorize: authorizeFixture, MaxConcurrentReconciliations: 4})
+	c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorizeFixture, MaxConcurrentReconciliations: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +281,7 @@ func TestControllerCancellationRollsBackOnlyOwnWork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c, err := NewController(d, m, Policy{AllowPlaintext: true, Authorize: authorizeFixture})
+		c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorizeFixture})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -397,7 +397,7 @@ func TestControllerReapsExpiredEnsureOnlyBindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewController(d, m, Policy{AllowPlaintext: true, Authorize: authorizeFixture, Clock: clock})
+	c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorizeFixture, Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,9 +445,9 @@ func TestControllerWatchRefreshObserverAndTargetPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, err := NewController(d, m, Policy{
-		AllowPlaintext: true,
-		Authorize:      authorizeFixture,
-		TargetPeers:    3,
+		External:    developmentProtection(),
+		Authorize:   authorizeFixture,
+		TargetPeers: 3,
 		OnRefresh: func(ev RefreshEvent) {
 			events <- ev
 		},
@@ -553,7 +553,7 @@ func TestDialExpiryConnPreservesFinalAnswerOnEarlyEOF(t *testing.T) {
 	defer cancel()
 	conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{
 		Settings: fixtureSettings("client.example.net", "example.net"),
-		Policy:   Policy{AllowPlaintext: true, Authorize: authorizeFixture},
+		Policy:   Policy{External: developmentProtection(), Authorize: authorizeFixture},
 		Handler:  handler,
 		Clock:    clock,
 	})
@@ -618,7 +618,7 @@ func TestDialConfigNilHandlerRejectsAndPropagatesClientFields(t *testing.T) {
 		defer cancel()
 		conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{
 			Settings:              fixtureSettings("client.example.net", "example.net"),
-			Policy:                Policy{AllowPlaintext: true, Authorize: authorizeFixture},
+			Policy:                Policy{External: developmentProtection(), Authorize: authorizeFixture},
 			MaxConcurrentHandlers: 2,
 			MaxQueuedHandlers:     8,
 		})
@@ -676,7 +676,7 @@ func TestDialConfigNilHandlerRejectsAndPropagatesClientFields(t *testing.T) {
 
 		conn1, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{
 			Settings:     fixtureSettings("client1.example.net", "example.net"),
-			Policy:       Policy{AllowPlaintext: true, Authorize: authorizeFixture},
+			Policy:       Policy{External: developmentProtection(), Authorize: authorizeFixture},
 			DecodeLimits: diam.DecodeLimits{MaxMessageBytes: 1 << 20, MaxAVPs: 256},
 			Watchdog:     userWD,
 		})
@@ -687,7 +687,7 @@ func TestDialConfigNilHandlerRejectsAndPropagatesClientFields(t *testing.T) {
 
 		conn2, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}}, DialConfig{
 			Settings:         fixtureSettings("client2.example.net", "example.net"),
-			Policy:           Policy{AllowPlaintext: true, Authorize: authorizeFixture},
+			Policy:           Policy{External: developmentProtection(), Authorize: authorizeFixture},
 			EnableWatchdog:   true,
 			WatchdogInterval: 6 * time.Second,
 			OnWatchdogConnEvent: func(c diam.Conn, ev sm.WatchdogEvent) {
@@ -868,17 +868,20 @@ func TestTLSSkipsUnusedStaticCertsWhenGetClientCertificateSet(t *testing.T) {
 		return &validDynamic, nil
 	}
 
-	policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
-	candidate := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
-	spec, evidence, err := policy.prepareWithEvidence(candidate, func() time.Time { return now }, nil)
+	policy, err := (Policy{TLS: clientProfile(clientTLS), Authorize: authorizeFixture}).freeze()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := evidence.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
+	selected, err := policy.TLS.X509.Identity.GetClientCertificateContext(t.Context(), &tls.CertificateRequestInfo{})
+	if err != nil || selected != &validDynamic {
+		t.Fatalf("selected wrong credential: %v", err)
+	}
+	candidate := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
+	spec, err := policy.prepare(candidate, func() time.Time { return now })
+	if err != nil {
 		t.Fatal(err)
 	}
-	leaf := serverTLS.Certificates[0].Leaf
-	conn := &refreshTLSConn{state: tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}}
+	conn := &evidenceConn{state: fixtureEvidence(serverTLS, validDynamic.Leaf.NotAfter)}
 	meta := &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
 	deadline, err := spec.Validate(conn, meta)
 	if err != nil {
@@ -931,9 +934,9 @@ func TestDiscoverPartialOnLimitAndSCTPMultihomePolicy(t *testing.T) {
 			ExpiresAt:     time.Now().Add(time.Minute),
 		}
 		pol := Policy{
-			AllowPlaintext: true,
-			SCTPMultihome:  true,
-			Authorize:      authorizeFixture,
+			External:      developmentProtection(),
+			SCTPMultihome: true,
+			Authorize:     authorizeFixture,
 			OrderAddresses: func(in []netip.Addr) []netip.Addr {
 				slices.Reverse(in)
 				return in
@@ -946,20 +949,20 @@ func TestDiscoverPartialOnLimitAndSCTPMultihomePolicy(t *testing.T) {
 		if len(spec.Peer.Endpoints) != 3 {
 			t.Fatalf("SCTP multihome endpoints = %+v, want 1 multihome + 2 single fallbacks", spec.Peer.Endpoints)
 		}
-		if got := spec.Peer.Endpoints[0].Address; got != "[2001:db8::1]/192.0.2.1:3868" {
-			t.Fatalf("primary multihome address = %q, want [2001:db8::1]/192.0.2.1:3868", got)
+		if got := spec.Peer.Endpoints[0].Endpoint.Address(); got.Port != 3868 || !slices.Equal(got.RemoteAddrs, cand.Addresses) {
+			t.Fatalf("primary multihome address = %+v", got)
 		}
-		// Permuted multihomed endpoint strings must compare equal in sameEndpoint.
-		other := peer.PeerConfig{
-			Host: datatype.DiameterIdentity(cand.Host),
-			Endpoints: []peer.Endpoint{
-				{Network: "sctp", Address: "192.0.2.1/[2001:db8::1]:3868"},
-				{Network: "sctp", Address: "192.0.2.1:3868"},
-				{Network: "sctp", Address: "[2001:db8::1]:3868"},
-			},
+		if got := spec.Peer.Endpoints[1].Endpoint.Address(); !slices.Equal(got.RemoteAddrs, cand.Addresses[1:]) {
+			t.Fatalf("wrong first fallback: %+v", got)
 		}
-		if !sameEndpoint(spec.Peer, other) {
-			t.Fatal("sameEndpoint treated permuted multihomed SCTP address sets as different")
+		unordered := pol
+		unordered.OrderAddresses = nil
+		other, err := unordered.prepare(cand, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sameEndpoint(spec.Peer, other.Peer) {
+			t.Fatal("permuted SCTP address sets differ")
 		}
 		// Reject OrderAddresses returning an address outside the DNS candidate.
 		badPol := pol
