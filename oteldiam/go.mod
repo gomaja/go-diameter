@@ -3,7 +3,7 @@ module github.com/gomaja/go-diameter/oteldiam
 go 1.26.0
 
 require (
-	github.com/gomaja/go-diameter v0.0.0-20261220193757-3ccb87bb1e89
+	github.com/gomaja/go-diameter v0.0.0-20261220233148-7ab087548ebd
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/log v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0

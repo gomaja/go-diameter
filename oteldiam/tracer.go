@@ -141,6 +141,7 @@ func WithRecordAnswerWrite(enabled bool) Option {
 }
 
 type metricsInstruments struct {
+	messageSize    metric.Int64Histogram
 	serverDuration metric.Float64Histogram
 	serverRequests metric.Int64Counter
 	clientDuration metric.Float64Histogram
@@ -148,23 +149,31 @@ type metricsInstruments struct {
 	protocolErrors metric.Int64Counter
 }
 
-func newMetricsInstruments(mp metric.MeterProvider) *metricsInstruments {
+func scopeMeter(mp metric.MeterProvider) metric.Meter {
+	return mp.Meter(ScopeName, metric.WithSchemaURL(semconv.SchemaURL))
+}
+
+func newMetricsInstruments(mp metric.MeterProvider) (*metricsInstruments, error) {
 	if mp == nil {
-		return nil
+		return nil, nil
 	}
-	meter := mp.Meter(ScopeName, metric.WithSchemaURL(semconv.SchemaURL))
-	sDur, _ := meter.Float64Histogram(ServerRequestDurationMetric, metric.WithUnit("s"), metric.WithDescription("Duration of handled inbound Diameter messages."))
-	sReq, _ := meter.Int64Counter(ServerRequestsMetric, metric.WithUnit("{message}"), metric.WithDescription("Number of handled inbound Diameter messages."))
-	cDur, _ := meter.Float64Histogram(ClientRequestDurationMetric, metric.WithUnit("s"), metric.WithDescription("Duration of outbound Diameter requests."))
-	cReq, _ := meter.Int64Counter(ClientRequestsMetric, metric.WithUnit("{request}"), metric.WithDescription("Number of outbound Diameter requests."))
-	pErr, _ := meter.Int64Counter(ProtocolErrorsMetric, metric.WithUnit("{error}"), metric.WithDescription("Number of observed Diameter protocol errors."))
+	meter := scopeMeter(mp)
+
+	sDur, serverDurationErr := meter.Float64Histogram(ServerRequestDurationMetric, metric.WithUnit("s"), metric.WithDescription("Duration of handled inbound Diameter messages."))
+	sReq, serverRequestsErr := meter.Int64Counter(ServerRequestsMetric, metric.WithUnit("{message}"), metric.WithDescription("Number of handled inbound Diameter messages."))
+	cDur, clientDurationErr := meter.Float64Histogram(ClientRequestDurationMetric, metric.WithUnit("s"), metric.WithDescription("Duration of outbound Diameter requests."))
+	cReq, clientRequestsErr := meter.Int64Counter(ClientRequestsMetric, metric.WithUnit("{request}"), metric.WithDescription("Number of outbound Diameter requests."))
+	pErr, protocolErrorsErr := meter.Int64Counter(ProtocolErrorsMetric, metric.WithUnit("{error}"), metric.WithDescription("Number of observed Diameter protocol errors."))
+	if err := errors.Join(serverDurationErr, serverRequestsErr, clientDurationErr, clientRequestsErr, protocolErrorsErr); err != nil {
+		return nil, err
+	}
 	return &metricsInstruments{
 		serverDuration: sDur,
 		serverRequests: sReq,
 		clientDuration: cDur,
 		clientRequests: cReq,
 		protocolErrors: pErr,
-	}
+	}, nil
 }
 
 // Tracer is a diam.Handler that starts a span for every message it serves,
@@ -220,7 +229,17 @@ func ownsConnections(h diam.Handler) bool {
 // resolved through each message's pinned DictionarySnapshot (falling back to
 // Dictionary when no snapshot is attached). Tracing does not add application
 // definitions to the shared, initially base-only dict.Default.
+// Metric setup failures are reported through otel.Handle and leave tracing
+// enabled. Use NewInstrumentation to receive those errors directly.
 func NewTracer(h diam.Handler, opts ...Option) *Tracer {
+	t, _, err := newTracer(h, opts...)
+	if err != nil {
+		otel.Handle(err)
+	}
+	return t
+}
+
+func newTracer(h diam.Handler, opts ...Option) (*Tracer, metric.MeterProvider, error) {
 	var cfg config
 	for _, opt := range opts {
 		if opt != nil {
@@ -233,16 +252,17 @@ func NewTracer(h diam.Handler, opts ...Option) *Tracer {
 	if cfg.loggerProvider == nil {
 		cfg.loggerProvider = otel.GetLoggerProvider()
 	}
+	metrics, err := newMetricsInstruments(cfg.meterProvider)
 	return &Tracer{
 		h:                 h,
 		tracer:            cfg.provider.Tracer(ScopeName, trace.WithSchemaURL(semconv.SchemaURL)),
 		logger:            cfg.loggerProvider.Logger(ScopeName, otellog.WithSchemaURL(semconv.SchemaURL)),
-		metrics:           newMetricsInstruments(cfg.meterProvider),
+		metrics:           metrics,
 		extract:           cfg.extract,
 		inject:            cfg.inject,
 		recordAnswerWrite: cfg.recordAnswerWrite,
 		ownsConns:         ownsConnections(h),
-	}
+	}, cfg.meterProvider, err
 }
 
 // TracerFunc traces f as NewTracer traces a handler.
@@ -304,11 +324,12 @@ func (t *Tracer) ServeDIAM(c diam.Conn, m *diam.Message) {
 	serveConn := c
 	if t.recordAnswerWrite && !t.ownsConns && c != nil && info.request {
 		obs = &observingConn{
-			Conn: c,
-			req:  *m.Header,
-			dict: m.Dictionary(),
-			snap: m.DictionarySnapshot(),
-			span: span,
+			Conn:    c,
+			req:     *m.Header,
+			dict:    m.Dictionary(),
+			snap:    m.DictionarySnapshot(),
+			span:    span,
+			metrics: t.metrics,
 		}
 		serveConn = obs
 	}
@@ -428,6 +449,9 @@ func (t *Tracer) Send(ctx context.Context, sender Sender, req *diam.Message) (an
 
 	ans, err = sender.Send(ctx, sendReq)
 	if err != nil {
+		if d, ok := writeDelivery(err); ok {
+			span.SetAttributes(d)
+		}
 		span.SetAttributes(semconv.ErrorTypeKey.String(classify(err)))
 		span.SetStatus(codes.Error, err.Error())
 		return ans, err
@@ -513,19 +537,19 @@ func (t *Tracer) recordProtocolError(ev diam.ProtocolErrorEvent) {
 	if ev.ReplyCode != 0 {
 		mAttrs = appendResultMetricAttrs(mAttrs, ResultCodeKey, ev.ReplyCode)
 	}
-	t.metrics.protocolErrors.Add(context.Background(), 1, metric.WithAttributes(mAttrs...))
+	t.metrics.protocolErrors.Add(context.Background(), 1, metric.WithAttributeSet(attribute.NewSet(mAttrs...)))
 }
 
 func (t *Tracer) recordServerMetrics(ctx context.Context, elapsed time.Duration, mAttrs []attribute.KeyValue) {
 	defer func() { _ = recover() }()
-	opt := metric.WithAttributes(mAttrs...)
+	opt := metric.WithAttributeSet(attribute.NewSet(mAttrs...))
 	t.metrics.serverRequests.Add(ctx, 1, opt)
 	t.metrics.serverDuration.Record(ctx, elapsed.Seconds(), opt)
 }
 
 func (t *Tracer) recordClientMetrics(ctx context.Context, elapsed time.Duration, mAttrs []attribute.KeyValue) {
 	defer func() { _ = recover() }()
-	opt := metric.WithAttributes(mAttrs...)
+	opt := metric.WithAttributeSet(attribute.NewSet(mAttrs...))
 	t.metrics.clientRequests.Add(ctx, 1, opt)
 	t.metrics.clientDuration.Record(ctx, elapsed.Seconds(), opt)
 }
@@ -697,10 +721,11 @@ func normalizeMetricError(err error) string {
 // to io.ErrShortWrite.
 type observingConn struct {
 	diam.Conn
-	req  diam.Header
-	dict *dict.Parser
-	snap *dict.Snapshot
-	span trace.Span
+	req     diam.Header
+	dict    *dict.Parser
+	snap    *dict.Snapshot
+	span    trace.Span
+	metrics *metricsInstruments
 
 	mu         sync.Mutex
 	ended      bool
@@ -768,6 +793,9 @@ func (c *observingConn) observe(b []byte, n int, writeErr error) {
 			c.recordObservation("", 0, false, effErr)
 			return
 		}
+		if c.metrics != nil && c.metrics.messageSize != nil {
+			c.metrics.recordSize(c.Conn, diam.DirectionOutbound, int64(h.MessageLength))
+		}
 		resKey, resCode, hasResCode := result(msg)
 		// The complete matching answer frame was written within b[:written];
 		// record its result (if any trailing bytes after this frame failed to
@@ -816,6 +844,9 @@ func (c *observingConn) recordObservation(resKey attribute.Key, resCode uint32, 
 	}
 	c.recorded = true
 	c.writeErr = effErr
+	if d, ok := writeDelivery(effErr); ok {
+		c.span.SetAttributes(d)
+	}
 	if hasResCode {
 		c.ansKey, c.ansCode, c.hasAnsCode = resKey, resCode, true
 		c.span.SetAttributes(resKey.Int64(int64(resCode)))
@@ -1027,6 +1058,7 @@ func (t *Tracer) start(c diam.Conn, m *diam.Message) (context.Context, trace.Spa
 	if c != nil {
 		attrs = append(attrs, peerAttrs(c.RemoteAddr())...)
 	}
+	attrs = append(attrs, t.inboundAttrs(c, m)...)
 	parentCtx := m.Context()
 	if t.extract != nil {
 		parentCtx = t.extract(parentCtx, m)

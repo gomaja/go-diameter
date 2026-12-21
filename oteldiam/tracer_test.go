@@ -18,7 +18,6 @@ import (
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
-	"github.com/gomaja/go-diameter/diam/diamtest"
 	"github.com/gomaja/go-diameter/diam/dict"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -107,13 +106,14 @@ func exchangeCER(t *testing.T, errc chan error, wait chan struct{}, cer, cea dia
 	smux := diam.NewServeMux()
 	smux.Handle("CER", cer)
 
-	srv := diamtest.NewServer(smux, parser)
+	srv, dial := testServer(t, smux, parser)
+	srv.Start()
 	defer srv.Close()
 
 	cmux := diam.NewServeMux()
 	cmux.HandleIdx(diam.CommandIndex{AppID: 0, Code: diam.CapabilitiesExchange, Request: false}, cea)
 
-	cli, err := diam.Dial(srv.Addr, cmux, parser)
+	cli, err := dial(cmux)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -607,12 +607,12 @@ func TestTracerPanicReachesServerLogger(t *testing.T) {
 	smux := diam.NewServeMux()
 	smux.Handle("CER", NewTracer(diam.HandlerFunc(panicsHandlingCER), WithTracerProvider(tp), WithLoggerProvider(lp)))
 	parser := newTestDictionary(dict.Base())
-	srv := diamtest.NewUnstartedServer(smux, parser)
+	srv, dial := testServer(t, smux, parser)
 	srv.Config.Logger = slog.New(slog.NewJSONHandler(logs, nil))
 	srv.Start()
 	defer srv.Close()
 
-	cli, err := diam.Dial(srv.Addr, diam.NewServeMux(), parser)
+	cli, err := dial(diam.NewServeMux())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -27,10 +27,7 @@ func tracerStateMachineConn(t *testing.T, timeout time.Duration) (net.Conn, *sm.
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := testListener(t)
 	logs := &lockedBuffer{}
 	srv := &diam.Server{Handler: NewTracer(state), Dict: testDict, Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}
 	done := make(chan error, 1)
@@ -48,7 +45,7 @@ func tracerStateMachineConn(t *testing.T, timeout time.Duration) (net.Conn, *sm.
 			t.Error("server did not stop")
 		}
 	})
-	c, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+	c, err := testDial(t, listener)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,10 +197,7 @@ func TestTracerWithRecordAnswerWritePreservesStateMachineIdentityAndObservesAppH
 		_, _ = ans.WriteTo(c)
 	}))
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln := testListener(t)
 	srv := &diam.Server{Handler: tr, Dict: testDict}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
@@ -219,7 +213,7 @@ func TestTracerWithRecordAnswerWritePreservesStateMachineIdentityAndObservesAppH
 		}
 	})
 
-	c, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	c, err := testDial(t, ln)
 	if err != nil {
 		t.Fatal(err)
 	}
