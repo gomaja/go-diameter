@@ -76,7 +76,7 @@ func (m *Manager) RemovePeer(ctx context.Context, host datatype.DiameterIdentity
 		return err
 	}
 	if a != nil {
-		m.retryRetiredRequests(retry)
+		m.scheduleRetries(retry)
 		if a.activeSession.Load() == nil && a.handlersInFlight.Load() == 0 {
 			// Interrupt a connecting actor even if it is waiting for a CER ID.
 			a.requestStop(cause)

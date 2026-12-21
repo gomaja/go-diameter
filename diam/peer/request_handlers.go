@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"net"
 	"runtime"
-	"sync"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/internal/base"
+	"github.com/gomaja/go-diameter/diam/internal/executor"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
 	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
@@ -91,171 +91,7 @@ type peerAppItem struct {
 	workDone func()
 }
 
-type submitStatus uint8
-
-const (
-	submitAdmitted submitStatus = iota
-	submitFull
-	submitClosed
-)
-
-// peerAppExecutor bounds concurrent application request handlers and queued
-// waiting requests using an O(1) geometric ring buffer. If a handler exits
-// abnormally via runtime.Goexit, a replacement worker drains remaining queued
-// items so concurrency slots and work-tracker tokens never leak.
-type peerAppExecutor struct {
-	controller *resource.Controller
-	mu         sync.Mutex
-	maxWorkers int
-	maxQueue   int
-	running    int
-	closed     bool
-	ring       []peerAppItem
-	head       int
-	count      int
-	runItem    func(peerAppItem)
-}
-
-func newPeerAppExecutor(maxWorkers, maxQueue int, runItem func(peerAppItem)) *peerAppExecutor {
-	if maxWorkers <= 0 {
-		maxWorkers = 64
-	}
-	if maxQueue <= 0 {
-		maxQueue = max(maxWorkers*4, 64)
-	}
-	return &peerAppExecutor{
-		maxWorkers: maxWorkers,
-		maxQueue:   maxQueue,
-		runItem:    runItem,
-	}
-}
-
-func (e *peerAppExecutor) pushLocked(item peerAppItem) {
-	if e.count == len(e.ring) {
-		newCap := min(max(len(e.ring)*2, 8), e.maxQueue)
-		next := make([]peerAppItem, newCap)
-		if e.count > 0 {
-			n := copy(next, e.ring[e.head:])
-			copy(next[n:], e.ring[:e.head])
-		}
-		e.ring = next
-		e.head = 0
-	}
-	tail := (e.head + e.count) % len(e.ring)
-	e.ring[tail] = item
-	e.count++
-}
-
-func (e *peerAppExecutor) popLocked() (peerAppItem, bool) {
-	if e.count == 0 {
-		return peerAppItem{}, false
-	}
-	item := e.ring[e.head]
-	e.ring[e.head] = peerAppItem{}
-	e.head++
-	if e.head == len(e.ring) {
-		e.head = 0
-	}
-	e.count--
-	if e.count == 0 {
-		e.head = 0
-	}
-	return item, true
-}
-
-func (e *peerAppExecutor) submit(item peerAppItem) submitStatus {
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return submitClosed
-	}
-	if e.controller != nil {
-		work, err := e.controller.Admit(context.Background(), nil, int64(item.msg.Len()), e.running >= e.maxWorkers, true)
-		if err != nil {
-			e.mu.Unlock()
-			return submitFull
-		}
-		item.work = work
-	}
-	if e.running < e.maxWorkers {
-		e.running++
-		e.mu.Unlock()
-		go e.worker(item)
-		return submitAdmitted
-	}
-	if e.count >= e.maxQueue {
-		item.work.Release()
-		e.mu.Unlock()
-		return submitFull
-	}
-	e.pushLocked(item)
-	e.mu.Unlock()
-	return submitAdmitted
-}
-
-func (e *peerAppExecutor) closeAndDrain() []peerAppItem {
-	e.mu.Lock()
-	e.closed = true
-	if e.count == 0 {
-		e.mu.Unlock()
-		return nil
-	}
-	dropped := make([]peerAppItem, 0, e.count)
-	for {
-		item, ok := e.popLocked()
-		if !ok {
-			break
-		}
-		dropped = append(dropped, item)
-	}
-	e.ring = nil
-	e.mu.Unlock()
-	return dropped
-}
-
-func (e *peerAppExecutor) worker(first peerAppItem) {
-	item := first
-	normalReturn := false
-	defer func() {
-		if normalReturn {
-			return
-		}
-		e.mu.Lock()
-		if e.closed {
-			e.running--
-			e.mu.Unlock()
-			return
-		}
-		next, ok := e.popLocked()
-		if !ok {
-			e.running--
-			e.mu.Unlock()
-			return
-		}
-		e.mu.Unlock()
-		go e.worker(next)
-	}()
-	for {
-		e.runItem(item)
-		e.mu.Lock()
-		if e.closed {
-			e.running--
-			normalReturn = true
-			e.mu.Unlock()
-			return
-		}
-		next, ok := e.popLocked()
-		if !ok {
-			e.running--
-			normalReturn = true
-			e.mu.Unlock()
-			return
-		}
-		item = next
-		e.mu.Unlock()
-	}
-}
-
+type peerAppExecutor = executor.Executor[peerAppItem]
 type peerOverloadExecutor = peerAppExecutor
 
 func trackConnectionWork(c diam.Conn) (func(), bool) {
@@ -285,10 +121,26 @@ func (s *session) appExecutor() *peerAppExecutor {
 				}
 			}
 		}
-		s.appExec = newPeerAppExecutor(n, q, s.runRequestHandler)
-		s.appExec.controller = s.m.cfg.Runtime.ResourceController()
+		if q <= 0 {
+			q = max(n*4, 64)
+		}
+		hooks := executor.Hooks[peerAppItem]{
+			Panic: s.logRequestPanic,
+			Release: func(item peerAppItem) {
+				item.work.Release()
+				s.finishRequest(item.workDone)
+			},
+		}
+		if c := s.m.cfg.Runtime.ResourceController(); c != nil {
+			hooks.Admit = func(item peerAppItem, queued bool) (peerAppItem, bool) {
+				work, err := c.Admit(context.Background(), nil, int64(item.msg.Len()), queued, true)
+				item.work = work
+				return item, err == nil
+			}
+		}
+		s.appExec = executor.New(n, q, s.runRequestHandler, hooks)
 		if s.execClosed {
-			s.appExec.closeAndDrain()
+			s.appExec.Stop()
 		}
 	}
 	return s.appExec
@@ -299,9 +151,9 @@ func (s *session) overloadExecutor() *peerOverloadExecutor {
 	defer s.execMu.Unlock()
 	if s.overloadExec == nil {
 		capSize := max(s.m.applicationQueueCap()*2, 64)
-		s.overloadExec = newPeerAppExecutor(1, capSize, s.runOverloadRejection)
+		s.overloadExec = executor.New(1, capSize, s.runOverloadRejection, executor.Hooks[peerAppItem]{})
 		if s.execClosed {
-			s.overloadExec.closeAndDrain()
+			s.overloadExec.Stop()
 		}
 	}
 	return s.overloadExec
@@ -315,14 +167,10 @@ func (s *session) closeExecutors() []peerAppItem {
 	s.execMu.Unlock()
 	var droppedApp []peerAppItem
 	if appExec != nil {
-		droppedApp = appExec.closeAndDrain()
-		for _, item := range droppedApp {
-			item.work.Release()
-			s.finishRequest(item.workDone)
-		}
+		droppedApp = appExec.Stop()
 	}
 	if overloadExec != nil {
-		for _, item := range overloadExec.closeAndDrain() {
+		for _, item := range overloadExec.Stop() {
 			if item.workDone != nil {
 				item.workDone()
 			}
@@ -354,13 +202,13 @@ func (s *session) dispatchRequestWithWork(msg *diam.Message, workDone func()) {
 	if workDone == nil {
 		workDone, _ = trackConnectionWork(s.c)
 	}
-	switch s.appExecutor().submit(peerAppItem{msg: msg, workDone: workDone}) {
-	case submitAdmitted:
+	switch s.appExecutor().Submit(peerAppItem{msg: msg, workDone: workDone}) {
+	case executor.Admitted:
 		return
-	case submitClosed:
+	case executor.Closed:
 		drop(workDone)
 		return
-	case submitFull:
+	case executor.Full:
 		s.m.logFailure(s, msg, "", slog.LevelWarn, "peer: request handler queue full; rejecting request", ErrQueueFull)
 		// Transfer workDone seamlessly to the overload writer before releasing
 		// the request handler reservation so transport shutdown waits for the
@@ -382,25 +230,22 @@ func (s *session) finishRequest(workDone func()) {
 	s.m.wg.Done()
 }
 
+func (s *session) logRequestPanic(item peerAppItem, value any) {
+	stack := make([]byte, panicStackSize)
+	stack = stack[:runtime.Stack(stack, false)]
+	host := ""
+	if a, _ := s.binding(); a != nil {
+		host = string(a.cfg.Host)
+	}
+	s.m.logger().LogAttrs(item.msg.Context(), slog.LevelError, "peer: panic in request handler",
+		slog.String("peer_host", host), slog.Any("panic", value),
+		slog.String("stack", string(stack)), slog.Any("message", item.msg))
+}
+
 func (s *session) runRequestHandler(item peerAppItem) {
-	defer s.finishRequest(item.workDone)
-	defer item.work.Release()
 	if item.work.Start(s.closed) != nil {
 		return
 	}
-	defer func() {
-		if value := recover(); value != nil {
-			stack := make([]byte, panicStackSize)
-			stack = stack[:runtime.Stack(stack, false)]
-			host := ""
-			if a, _ := s.binding(); a != nil {
-				host = string(a.cfg.Host)
-			}
-			s.m.logger().LogAttrs(item.msg.Context(), slog.LevelError, "peer: panic in request handler",
-				slog.String("peer_host", host), slog.Any("panic", value),
-				slog.String("stack", string(stack)), slog.Any("message", item.msg))
-		}
-	}()
 	if handler, found := s.m.handlerMux.Handler(item.msg); found {
 		if d := s.m.duplicates; d != nil {
 			d.serve(s, handler, item.msg)
@@ -442,13 +287,13 @@ func (s *session) enqueueOverloadRejectionWithWork(msg *diam.Message, workDone f
 	if workDone == nil {
 		workDone, _ = trackConnectionWork(s.c)
 	}
-	switch s.overloadExecutor().submit(peerAppItem{msg: msg, workDone: workDone}) {
-	case submitAdmitted:
+	switch s.overloadExecutor().Submit(peerAppItem{msg: msg, workDone: workDone}) {
+	case executor.Admitted:
 		return
-	case submitClosed:
+	case executor.Closed:
 		releaseWork()
 		s.m.wg.Done()
-	case submitFull:
+	case executor.Full:
 		releaseWork()
 		s.m.wg.Done()
 		s.m.logFailure(s, msg, "", slog.LevelWarn, "peer: overload error writer saturated; dropping overload response", ErrQueueFull)

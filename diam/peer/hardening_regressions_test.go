@@ -110,17 +110,13 @@ func assertCleanAccounting(t *testing.T, m *Manager, extra ...*session) {
 		overloadExec := s.overloadExec
 		s.execMu.Unlock()
 		if appExec != nil {
-			appExec.mu.Lock()
-			running, count := appExec.running, appExec.count
-			appExec.mu.Unlock()
+			running, count := appExec.Stats()
 			if running != 0 || count != 0 {
 				t.Fatalf("appExec running=%d count=%d, want 0/0", running, count)
 			}
 		}
 		if overloadExec != nil {
-			overloadExec.mu.Lock()
-			running, count := overloadExec.running, overloadExec.count
-			overloadExec.mu.Unlock()
+			running, count := overloadExec.Stats()
 			if running != 0 || count != 0 {
 				t.Fatalf("overloadExec running=%d count=%d, want 0/0", running, count)
 			}
@@ -2863,9 +2859,7 @@ func TestManagerCloseDeadlineNotBlockedBySlowLogger(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		exec := s1.appExecutor()
-		exec.mu.Lock()
-		q := exec.count
-		exec.mu.Unlock()
+		_, q := exec.Stats()
 		if q >= 1 {
 			break
 		}

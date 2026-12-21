@@ -524,8 +524,10 @@ func TestInlineApplicationControlReplies(t *testing.T) {
 		if !handled.Load() || exec == nil {
 			t.Fatal("blocked DWA prevented independent application dispatch")
 		}
-		if exec.running != 1 || exec.count != count-1 || exec.count > exec.maxQueue {
-			t.Fatalf("DWA workers=%d queue=%d/%d", exec.running, exec.count, exec.maxQueue)
+		running, queued := exec.Stats()
+		_, capacity := exec.Limits()
+		if running != 1 || queued != count-1 || queued > capacity {
+			t.Fatalf("DWA workers=%d queue=%d/%d", running, queued, capacity)
 		}
 		for range count {
 			if m := p.read(t); m.Header.CommandCode != diam.DeviceWatchdog || !testResultCode(m, diam.Success) {

@@ -432,18 +432,22 @@ func decodeFrame(raw []byte, dictionary *dict.Parser, snapshot *dict.Snapshot, l
 	if err := m.decodeBody(raw[HeaderLength:], cmd, snapshot, limits); err != nil {
 		return m, err
 	}
-	if snapshot.Strict() && m.DecodeErr != nil {
+	return m, m.strictDecodeError()
+}
+
+func (m *Message) strictDecodeError() error {
+	if m.snapshot.Strict() && m.DecodeErr != nil {
 		var decodeErr *avpDecodeError
 		if m.Header.CommandFlags&RequestFlag != 0 && errors.As(m.DecodeErr, &decodeErr) {
-			return m, &MessageError{
+			return &MessageError{
 				ResultCode: decodeErr.resultCode,
 				FailedAVP:  decodeErr.failedAVP,
 				Err:        m.DecodeErr,
 			}
 		}
-		return m, m.DecodeErr
+		return m.DecodeErr
 	}
-	return m, nil
+	return nil
 }
 
 // TransportInfo returns a copy of the received record metadata.

@@ -88,8 +88,34 @@ var ErrQueueFull = diam.ErrQueueFull
 
 var errQueueFull = ErrQueueFull
 
+// queueCharge follows a single channel entry, never the pending request
+// (which can have several legs). Only its receiver or a failed enqueue
+// releases it. Store the admission size so later edits cannot change the debit.
+type queueCharge struct {
+	permit *resource.Permit
+	size   int64
+}
+
+// Both producers hold ingressMu. Consumers can only lower the balance.
+func (s *session) chargeQueue(size int64) (queueCharge, error) {
+	if limit := s.m.cfg.Limits.MaxQueuedBytes; limit > 0 && size > limit-s.queuedBytes.Load() {
+		return queueCharge{}, ErrQueueFull
+	}
+	p, err := s.m.cfg.Runtime.ResourceController().Acquire(context.Background(), s.closed, resource.Queued, size, resource.Reject)
+	if err != nil {
+		return queueCharge{}, errors.Join(ErrQueueFull, err)
+	}
+	s.queuedBytes.Add(size)
+	return queueCharge{permit: p, size: size}, nil
+}
+
+func (s *session) releaseQueue(q queueCharge) {
+	q.permit.Release()
+	s.queuedBytes.Add(-q.size)
+}
+
 type writeRequest struct {
-	queued         *resource.Permit
+	queued         queueCharge
 	protocolToken  uint64
 	protocolSource protocol.Input
 	msg            *diam.Message
@@ -103,7 +129,7 @@ type writeRequest struct {
 	replyDelivery  *protocolDelivery
 }
 type incoming struct {
-	queued     *resource.Permit
+	queued     queueCharge
 	receivedAt time.Time
 	sequence   uint64
 	msg        *diam.Message
@@ -187,6 +213,7 @@ type session struct {
 	beforePublication     func(*diam.Message)
 	beforeInFlightScan    func() // observes drain inspection in tests; nil in use
 	ingressMu             sync.Mutex
+	queuedBytes           atomic.Int64
 	ingressSequence       uint64 // guarded by ingressMu; successful admissions only
 	ingressClosed         bool
 	ingress               chan incoming
@@ -252,12 +279,17 @@ func (s *session) enqueueIncoming(in incoming) (result error) {
 	if s.ingressClosed || s.isRetired() {
 		return net.ErrClosed
 	}
-	if in.msg != nil && s.m.cfg.Runtime != nil {
-		p, err := s.m.cfg.Runtime.ResourceController().Acquire(context.Background(), s.closed, resource.Queued, int64(in.msg.Len()), resource.Reject)
-		if err != nil {
-			return errors.Join(errQueueFull, err)
+	if in.msg != nil {
+		size := in.msg.Len()
+		// A malformed frame can have only a partially decoded AVP tree.
+		if in.err != nil && in.msg.Header != nil {
+			size = max(size, int(in.msg.Header.MessageLength))
 		}
-		in.queued = p
+		q, err := s.chargeQueue(int64(size))
+		if err != nil {
+			return err
+		}
+		in.queued = q
 	}
 	in.receivedAt = s.m.now()
 	in.sequence = s.ingressSequence + 1
@@ -266,7 +298,7 @@ func (s *session) enqueueIncoming(in incoming) (result error) {
 		s.ingressSequence = in.sequence
 		return nil
 	default:
-		in.queued.Release()
+		s.releaseQueue(in.queued)
 		return errQueueFull
 	}
 }
@@ -287,7 +319,7 @@ func (s *session) dispatch() {
 		}
 	}()
 	dispatch := func(in incoming) {
-		in.queued.Release()
+		s.releaseQueue(in.queued)
 		if s.isRetired() {
 			if in.delivery != nil {
 				in.delivery.finish()
@@ -370,7 +402,8 @@ func (s *session) sendWrite(w writeRequest) (result error) {
 	if w.msg == nil {
 		return ErrInvalidRequest
 	}
-	if err := diam.CheckMessageSize(s.c, w.msg.Len()); err != nil {
+	size := w.msg.Len()
+	if err := diam.CheckMessageSize(s.c, size); err != nil {
 		return err
 	}
 	if s.beforeAdmission != nil {
@@ -392,13 +425,11 @@ func (s *session) sendWrite(w writeRequest) (result error) {
 	if w.pending != nil && s.appWriteLimit > 0 && len(s.writes) >= s.appWriteLimit {
 		return ErrQueueFull
 	}
-	if s.m.cfg.Runtime != nil {
-		p, err := s.m.cfg.Runtime.ResourceController().Acquire(context.Background(), s.closed, resource.Queued, int64(w.msg.Len()), resource.Reject)
-		if err != nil {
-			return errors.Join(ErrQueueFull, err)
-		}
-		w.queued = p
+	q, err := s.chargeQueue(int64(size))
+	if err != nil {
+		return err
 	}
+	w.queued = q
 	if w.closeAfter {
 		// A queued terminal answer must veto renewal even while its writer
 		// is stalled (RFC 6733 §§2.5, 5.3, 7.1.3).
@@ -408,7 +439,7 @@ func (s *session) sendWrite(w writeRequest) (result error) {
 	case s.writes <- w:
 		return nil
 	default:
-		w.queued.Release()
+		s.releaseQueue(w.queued)
 		return ErrQueueFull
 	}
 }
@@ -547,7 +578,7 @@ func (s *session) writer() {
 		for {
 			select {
 			case w := <-s.writes:
-				w.queued.Release()
+				s.releaseQueue(w.queued)
 				if w.protocolToken != 0 {
 					s.finishProtocolWriter(w, protocol.SkippedStage, 0, diam.ErrConnectionRetired)
 				}
@@ -561,7 +592,7 @@ func (s *session) writer() {
 		case <-s.closed:
 			return
 		case w := <-s.writes:
-			w.queued.Release()
+			s.releaseQueue(w.queued)
 			if s.writeOne(w) {
 				return
 			}
@@ -767,7 +798,12 @@ func isMessageLocalWriteError(err error, c diam.Conn) bool {
 // callback scheduling. Expiry belongs to this generation, never its replacement.
 func (s *session) securityLive() bool {
 	until := s.security.ValidUntil
-	return until.IsZero() || s.m.cfg.Now().Before(until)
+	return until.IsZero() || s.m.clockNow().Before(until)
+}
+
+func (s *session) securityLiveAt(now time.Time) bool {
+	until := s.security.ValidUntil
+	return until.IsZero() || now.Before(until)
 }
 
 func (s *session) watch() {

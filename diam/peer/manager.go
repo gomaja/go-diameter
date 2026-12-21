@@ -41,6 +41,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/base"
+	"github.com/gomaja/go-diameter/diam/internal/executor"
 	"github.com/gomaja/go-diameter/diam/internal/observe"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
@@ -103,6 +104,10 @@ type Limits struct {
 	// (additional capacity is reserved for base protocol control frames).
 	// Zero defaults to Events; negative values are rejected by New.
 	WriteQueue int
+	// MaxQueuedBytes bounds the combined wire bytes waiting in a session's
+	// ingress and write queues. Zero uses DefaultServerLimits().MaxQueuedBytes.
+	// A shared Runtime also enforces its aggregate limit across sessions.
+	MaxQueuedBytes int64
 	// ApplicationQueue sizes each session's bounded waiting queue for inbound
 	// application requests when HandlersPerConnection are all busy.
 	// Zero defaults to max(HandlersPerConnection*4, 64); negative values are
@@ -283,6 +288,7 @@ type Manager struct {
 	events                diam.EventLogger
 	failovers, reconnects atomic.Uint64
 	abortPool             *resource.Pool
+	retries               *executor.Executor[retryTask]
 	transport.ProtocolControlMarker
 	transport.DictionarySnapshot
 	handlerMux       *diam.ServeMux
@@ -419,8 +425,11 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Limits.Events <= 0 {
 		cfg.Limits.Events = 64
 	}
-	if cfg.Limits.IngressQueue < 0 || cfg.Limits.WriteQueue < 0 || cfg.Limits.ApplicationQueue < 0 || cfg.Limits.ObserverQueue < 0 {
+	if cfg.Limits.MaxQueuedBytes < 0 || cfg.Limits.IngressQueue < 0 || cfg.Limits.WriteQueue < 0 || cfg.Limits.ApplicationQueue < 0 || cfg.Limits.ObserverQueue < 0 {
 		return nil, errors.New("peer: queue limits must be non-negative")
+	}
+	if cfg.Limits.MaxQueuedBytes == 0 {
+		cfg.Limits.MaxQueuedBytes = diam.DefaultServerLimits().MaxQueuedBytes
 	}
 	if cfg.Limits.IngressQueue == 0 {
 		cfg.Limits.IngressQueue = cfg.Limits.Events
@@ -475,6 +484,11 @@ func New(cfg Config) (*Manager, error) {
 		m.abortPool = cfg.Runtime.AbortPool()
 	}
 	m.closingCh = make(chan struct{})
+	// One full peer or the default aggregate pending window can transfer
+	// at once. The ring grows on demand and idle workers exit.
+	m.retries = executor.New(min(runtime.GOMAXPROCS(0), 16),
+		max(cfg.Limits.PendingPerPeer, diam.DefaultServerLimits().MaxPendingRequests),
+		m.runRetry, executor.Hooks[retryTask]{})
 	if opts := cfg.DuplicateSuppression; opts != nil {
 		m.duplicates = &duplicateSuppressor{owner: m, cfg: *opts, entries: make(map[duplicateKey]*duplicateEntry)}
 	}
@@ -850,13 +864,22 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	return nil
 }
-func (m *Manager) Peers() []PeerSnapshot {
+
+// snapshotActors copies membership only. Sampling an actor can invoke the
+// configured clock or query a live transport and must run outside m.mu.
+func (m *Manager) snapshotActors() ([]*actor, int) {
 	m.mu.RLock()
 	actors := make([]*actor, 0, len(m.peers))
 	for _, a := range m.peers {
 		actors = append(actors, a)
 	}
+	sessions := len(m.sessions)
 	m.mu.RUnlock()
+	return actors, sessions
+}
+
+func (m *Manager) Peers() []PeerSnapshot {
+	actors, _ := m.snapshotActors()
 	out := make([]PeerSnapshot, len(actors))
 	for i, a := range actors {
 		out[i] = a.snapshot()
@@ -988,6 +1011,12 @@ func (m *Manager) Close(ctx context.Context, cause sm.DisconnectCause) error {
 		actors = append(actors, a)
 	}
 	m.mu.Unlock()
+	// Detached unsent requests are absent from failoverAllPending. Settle
+	// them before waiting for actors, even if a running retry is stalled.
+	for _, task := range m.retries.Stop() {
+		m.complete(task.request, nil, ErrFailover)
+		m.wg.Done()
+	}
 	for _, a := range actors {
 		a.requestStop(cause)
 	}

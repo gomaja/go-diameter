@@ -381,9 +381,7 @@ func TestRequestHandlerGoexitPreservesCapacity(t *testing.T) {
 	queueDeadline := time.Now().Add(2 * time.Second)
 	for {
 		exec := activeSess.appExecutor()
-		exec.mu.Lock()
-		queued := exec.count
-		exec.mu.Unlock()
+		_, queued := exec.Stats()
 		if queued >= 1 {
 			break
 		}

@@ -105,7 +105,7 @@ func TestManagerRequestHandlerLimitDefault(t *testing.T) {
 			if want <= 0 {
 				want = 64
 			}
-			if got := s.appExecutor().maxWorkers; got != want {
+			if got, _ := s.appExecutor().Limits(); got != want {
 				t.Fatalf("handler capacity=%d want %d", got, want)
 			}
 		})
@@ -270,9 +270,7 @@ func TestManagerHandlerNilDeliveryDispatch(t *testing.T) {
 		<-done
 		synctest.Wait()
 		exec := s.appExecutor()
-		exec.mu.Lock()
-		running, queued := exec.running, exec.count
-		exec.mu.Unlock()
+		running, queued := exec.Stats()
 		if s.protocolInFlight() || s.handlersInFlight.Load() != 0 || running != 0 || queued != 0 {
 			t.Fatal("handler accounting or slot leaked")
 		}
