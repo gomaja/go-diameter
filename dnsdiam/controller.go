@@ -1083,6 +1083,39 @@ func (c *Controller) restoreHostBindingsLockedHost(hostKey string, priorBindings
 	if len(filtered) == 0 {
 		return
 	}
+	// If credentials rotated before restoration, rebind surviving bindings to
+	// the live revision with shared fresh endpoints so re-acquisition does not
+	// fail the stale-revision check in prepareRevision.
+	var sharedEndpoints []peer.Endpoint
+	var sharedTransport Transport
+	var liveRev uint64
+	rebind := false
+	for _, b := range filtered {
+		if r := c.policy.revision(b.candidate.Transport); r != b.revision {
+			rebind = true
+			liveRev = r
+			sharedTransport = b.candidate.Transport
+			break
+		}
+	}
+	if rebind {
+		for k, b := range filtered {
+			if b.candidate.Transport != sharedTransport || b.revision == liveRev {
+				continue
+			}
+			renewed, err := c.policy.prepareRevision(b.candidate, c.discoverer.cfg.Now, liveRev, sharedEndpoints)
+			if err != nil {
+				return
+			}
+			if sharedEndpoints == nil {
+				sharedEndpoints = renewed.Peer.Endpoints
+			}
+			renewed.RouteOrder = b.spec.RouteOrder
+			renewed.ExpiresAt = b.spec.ExpiresAt
+			b.spec, b.revision = renewed, liveRev
+			filtered[k] = b
+		}
+	}
 	aggregate, err := aggregateBindings(filtered)
 	if err != nil {
 		return

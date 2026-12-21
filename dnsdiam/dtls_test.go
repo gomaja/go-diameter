@@ -565,3 +565,90 @@ func TestDTLSRevisionRollbackPreservesSiblings(t *testing.T) {
 		t.Fatalf("rollback did not keep coherent live revision 1: owned=%v rev4=%d rev1=%d", owned != nil, rev4, rev1)
 	}
 }
+
+func TestRestoreSiblingBindingAfterFailedRotation(t *testing.T) {
+	serverTLS, clientTLS := fixtureTLS(t, []string{"example.net", "_diameters._tcp.example.net", "_alternate._tcp.example.net", "peer.example.net"})
+	addr := fixturePeer(t, controllerSettings("peer.example.net", "example.net"), serverTLS, nil)
+	d := liveDiscovery(t, addr, TLS)
+	r := d.cfg.Resolver.(*fakeResolver)
+	key := lookupKey{"example.net.", TypeNAPTR}
+	answer := r.answers[key]
+	answer.Records = append(answer.Records, nap(key.name, "aaa+ap1:diameter.tls.tcp", "s", "_alternate._tcp.example.net.", 600))
+	r.answers[key] = answer
+	srvAnswer := r.answers[lookupKey{"_diameters._tcp.example.net.", TypeSRV}]
+	srvCopy := srvAnswer
+	srvCopy.Records = append([]Record(nil), srvAnswer.Records...)
+	for i := range srvCopy.Records {
+		srvCopy.Records[i].Name = "_alternate._tcp.example.net."
+	}
+	r.answers[lookupKey{"_alternate._tcp.example.net.", TypeSRV}] = srvCopy
+
+	m, err := peer.New(peer.Config{Settings: controllerSettings("client.example.net", "example.net"), Timers: peer.Timers{Closing: 50 * time.Millisecond}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := m.Close(ctx, sm.DisconnectRebooting); err != nil {
+			t.Error(err)
+		}
+	})
+	var rev atomic.Uint64
+	prof := clientProfile(clientTLS)
+	prof.Revision = rev.Load
+	c, err := NewController(d, m, Policy{
+		TLS: prof,
+		Authorize: func(cand Candidate, conn diam.Conn, meta *smpeer.Metadata) error {
+			if rev.Load() > 0 && cand.ApplicationID == 4 {
+				return ErrUnauthorized
+			}
+			return authorizeFixture(cand, conn, meta)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := c.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, app := range []uint32{4, 1} {
+		if err := c.Ensure(t.Context(), "example.net", app); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Rotate credentials to revision 1; app 4 is rejected on revision 1 while
+	// sibling app 1 remains valid and must be restored against live revision 1.
+	rev.Store(1)
+	bkey := bindingKey{"example.net", 4}
+	res, err := d.Discover(t.Context(), Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TLS}})
+	if err != nil || len(res) == 0 {
+		t.Fatalf("discover: %+v %v", res, err)
+	}
+	if _, err := c.installHost(t.Context(), bkey, "peer.example.net", 0, res[0], true); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("installHost err = %v, want ErrUnauthorized", err)
+	}
+	if m.HasRoute("example.net", 4) {
+		t.Fatal("rejected app 4 route still present")
+	}
+	if !m.HasRoute("example.net", 1) {
+		t.Fatal("failed rotation dropped unaffected sibling app 1 route")
+	}
+	c.mu.Lock()
+	owned := c.owned["peer.example.net"]
+	var rev1 uint64
+	if owned != nil {
+		rev1 = owned.bindings[bindingKey{"example.net", 1}].revision
+	}
+	c.mu.Unlock()
+	if owned == nil || rev1 != 1 {
+		t.Fatalf("sibling binding revision = %d (owned=%v), want 1", rev1, owned != nil)
+	}
+}
