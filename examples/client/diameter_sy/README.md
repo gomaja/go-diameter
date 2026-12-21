@@ -1,7 +1,6 @@
 # Diameter Sy interface
 
-This example is based on go-diameter project and extension of client example to work with diameter sy interface.
-
-`diameter_sy.xml` file contains necessary AVPs for `Spending Limit Request` and `Spending Limit Answer`.
-
-To test the functionality, you have to use configured proper diameter sy server, for testing I have used seagull.
+Run against a Sy server with `-hello` to send a Spending-Limit-Request and
+wait for a Spending-Limit-Answer. The client loads `sy.Dictionary()` directly.
+Use `-ssl` for TLS over TCP. For SCTP with mutual DTLS, see
+[examples/dtls_sctp](../../dtls_sctp).

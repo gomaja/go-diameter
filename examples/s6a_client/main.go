@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// Diameter S6A client example.
+// Diameter S6A client example. Use an isolated lab or protect the transport with IPsec.
 package main
 
 /* NOTE: If you are using OAI HSS for testing - Update oai_db database:

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 package main
 
-// Base Diameter SCTP client example.
+// Base Diameter SCTP client example. Use an isolated lab or protect the transport with IPsec.
 
 import (
 	"flag"
@@ -20,7 +20,7 @@ import (
 )
 
 var addr = flag.String("addr", "192.168.60.145:3868", "server address in form of ip:port to connect to")
-var laddr = flag.String("laddr", "", "local address in form of [ip]:port to bind Dailer to")
+var laddr = flag.String("laddr", "", "local address in form of [ip]:port to bind the dialer to")
 var host = flag.String("diam_host", "magma-oai.openair4G.eur", "diameter identity host")
 var realm = flag.String("diam_realm", "openair4G.eur", "diameter identity realm")
 var vendorID = flag.Uint("vendor", 10415, "Vendor ID")

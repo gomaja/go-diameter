@@ -43,12 +43,16 @@ github.com/gomaja/go-sctp@main`.
   AVPs, dictionaries, handlers, clients, and servers.
 - Tracks the current Diameter RFC set and verified errata instead of relying on
   obsolete RFC references.
-- Uses `github.com/gomaja/go-sctp` for Linux SCTP support, with TCP and TLS
-  support available through the standard Go networking stack.
-- Writes structured `log/slog` records to a logger you inject.
-- Ships with practical examples for clients, servers, SCTP, snooping, grouped
-  AVPs, S6a, Wireshark dictionary conversion, and benchmarking, plus the
-  supported `oteldiam` module for OpenTelemetry tracing.
+- Supports TLS/TCP and externally protected TCP and SCTP. On Linux,
+  `github.com/gomaja/go-dtls-sctp` provides native DTLS/SCTP (RFC 6083,
+  updated by RFC 8996).
+- Keeps custom decoders in an immutable `datatype.DecoderRegistry` and shares
+  admission limits across listeners and dialers through `diam.Runtime`.
+- Exposes typed `diam.Observer` events, local diagnostics and structured
+  `log/slog` records. Optional modules provide OpenTelemetry through
+  `oteldiam.Instrumentation` and DNS peer discovery through `dnsdiam`.
+- Includes examples for clients, servers, DTLS/SCTP, snooping, grouped AVPs,
+  S6a, Wireshark dictionary conversion and benchmarking.
 - Gates every change on formatting, tests on both supported Go releases with
   SCTP, race tests, vet across architectures, static analysis, vulnerability
   scanning, Windows tests, secret detection and CodeQL, run locally with
@@ -56,7 +60,7 @@ github.com/gomaja/go-sctp@main`.
 
 ## Quick Start
 
-Run the sample server:
+The quick start uses unprotected TCP for local testing. Run the sample server:
 
 ```sh
 go run github.com/gomaja/go-diameter/examples/server@main
@@ -79,10 +83,13 @@ the answer.
 
 ## Package Map
 
-- `diam`: core message, AVP, client, server, transport, and handler APIs.
+- `diam`: messages, AVPs, clients, servers and handlers. Typed endpoints
+  cover TCP, TLS/TCP, SCTP and DTLS/SCTP. `Runtime` shares admission limits
+  and `Observer` delivers typed lifecycle events alongside local diagnostics.
 - `diam/avp`: Diameter AVP codes and flags.
 - `diam/datatype`: Diameter AVP data types such as `UTF8String`,
-  `Unsigned32`, `DiameterIdentity`, `Address`, and grouped values.
+  `Unsigned32`, `DiameterIdentity`, `Address`, grouped values and the
+  immutable `DecoderRegistry`.
 - `diam/dict`: XML dictionary parser and base definitions. Application
   packages such as `diam/dict/gx` expose immutable descriptors with automatic
   prerequisite inclusion (`dict.New(gx.Dictionary())`). Parsers support
@@ -94,17 +101,24 @@ the answer.
 - `diam/sm/smparser`: helpers for parsing state-machine messages.
 - `diam/sm/smpeer`: peer metadata attached to accepted connections.
 - `diam/diamtest`: server test helpers analogous to `net/http/httptest`.
-- `oteldiam`: OpenTelemetry instrumentation for Diameter handlers, in its own
-  module at `github.com/gomaja/go-diameter/oteldiam`.
+- [`oteldiam`](oteldiam): optional OpenTelemetry module. `Instrumentation`
+  connects request tracing, lifecycle events and runtime metrics.
+- [`dnsdiam`](dnsdiam): optional DNS discovery module for direct dialing
+  and managed peer leases.
 
 See the full API documentation at
 [pkg.go.dev/github.com/gomaja/go-diameter](https://pkg.go.dev/github.com/gomaja/go-diameter).
 
 ## Accepted connection renewal
 
-Accepted SCTP associations subscribe to restart notifications. A restart retires
-one `diam.Conn` and creates a fresh generation on the same socket before admitting
-its next CER (RFC 9260 §5.2.4; RFC 6458 §6.1.1; RFC 6733 §§5.6–5.6.1).
+DTLS/SCTP associations never renew in place. On SCTP restart, the transport
+immediately aborts the stale association and retires its generation with
+`diam.DTLSAssociationRestart`. Reconnecting requires a new SCTP association,
+DTLS handshake and CER/CEA exchange (RFC 6083 §4.2).
+
+Accepted SCTP associations without DTLS subscribe to restart notifications.
+A restart retires one `diam.Conn` and creates a fresh generation on the same
+socket before admitting its next CER (RFC 9260 §5.2.4; RFC 6458 §6.1.1; RFC 6733 §§5.6–5.6.1).
 Both `sm.StateMachine` and `peer.Manager` implement `diam.RetireHandler`.
 Manager retires only the accepted responder session; an outbound election
 candidate remains available (RFC 6733 §§5.6, 5.6.4). A handler without this
@@ -193,6 +207,9 @@ whole seconds (default 20), and `SCTP_WIRE_READY_KILL_AFTER` (default 5s) is the
 grace before a stalled Docker call in a wait is killed. A process that exits
 first fails the wait at once, and its log is printed.
 
+The [DTLS/SCTP wire harness](diam/testdata/dtlswire/README.md) uses two Linux
+containers for packet capture and interoperability checks with OpenSSL 3.5.10.
+
 ## Protocol error notifications
 
 `sm.Settings.OnProtocolError` observes protocol conditions the state machine
@@ -251,6 +268,13 @@ Core IETF references:
 - [RFC 6733](https://www.rfc-editor.org/rfc/rfc6733): Diameter Base Protocol,
   updated by [RFC 7075](https://www.rfc-editor.org/rfc/rfc7075) and
   [RFC 8553](https://www.rfc-editor.org/rfc/rfc8553).
+- [RFC 9260](https://www.rfc-editor.org/rfc/rfc9260): SCTP (obsoletes RFC 4960).
+  [RFC 4895](https://www.rfc-editor.org/rfc/rfc4895) defines SCTP-AUTH and
+  [RFC 6458](https://www.rfc-editor.org/rfc/rfc6458) describes the SCTP sockets API.
+- [RFC 6083](https://www.rfc-editor.org/rfc/rfc6083): DTLS over SCTP, updated by
+  [RFC 8996](https://www.rfc-editor.org/rfc/rfc8996), which deprecates TLS 1.0,
+  TLS 1.1 and DTLS 1.0.
+- [RFC 9846](https://www.rfc-editor.org/rfc/rfc9846): TLS 1.3.
 - [RFC 7683](https://www.rfc-editor.org/rfc/rfc7683) (updated by
   [RFC 8581](https://www.rfc-editor.org/rfc/rfc8581)),
   [RFC 8583](https://www.rfc-editor.org/rfc/rfc8583) and
@@ -264,6 +288,12 @@ Core IETF references:
   Server Application.
 - [RFC 5516](https://www.rfc-editor.org/rfc/rfc5516): 3GPP EPS Diameter
   command-code registration.
+
+Two active working group drafts provide non-normative context.
+[`draft-ietf-tsvwg-sctp-dtls-chunk`](https://datatracker.ietf.org/wg/tsvwg/documents/)
+proposes an SCTP DTLS chunk.
+[`draft-ietf-tls-rfc9147bis`](https://datatracker.ietf.org/wg/tls/documents/)
+revises DTLS 1.3. The native transport uses DTLS 1.2 with RFC 6083 framing.
 
 The dictionary descriptors and the documents they follow:
 
@@ -323,14 +353,23 @@ the XML comments and in [diam/dict/testdata/README.md](diam/dict/testdata/README
 
 ### Errata
 
-Verified errata are applied as corrections to their RFCs; the dictionary XML
-cites the ones it depends on. Errata in other states are not applied. For the
-core references above, these are all the Held and Reported ones (RFC 5516,
-RFC 7075, RFC 7944, RFC 8506, RFC 8553, RFC 8581 and RFC 8583 have none),
-with the reason the code is consistent whichever way each is resolved:
+Verified errata correct the published specifications. The dictionary XML cites
+the corrections it uses. The table includes transport and security findings
+from the 2026-12-21 review. Held, Reported and Rejected entries do not change
+the implementation.
 
 | Erratum | State | Disposition |
 | --- | --- | --- |
+| RFC 6083 5744 | Held | §4.8 retains the AUTH key transition between `ChangeCipherSpec` and `Finished`. |
+| RFC 6083 6323 | Rejected | The 16,384-byte application record limit stands (§§1.1, 3.2). |
+| RFC 9260 7148, 7387, 8402 | Verified Technical | INIT ACK receive window (§3.3.3) and T1-cookie timer corrections (§§5.2.4.1, 5.1.6). |
+| RFC 9260 8772 | Held | Chunk Length wording. |
+| RFC 6458 6111, 6115 | Verified Technical | Clarifies `SCTP_EOR` usage and removes `SCTP_BOUND` from association states (§8.2.1). |
+| RFC 6458 4921, 6113, 6114, 6116 | Held | Socket API clarifications in §§9.1, 6.1.1, 9.5 and 6.1.2. |
+| RFC 4895 995 | Held | Unused reference in §11. |
+| RFC 8996 7769 | Held | Editorial clarification of `random` in §1.1. |
+| RFC 9846 9040 | Verified Technical | Appendix E.2 excludes TLS versions earlier than 1.2. |
+| RFC 9846 9042, 9043, 9161, 9404, 9157 | Reported | Pending review of §§4.2.3, 1.2, 4.2.2 and Appendix F.1. |
 | RFC 6733 4210 | Held | Rewords the Disconnect-Cause value descriptions; no protocol change. |
 | RFC 6733 4234 | Held | Corrects "Disconnection-Reason" to Disconnect-Cause in prose; the dictionary already uses Disconnect-Cause. |
 | RFC 6733 5084 | Held | Origin-State-Id wrapping from 4294967295 to 0. The library infers nothing from a peer's Origin-State-Id; it sends the configured value and omits 0 (§8.16), so how a persisted value wraps is the application's choice. |
@@ -437,28 +476,46 @@ the 63 base accounting AVPs.
 
 ## Transport Support
 
-`go-diameter` supports Diameter over:
+Choose a typed endpoint for `Server.ListenAndServeEndpoint` or
+`sm.Client.DialEndpoint`. Diameter traffic requires TLS, DTLS or external
+protection such as IPsec (RFC 6733 §13).
 
-- TCP.
-- TCP with TLS.
-- SCTP on Linux, through `github.com/gomaja/go-sctp` and the host kernel SCTP
-  implementation.
+| Constructor | Transport | Protection and framing |
+| --- | --- | --- |
+| `diam.NewTLS` | TLS 1.2 or 1.3 over TCP | Mutual X.509 by default. |
+| `diam.NewDTLSSCTP` | DTLS 1.2 over SCTP on Linux | Mutual X.509 by default, SCTP-AUTH and strict PPID 47. |
+| `diam.NewSCTP` | Native SCTP on Linux | Explicit `diam.ExternalProtection`, native message framing and strict PPID 46 by default. |
+| `diam.NewTCP` | TCP | Explicit `diam.ExternalProtection`. |
 
-SCTP is a Linux runtime feature. Non-Linux builds are kept portable, but
-socket-backed SCTP behavior must be validated on Linux with SCTP enabled.
+`diam.ExternalIPsec` declares protection already provided by the deployment.
+Reserve `diam.AllowUnprotectedDevelopment` for isolated tests. TLS-over-SCTP
+is rejected throughout the stack with `diam.ErrTLSOverSCTPUnsupported`.
 
-SCTP needs Linux 5.0 or later, the same floor as go-sctp. The main deployment
-target is Rocky Linux 9, which runs a 5.14 kernel.
+Both SCTP transports preserve message boundaries through the internal
+`messageConn` interface. Read the stream, PPID and unordered flag from
+`Message.TransportInfo()` (RFC 6733 §2.1.1).
 
-PR-SCTP is off unless the application opts in: Diameter uses reliable transports
-(RFC 6733 §1), and RFC 3758 §4.2 recommends disabling partial reliability by
-default. Set `SCTPPartialReliability: true` on `diam.Server`, `sm.Client`, or
-`peer.Endpoint` to offer it; the peer may decline without an error. The socket
-setting overrides Linux's `net.sctp.prsctp_enable`, except when a peer restarts an
-accepted association: Linux answers the restart from the sysctl, so set it to the
-listener's value to keep restarts consistent (see go-sctp's `Listener`
-documentation). Package-level dial and listen helpers keep it off. See
-`diam.Server.SCTPPartialReliability` for delivery effects.
+Native DTLS/SCTP uses `github.com/gomaja/go-dtls-sctp`. On non-Linux systems,
+listen, dial and adoption fail immediately with `diam.ErrUnsupportedPlatform`.
+The engine sets `SCTP_AUTH_CHUNK` for DATA and FORWARD_TSN. Set
+`DTLSSCTPConfig.RequirePeerForwardTSNAuth` to require both in the peer's
+AUTH list too (RFC 6083 §4.5). DTLS disables PR-SCTP and rejects attempts to
+enable it. Each Diameter message, including its header, must fit in one DTLS
+application record. Writes above `diam.MaxDTLSSCTPMessageBytes` (16,384 bytes)
+fail before transmission with delivery status `diam.NotSent` (RFC 6083
+§§1.1, 3.2, 4.1). A restart always aborts the association and retires the
+connection with `diam.DTLSAssociationRestart`.
+
+Run [the mutual DTLS example](examples/dtls_sctp/main.go) with
+`go run ./examples/dtls_sctp` in a Linux container with SCTP-AUTH enabled.
+It creates two temporary certificates, exchanges CER/CEA on 127.0.0.1:5868
+and reports the server's connection count.
+
+Native SCTP uses `github.com/gomaja/go-sctp` on Linux 5.0 or later. For
+externally protected SCTP, partial reliability is off by default. The
+`SCTPOptions.PartialReliability` opt-in applies only to `diam.NewSCTP`.
+Linux answers restarts on accepted sockets using `net.sctp.prsctp_enable`.
+Keep it consistent with the listener's setting.
 
 Capabilities exchange advertises `Settings.HostIPAddresses` when configured,
 otherwise the connection's resolved local addresses. Every usable SCTP source
@@ -471,15 +528,17 @@ and `sm.StateMachine` also accept literal IP addresses from a custom
 `LocalAddr.String()` value, and likewise require explicit configuration when
 that value cannot supply usable IP addresses.
 
-RFC 6733 §13 requires implementations to support TLS/TCP and DTLS/SCTP,
-and Diameter must not run without TLS, DTLS or IPsec. DTLS/SCTP (RFC 6083,
-updated by RFC 8996) is not implemented
-([#89](https://github.com/gomaja/go-diameter/issues/89)). Use TLS over TCP or
-protect native SCTP with IPsec. TLS listeners and dialers reject `sctp`, `sctp4` and `sctp6`
-before opening sockets. `Server.Serve` and `Server.NewConn` close recognizable
-TLS-over-SCTP connections before reading Diameter traffic. Check for
-`errors.Is(err, diam.ErrTLSOverSCTPUnsupported)`. Connection inspection follows
-up to 16 `NetConn()` or `Unwrap()` links returning `net.Conn`.
+### Shared admission and shutdown
+
+Create a `diam.Runtime` with `diam.NewRuntime(limits, timeouts)` and pass it
+to servers, clients and peer managers that share a budget. Zero fields select
+finite defaults. The runtime limits connections, handshakes, unauthenticated
+peers, handlers, pending requests, write waiters and buffered and queued bytes.
+Use `Server.Shutdown(ctx)` and `Manager.Shutdown(ctx, cause)` with deadlines
+to drain work through bounded worker pools. Call `Runtime.Close()` last.
+It stops admission and schedules any remaining transports for abort.
+
+### Linux setup
 
 On Rocky Linux 9, and on other RHEL 9 derivatives, SCTP is not available out
 of the box. The `sctp` module ships in the `kernel-modules-extra` package,
@@ -492,10 +551,12 @@ kernel and comment out the blacklist line:
 ```sh
 sudo dnf install "kernel-modules-extra-$(uname -r)"
 sudo sed -i 's/^blacklist sctp$/#blacklist sctp/' /etc/modprobe.d/sctp-blacklist.conf
+sudo modprobe sctp
+sudo sysctl -w net.sctp.auth_enable=1
 ```
 
-No reboot is needed: the module loads the first time an SCTP socket is
-opened. `/proc/net/sctp/snmp` exists once it is loaded.
+No reboot is needed. Enable SCTP-AUTH in the network namespace where the
+DTLS/SCTP endpoints run.
 
 ## Dial cancellation
 
@@ -575,7 +636,7 @@ make check
 `scripts/check.sh` runs, in order:
 
 - `gofmt` and whitespace checks.
-- Tests on the two supported Go releases, with SCTP, for both modules.
+- Tests on the two supported Go releases, with SCTP, for all three modules.
 - Race tests.
 - `go vet`, also for Linux 386, ARM, s390x and MIPS, macOS and Windows.
 - `staticcheck` and `golangci-lint`.
@@ -837,22 +898,48 @@ srv := &diam.Server{
 }
 ```
 
-Install the supported `oteldiam` module separately, together with the
-library at the same commit, since both follow `main`:
+### OpenTelemetry
+
+Install the optional `oteldiam` module alongside the core library:
 
 ```sh
 go get github.com/gomaja/go-diameter@main github.com/gomaja/go-diameter/oteldiam@main
 ```
 
-Import it and wrap a Diameter handler:
+Create one `oteldiam.Instrumentation` for the runtime and its owners. Pass
+`WithMeterProvider` to enable metrics. Without it, instrumentation only
+traces and logs.
 
 ```go
-import "github.com/gomaja/go-diameter/oteldiam"
-
-traced := oteldiam.NewTracer(mux)
+inst, err := oteldiam.NewInstrumentation(oteldiam.WithMeterProvider(provider))
+if err != nil {
+    return err
+}
+defer inst.Close()
+rt.Observer = inst.Observer()
+server.Runtime = rt
+if err := inst.RegisterRuntime(rt); err != nil {
+    return err
+}
+if err := inst.RegisterServer(server); err != nil {
+    return err
+}
 ```
 
-The `oteldiam` module wraps a handler with OpenTelemetry tracing:
+Install `Observer()` before starting the runtime. It records transport and
+handshake outcomes, authentication failures and lifecycle spans for dialing,
+handshakes and capabilities exchange. A runtime already receives its servers'
+transport events. Install the observer separately on `peer.Config` for peer
+events and call `RegisterManager` for peer and session statistics.
+`RegisterServer` and `RegisterRuntime` supply live gauges and cumulative
+totals, including resource use and admission rejections. Call `Close` before
+shutting down the meter provider to unregister collection and release the
+sources. It leaves the providers and registered owners open.
+
+Use `WrapHandler` or `WrapHandlerFunc` on application handlers, `Send` for
+a logical outbound request including retries, and `ProtocolErrorObserver`
+to count protocol errors before forwarding them to an optional callback.
+For handler tracing alone, `oteldiam.NewTracer(mux)` creates
 one span per message, with the Diameter application, command and result as
 attributes. When the handler panics, the span ends with status Error and an
 `error.type`. The panic is recorded as one `exception` log record, at
@@ -872,13 +959,9 @@ at application-handler boundaries to observe the first complete matching answer'
 result code and write errors on SERVER spans (connection-owning handlers such as
 `sm.StateMachine` and `peer.Manager` always receive the original `diam.Conn` to
 preserve session identity), `WithExtract`/`WithInject` for trace context
-propagation (`(*Tracer).Send` clones the request defensively before injection so
-callers' messages are never mutated), `(*Tracer).Send` to instrument outbound
-`peer.Manager.Send` calls, `(*Tracer).ProtocolErrorObserver` for protocol error
-counters classified by `ProtocolError.Kind()`, and `(*Tracer).WrapHandler` /
-`(*Tracer).WrapHandlerFunc` on handlers registered with `peer.Manager.HandleIdx`
-or `sm.StateMachine.HandleFunc` so spans cover asynchronous application execution,
-written answers, and panics rather than transport admission alone.
+propagation. `Send` clones the request before injection. Wrap the handlers
+registered with `peer.Manager.HandleIdx` or `sm.StateMachine.HandleFunc` to
+cover asynchronous application execution, written answers and panics.
 
 ## Peer-initiated requests
 
@@ -1075,14 +1158,16 @@ search-domain expansion; configure literal-IP nameservers or use Unix
 `resolv.conf`. The pinned Codeberg client retries truncated UDP replies over
 TCP and validates response correlation.
 
-Install the core from `main` together with the discovery module, because the
-discovery module uses the new Manager lease API:
+Install the discovery module alongside the core library.
 
 ```sh
 go get github.com/gomaja/go-diameter@main github.com/gomaja/go-diameter/dnsdiam@main
 ```
 
-Start a `peer.Manager` with its normal local settings, then attach discovery:
+Start a `peer.Manager` with its normal local settings. Supply only the profiles
+authorized for the deployment. Here `tlsIdentity` and `dtlsIdentity` are
+`diam.X509Config` values with client credentials and Diameter trust roots.
+Include `External` only where IPsec already protects the traffic.
 
 ```go
 resolver, err := dnsdiam.NewResolver(dnsdiam.DNSConfig{})
@@ -1093,38 +1178,57 @@ discovery, err := dnsdiam.New(dnsdiam.Config{Resolver: resolver})
 if err != nil {
     return err
 }
+policy := dnsdiam.Policy{
+    TLS: &dnsdiam.TLSProfile{X509: tlsIdentity},
+    DTLS: &dnsdiam.DTLSProfile{
+        Config: diam.DTLSSCTPConfig{X509: dtlsIdentity},
+        Revision: credentialRevision,
+    },
+    External: &dnsdiam.ExternalProtectionPolicy{Protection: diam.ExternalIPsec},
+    Authorize: authorize,
+    SCTPMultihome: true,
+}
 controller, err := dnsdiam.NewController(discovery, manager, policy)
 if err != nil {
     return err
 }
 defer controller.Close(context.Background())
-if err := controller.Ensure(ctx, "example.net", applicationID); err != nil {
-    return err
-}
-// Run Watch for ongoing refresh; it blocks until cancellation or failure.
+// Watch only DTLS/SCTP until cancellation or failure.
 return controller.Watch(ctx, dnsdiam.Request{
     Realm: "example.net", ApplicationID: applicationID,
+    Transports: []dnsdiam.Transport{dnsdiam.DTLS},
 })
 ```
 
-`policy` is a `dnsdiam.Policy` with Diameter trust anchors, TLS client credentials
-and a required `Authorize` callback that approves the peer's role, realm and
-application. Certificates must cover the NAPTR/SRV naming chain and final
-hostname. Origin-Host, Origin-Realm and advertised applications are checked
-before eligibility. Operators configure servers to require and verify client
-certificates (RFC 6733 §§5.2, 13.1–13.2). `AllowRealm` and `AllowDelegation` are
-explicit exceptions to the default realm and DNS delegation boundaries.
-Ordinary Web PKI and DNSSEC alone do not authorize Diameter roles; requiring
-authenticated DNS also requires a trusted validating resolver.
+`Discover` defaults to TLS/TCP. `DialContext`, `Controller.Ensure` and
+`Controller.Watch` default to the configured profiles in DTLS, TLS, then
+external transport order. Use `Ensure` for a single reconciliation.
+The DTLS-only watch above accepts both `diameter.dtls.sctp` (RFC 6733 §11.6)
+and its `diameter.dtls` alias (§5.2). Direct dialing and managed peers use
+native DTLS/SCTP on Linux. With `SCTPMultihome`, both SCTP transports try
+the full address set on one port before individual addresses in
+`Policy.OrderAddresses` order (RFC 9260 §11.1.1).
 
-Eligible configured routes take precedence. Discovered peers and each of their
-realm routes expire together at the earliest DNS or certificate deadline;
-client session resumption is disabled for full mutual-TLS verification on every
-handshake, client-certificate expiry is tracked per connection so credential
-rotation advances expiry on new connections without altering live ones, and
-static `Certificates` are skipped when `GetClientCertificate` is configured.
-Each application retains the discovery ranking; later candidates serve requests
-when earlier candidates are unavailable.
+`NewController` and `DialContext` take immutable snapshots of the profiles.
+Callbacks and signers must be safe for concurrent use. For dynamic credentials
+or trust roots, supply a `Revision func() uint64` on the TLS or DTLS profile.
+Change its value on rotation so the controller replaces stale sessions on
+reconciliation even if DNS is unchanged.
+
+Admission requires fresh mutual authentication for TLS and DTLS and verified
+SCTP-AUTH for DTLS. `SecurityState.VerifyPeerName` checks each name along the
+NAPTR/SRV chain and the final host. Origin-Host, Origin-Realm and application
+support are checked before admission. The required `Authorize` callback grants
+Diameter role authority independently of DNS and certificate validation
+(RFC 6733 §§5.2, 13.1–13.2). `AllowRealm` and `AllowDelegation` permit explicit
+exceptions to the default boundaries. Authenticated DNS requires a trusted
+validating resolver.
+
+Configured routes take precedence. Discovered leases expire at the earliest
+of DNS expiry, `SecurityState.ValidUntil`, local or peer certificate expiry
+and any `Policy.AuthorizationExpiry` deadline. Each application retains its
+discovery ranking and can use later candidates if earlier ones are unavailable.
+
 Unrelated `(realm, application)` bindings reconcile concurrently (bounded by
 `Policy.MaxConcurrentReconciliations`, with per-key queuing before slot
 acquisition), while concurrent watches on the same binding share ownership only
@@ -1134,19 +1238,15 @@ and tightening constraints withdraws incompatible bindings synchronously before
 discovery starts). `Policy.TargetPeers` sets desired peer redundancy (default 2),
 `Policy.OnRefresh` observes watch refresh cycles and failures via a best-effort,
 ordered 256-event asynchronous queue (dropping overflow events rather than
-blocking timers or `Close`), `Policy.SCTPMultihome` and `Policy.OrderAddresses`
-configure multihomed SCTP bootstrap address sets, and expired `Ensure`-only bindings are reaped automatically at their effective
-certificate-capped deadline. Failed refresh never extends authorization; zero
-TTL is never installed. Unchanged authorized connections survive refresh, while
+blocking timers or `Close`). The controller reaps expired `Ensure`-only bindings
+automatically. Failed refresh never extends authorization. Records with a
+zero TTL are never installed. Unchanged authorized connections survive refresh, while
 changed endpoint or security evidence triggers replacement. One discovered host
 can share several applications within one requested realm; sharing it across
 different requested realms is rejected. Closing the controller releases its
 leases.
 
-TLS/TCP is the default. Plain TCP/SCTP requires `AllowPlaintext` and configured
-external security, normally IPsec. Discovery can report DTLS/SCTP records,
-but current dialing and Manager integration reject that transport. Set
-`Config.AllowPartialOnLimit` on direct `Discover` calls to return higher-priority
+Set `Config.AllowPartialOnLimit` on direct `Discover` calls to return higher-priority
 discovered candidates alongside `ErrLimit` when a later search branch exhausts
 `MaxQueries` or `MaxCandidates` (cycles, depth limits, oversized responses, and
 resolver saturation remain fail-closed, as do `DialContext` and `Controller`).
@@ -1161,15 +1261,14 @@ conn, err := discovery.DialContext(ctx, request, dnsdiam.DialConfig{
 })
 ```
 
-The helper preserves the DNS hostname for TLS while dialing the resolved IP and
-advertised port, forwards dispatch concurrency, watchdog, SCTP, and decode-limit
-settings to `sm.Client`, leaves unhandled requests to `sm.StateMachine` when
-`Handler` is nil, and cleans up expiry timers on dispatch completion rather than
-early read loss. It gates application traffic by the requested application and
-realm. Writes must contain complete Diameter frames, as `Message.WriteTo`
-produces. Its connection closes at expiry; rediscover and dial again to
-refresh it. The `Resolver`, current time, RNG and timer boundaries are injectable
-for tests. Run repository checks from the root to validate all three modules.
+The helper preserves the TLS or DTLS reference name while dialing resolved
+addresses on the advertised port. It forwards dispatch concurrency, watchdog,
+SCTP and decode limits to `sm.Client`. With a nil `Handler`, `sm.StateMachine`
+handles unmatched requests. Expiry timers stop when dispatch completes.
+The connection admits traffic only for the requested application and realm.
+Write complete Diameter frames with `Message.WriteTo`. When the connection
+expires, rediscover and dial again. Tests can inject the resolver, clock,
+random number generator and timers. Run repository checks from the root to validate all three modules.
 
 ## Performance
 
