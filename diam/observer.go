@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam/internal/observe"
+	dtlssctp "github.com/gomaja/go-dtls-sctp"
 )
 
 // Observer receives ordered, best-effort lifecycle notifications. Delivery is
@@ -377,18 +378,20 @@ func ClassifyReason(err error) Reason {
 		return ReasonTimeout
 	case errors.Is(err, ErrQueueFull):
 		return ReasonQueueFull
-	case errors.Is(err, ErrLimitReached):
+	case errors.Is(err, ErrLimitReached), errors.Is(err, dtlssctp.ErrLimitExceeded):
 		return ReasonCapacity
 	case errors.Is(err, errDecodeComplexity):
 		return ReasonInvalidFrame
-	case errors.Is(err, ErrMessageTooLarge), errors.Is(err, ErrDecodeLimit), errors.Is(err, io.ErrShortBuffer):
+	case errors.Is(err, ErrMessageTooLarge), errors.Is(err, dtlssctp.ErrMessageTooLarge), errors.Is(err, ErrDecodeLimit), errors.Is(err, io.ErrShortBuffer):
 		return ReasonMessageTooLarge
-	case errors.Is(err, ErrInvalidStream):
+	case errors.Is(err, ErrInvalidStream), errors.Is(err, dtlssctp.ErrInvalidStream):
 		return ReasonInvalidStream
 	case errors.Is(err, ErrInvalidPPID):
 		return ReasonInvalidPPID
-	case errors.Is(err, ErrTLSOverSCTPUnsupported), errors.Is(err, ErrDTLSSCTPUnsupported):
+	case errors.Is(err, ErrTLSOverSCTPUnsupported), errors.Is(err, ErrDTLSSCTPUnsupported), errors.Is(err, ErrUnsupportedPlatform), errors.Is(err, dtlssctp.ErrUnsupportedPlatform):
 		return ReasonUnsupportedTransport
+	case errors.Is(err, dtlssctp.ErrAuthRequired), errors.Is(err, dtlssctp.ErrAuthKeyMismatch), errors.Is(err, dtlssctp.ErrAuthKeyUnavailable):
+		return ReasonSCTPAuthUnavailable
 	case errors.Is(err, ErrCertificateMissing):
 		return ReasonCertificateMissing
 	case errors.Is(err, ErrMutualAuthRequired):
@@ -404,7 +407,7 @@ func ClassifyReason(err error) Reason {
 		return ReasonCertificateUntrusted
 	case errors.Is(err, ErrInvalidEndpoint), errors.Is(err, ErrInvalidLimits):
 		return ReasonInvalidConfiguration
-	case errors.As(err, &restart):
+	case errors.As(err, &restart), errors.Is(err, ErrDTLSAssociationRestart), errors.Is(err, dtlssctp.ErrAssociationRestart):
 		return ReasonAssociationRestart
 	case errors.Is(err, ErrServerClosed), errors.Is(err, ErrRuntimeClosed), errors.Is(err, ErrConnectionClosing), errors.Is(err, ErrConnectionRetired):
 		return ReasonLocalShutdown

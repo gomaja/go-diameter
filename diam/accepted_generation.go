@@ -42,6 +42,7 @@ type physicalConn struct {
 	admission          *admission
 	kind               Transport
 	pendingTLS         *tlsSetup
+	pendingDTLS        *dtlsSetup
 	security           atomic.Pointer[SecurityState]
 	server             *Server
 	rwc, original      net.Conn
@@ -56,6 +57,7 @@ type physicalConn struct {
 	closed, draining   bool
 	readGone           bool
 	monitorOnce        sync.Once
+	dtlsRestartOnce    sync.Once
 	done, shutdownDone chan struct{}
 	shutdownOnce       sync.Once
 	shutdownErr        error
@@ -157,7 +159,7 @@ func (c *conn) finishInit(ok bool) {
 }
 
 func (p *physicalConn) close() error {
-	return p.closePhysical(true)
+	return p.closePhysical(context.Background(), true)
 }
 
 func (c *conn) enterDeferWriteClose() {
@@ -203,7 +205,7 @@ func (c *conn) exitDeferWriteClose() {
 	if alreadyClosed {
 		return
 	}
-	if err := p.closeTransport(); err != nil && !errors.Is(err, net.ErrClosed) {
+	if err := p.closeTransport(context.Background()); err != nil && !errors.Is(err, net.ErrClosed) {
 		c.log(slog.LevelDebug, "diam: close connection", slog.Any(logKeyError, err))
 	}
 }
@@ -235,10 +237,10 @@ func (c *conn) recordTerminalWriteFailure(byteStream bool) (closeNow bool) {
 // Transport loss does not publish Closed before callbacks for
 // already decoded messages finish. Their reader publishes it on exit.
 func (p *physicalConn) closeAfterReadError() error {
-	return p.closePhysical(false)
+	return p.closePhysical(context.Background(), false)
 }
 
-func (p *physicalConn) closePhysical(closeGeneration bool) error {
+func (p *physicalConn) closePhysical(ctx context.Context, closeGeneration bool) error {
 	p.mu.Lock()
 	c := p.current
 	if closeGeneration {
@@ -262,7 +264,7 @@ func (p *physicalConn) closePhysical(closeGeneration bool) error {
 		}
 		return p.abortTransport()
 	}
-	return p.closeTransport()
+	return p.closeTransport(ctx)
 }
 
 // abort tears down the physical transport only while c is still the active
@@ -310,8 +312,11 @@ func (p *physicalConn) abort() error {
 	return p.abortTransport()
 }
 
-func (p *physicalConn) closeTransport() error {
+func (p *physicalConn) closeTransport(ctx context.Context) error {
 	defer p.releaseAdmission()
+	if d, ok := p.rwc.(*dtlsSCTPConn); ok {
+		return d.CloseContext(ctx)
+	}
 	if secure, ok := p.rwc.(*tls.Conn); ok && p.tlsRestart.Load() {
 		// Abort the failed TLS session (RFC 9846 §6.2); the restarted
 		// peer cannot consume its old close_notify record.
@@ -811,5 +816,36 @@ func (r *orderedReader) copyOrdered(source io.Reader, gone func(empty bool)) {
 		if terminal {
 			return
 		}
+	}
+}
+
+// notifyDTLSRetirement runs after the synchronous abort. A stalled handler
+// cannot keep the association alive or prevent the write fence taking effect.
+func (c *conn) notifyDTLSRetirement() {
+	root := c.server.handler()
+	h, ok := HandlerAs[RetireContextHandler](root)
+	legacy, hasLegacy := HandlerAs[RetireHandler](root)
+	if !ok && !hasLegacy {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.server.retirementTimeout())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if v := recover(); v != nil {
+				c.logPanic(v)
+			}
+		}()
+		if ok {
+			_ = h.HandleRetireContext(ctx, c.writer, DTLSAssociationRestart)
+		} else {
+			_ = legacy.HandleRetire(c.writer, DTLSAssociationRestart)
+		}
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }

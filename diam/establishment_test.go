@@ -188,19 +188,6 @@ func TestEndpointAdoption(t *testing.T) {
 		}
 		_ = r.Close()
 	}
-	dtls, err := NewDTLSSCTP(a, SCTPOptions{}, DTLSSCTPConfig{X509: endpointIdentity(t)})
-	if err != nil || !dtls.Valid() {
-		t.Fatal(err)
-	}
-	_, dialErr := srv.DialEndpoint(t.Context(), dtls)
-	l, r := net.Pipe()
-	defer func() { _ = r.Close() }()
-	_, adoptErr := srv.AdoptConn(t.Context(), l, dtls, RoleServer)
-	for _, err = range []error{dialErr, adoptErr, srv.ListenAndServeEndpoint(t.Context(), dtls), srv.ServeEndpoint(t.Context(), nil, dtls)} {
-		if !errors.Is(err, ErrDTLSSCTPUnsupported) {
-			t.Fatal(err)
-		}
-	}
 }
 
 func TestEndpointSockets(t *testing.T) {

@@ -200,8 +200,8 @@ type conn struct {
 	tlsState     atomic.Pointer[tls.ConnectionState] // published before handshakeDone closes
 	writer       *response                           // the diam.Conn exposed to handlers
 
-	// handshakeDone is closed after the TLS handshake and its deadline reset.
-	// It is nil for non-TLS connections and is set before trackConn.
+	// handshakeDone tracks secure transport establishment during shutdown.
+	// It is set before trackConn and nil for plaintext connections.
 	handshakeDone chan struct{}
 	// initDone closes once connection initialization (TLS handshake,
 	// HandleAccept, OnNewConnection) completes or fails, preventing
@@ -348,6 +348,9 @@ func (srv *Server) newConn(rwc net.Conn) *conn {
 	p.kind = kindOf(rwc)
 	c := p.newGeneration(nil)
 	p.current = c
+	if d, ok := rwc.(*dtlsSCTPConn); ok {
+		d.owner = p
+	}
 	if tlsConn, ok := rwc.(*tls.Conn); ok {
 		c.handshakeDone = make(chan struct{})
 		if st := tlsConn.ConnectionState(); st.HandshakeComplete {
@@ -426,6 +429,9 @@ func (c *conn) serveContext(ctx context.Context) {
 		// protocol consumers (e.g. Disconnect) see EOF right after all pre-EOF
 		// BeginDispatch barriers commit, without waiting on unrelated callbacks.
 		c.dispatchOrder.markReadEnded()
+		if c.writer.RetirementReason() == DTLSAssociationRestart {
+			c.notifyDTLSRetirement()
+		}
 		// Finish already received messages before normal EOF closure.
 		c.hwg.Wait()
 		if err := p.close(); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -451,7 +457,12 @@ func (c *conn) serveContext(ctx context.Context) {
 	}()
 	if stage, err := c.establish(ctx); err != nil {
 		c.server.limit(err)
-		c.log(slog.LevelDebug, "diam: TLS handshake failed; closing connection", slog.String("stage", stage), slog.Any(logKeyError, err))
+		message := "diam: TLS handshake failed; closing connection"
+		if p.kind == DTLSOverSCTP {
+			message = "diam: DTLS handshake failed; closing connection"
+			_ = p.abort()
+		}
+		c.log(slog.LevelDebug, message, slog.String("stage", stage), slog.Any(logKeyError, err))
 		return
 	}
 	c.owner.establishedAt.CompareAndSwap(0, time.Now().UnixNano())
@@ -467,9 +478,20 @@ func (c *conn) serveContext(ctx context.Context) {
 	}
 	for {
 		m, err := c.readMessage()
+		if p.kind == DTLSOverSCTP && isDTLSRestart(err) {
+			p.restartDTLS()
+			return
+		}
+		if p.kind == DTLSOverSCTP && c.writer.RetirementReason() == DTLSAssociationRestart {
+			return
+		}
 		if err != nil {
 			var restart *TransportRestartError
 			if errors.As(err, &restart) {
+				if p.kind == DTLSOverSCTP {
+					p.restartDTLS()
+					return
+				}
 				c.server.counters.restarts.Add(1)
 				c.emit(Event{Kind: EventAssociationRestarted, Layer: LayerSCTP, Reason: ReasonAssociationRestart})
 				if next := (StreamInfo{Inbound: restart.InboundStreams, Outbound: restart.OutboundStreams}); next != streams && next != (StreamInfo{}) {
@@ -1388,6 +1410,11 @@ func (w *response) writeMultistreamLocked(
 			ppid = DiameterDTLSSCTPPPID
 		}
 		n, err = mc.WriteMessage(ctx, b, MessageInfo{Stream: uint16(stream), PPID: ppid, Unordered: unordered})
+		if w.Transport() == DTLSOverSCTP && isDTLSRestart(err) {
+			w.conn.owner.restartDTLS()
+			returned = true
+			return n, DeliveryUnknown, false, wrapWriteError(WriteTransport, DeliveryUnknown, err)
+		}
 	} else if hasNativeCtx {
 		if explicitStream {
 			n, err = mscCtx.WriteStreamContext(ctx, b, stream)
@@ -1629,7 +1656,7 @@ func (c *conn) close() error {
 		}
 		return c.owner.abortTransport()
 	}
-	return c.owner.closeTransport()
+	return c.owner.closeTransport(context.Background())
 }
 
 // Closed implements Conn.Closed.
@@ -2217,7 +2244,7 @@ func (srv *Server) ConfigureHandlerBeforeServe(handler Handler, onNew func(Conn)
 var ErrServerClosed = fmt.Errorf("diam: Server closed")
 
 // Close immediately closes all listeners registered with the server and
-// closes accepted connections still in a TLS handshake. Established
+// closes accepted connections still in a transport handshake. Established
 // connections and in-flight handlers continue until their read loop exits
 // naturally or their underlying connection is closed by the peer. After Close,
 // Server.Serve returns ErrServerClosed and no new connections are accepted.
@@ -2328,7 +2355,7 @@ func (srv *Server) Shutdown(ctx context.Context) (result error) {
 			shutdownErrs = append(shutdownErrs, err)
 		}
 	}
-	// Connections still in TLS handshake have no Diameter session to drain;
+	// Connections still in a transport handshake have no Diameter session to drain;
 	// abort them concurrently so graceful SCTP/TLS close cannot stall Shutdown.
 	if len(handshaking) > 0 {
 		abortConnections(handshaking, true)
@@ -2416,7 +2443,7 @@ func (srv *Server) shutdownConn(ctx context.Context, p *physicalConn) {
 			}
 			return
 		}
-		_ = p.close()
+		_ = p.closePhysical(ctx, true)
 	}()
 	p.mu.Lock()
 	c, retired := p.current, p.retired

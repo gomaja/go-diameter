@@ -20,8 +20,9 @@ import (
 )
 
 var (
-	ErrInvalidEndpoint     = errors.New("diam: invalid endpoint")
-	ErrDTLSSCTPUnsupported = errors.New("diam: DTLS over SCTP is not available")
+	ErrInvalidEndpoint = errors.New("diam: invalid endpoint")
+	// Deprecated: use ErrUnsupportedPlatform.
+	ErrDTLSSCTPUnsupported = ErrUnsupportedPlatform
 	ErrCertificateMissing  = errors.New("diam: missing certificate")
 	ErrMutualAuthRequired  = errors.New("diam: mutual X.509 authentication required")
 	ErrUnauthorizedPeer    = errors.New("diam: unauthorized peer")
@@ -185,6 +186,9 @@ type CertificateSource struct {
 	Certificate          tls.Certificate
 	GetCertificate       func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	GetClientCertificate func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+	// GetClientCertificateContext takes precedence. DTLS supplies the
+	// handshake context separately because its request has no TLS context.
+	GetClientCertificateContext func(context.Context, *tls.CertificateRequestInfo) (*tls.Certificate, error)
 }
 
 // PeerAuthorizer runs once before protocol initialization. It must honor ctx.
@@ -210,7 +214,21 @@ type SCTPOptions struct {
 	Config               *SCTPConfig
 	PartialDeliveryPoint int
 }
+
+// DTLSSCTPLimits bounds one association. Zero selects engine defaults.
+// The engine shares a byte ceiling across pending epochs and buffered
+// records, so the smaller nonzero byte limit applies to both. MaxLifetime
+// bounds the established association when set. MaxRecords is per epoch.
+type DTLSSCTPLimits struct {
+	MaxHandshakeMessage, MaxHandshakeBytes, MaxHandshakeFragments                int
+	MaxCertificateBytes, MaxCertificates                                         int
+	MaxBufferedRecords, MaxBufferedBytes, MaxPendingEpochBytes, MaxDrainMessages int
+	MaxLifetime                                                                  time.Duration
+	MaxRecords                                                                   uint64
+}
+
 type DTLSSCTPConfig struct {
+	Limits                    DTLSSCTPLimits
 	X509                      X509Config
 	RequirePeerForwardTSNAuth bool
 	StrictFinishedAuthKey     bool
@@ -275,7 +293,7 @@ func (e Endpoint) EqualPolicy(other Endpoint) bool {
 	cx, cy := x.Identity.Certificate, y.Identity.Certificate
 	return a.RequirePeerForwardTSNAuth == b.RequirePeerForwardTSNAuth &&
 		a.StrictFinishedAuthKey == b.StrictFinishedAuthKey &&
-		a.HandshakeTimeout == b.HandshakeTimeout &&
+		a.HandshakeTimeout == b.HandshakeTimeout && a.Limits == b.Limits &&
 		x.Authentication == y.Authentication && x.ReferenceName == y.ReferenceName &&
 		x.MinVersion == y.MinVersion && slices.Equal(x.CipherSuites, y.CipherSuites) &&
 		x.TrustRoots.Equal(y.TrustRoots) &&
@@ -350,6 +368,11 @@ func freezeEndpoint(e Endpoint) (Endpoint, error) {
 	e.options = e.SCTPOptions()
 	if !e.options.valid() || e.security.HandshakeTimeout < 0 {
 		return Endpoint{}, fmt.Errorf("%w: invalid transport options", ErrInvalidEndpoint)
+	}
+	if e.kind == DTLSOverSCTP {
+		if err := e.validateDTLS(); err != nil {
+			return Endpoint{}, err
+		}
 	}
 	if e.kind.IsSecure() {
 		if err = e.freezeX509(); err != nil {

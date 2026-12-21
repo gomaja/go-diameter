@@ -5,6 +5,8 @@ import (
 	"crypto/x509"
 	"errors"
 	"time"
+
+	dtlssctp "github.com/gomaja/go-dtls-sctp"
 )
 
 // TransportConn is the optional established-transport view of a Conn.
@@ -64,7 +66,11 @@ func (a AuthStatus) String() string {
 type SecurityState struct {
 	Kind                                                  TransportSecurity
 	HandshakeComplete                                     bool
-	Version, CipherSuite                                  uint16
+	Version, ProtocolVersion, CipherSuite                 uint16
+	ServerName                                            string
+	SCTPAuthActive, PeerFinishedAuthKnown                 bool
+	ActiveAuthKeyID, PeerFinishedAuthKeyID                uint16
+	RestartGeneration                                     uint64
 	Resumed, PeerVerified, LocalCertPresented, MutualAuth bool
 	SCTPAuth                                              AuthStatus
 	SCTPAuthAlgorithm                                     uint16
@@ -112,7 +118,7 @@ func earliestExpiry(a, b time.Time) time.Time {
 func SecurityStateFromTLS(cs tls.ConnectionState, localPresented bool, localNotAfter time.Time) SecurityState {
 	s := SecurityState{
 		Kind: SecurityTLS, HandshakeComplete: cs.HandshakeComplete,
-		Version: cs.Version, CipherSuite: cs.CipherSuite, Resumed: cs.DidResume,
+		Version: cs.Version, ProtocolVersion: cs.Version, ServerName: cs.ServerName, CipherSuite: cs.CipherSuite, Resumed: cs.DidResume,
 		LocalCertPresented: localPresented, LocalNotAfter: localNotAfter, ValidUntil: localNotAfter,
 	}
 	if !cs.HandshakeComplete {
@@ -138,6 +144,41 @@ func SecurityStateFromTLS(cs tls.ConnectionState, localPresented bool, localNotA
 	s.ValidUntil = earliestExpiry(s.LocalNotAfter, s.PeerNotAfter)
 	s.PeerVerified = len(s.peerChain) > 0
 	s.MutualAuth = s.PeerVerified && localPresented
+	return s
+}
+
+// PeerCertificates returns independent copies of the peer certificate DER.
+func (s SecurityState) PeerCertificates() [][]byte {
+	out := make([][]byte, len(s.peerChain))
+	for i, der := range s.peerChain {
+		out[i] = []byte(der)
+	}
+	return out
+}
+
+// SecurityStateFromDTLS freezes the evidence from one SCTP association.
+// The engine includes both the local chain and verified peer path in ValidUntil.
+func SecurityStateFromDTLS(st dtlssctp.ConnectionState) SecurityState {
+	s := SecurityState{
+		Kind: SecurityDTLS, HandshakeComplete: st.HandshakeComplete,
+		Version: st.Version, ProtocolVersion: st.Version, CipherSuite: st.CipherSuite, ServerName: st.ServerName,
+		PeerVerified: len(st.VerifiedChains) > 0, LocalCertPresented: st.LocalCertPresented,
+		MutualAuth: st.MutualAuthentication, LocalNotAfter: st.LocalNotAfter, PeerNotAfter: st.PeerNotAfter, ValidUntil: st.ValidUntil,
+		SCTPAuthActive: st.HandshakeComplete, ActiveAuthKeyID: st.ActiveAuthKeyID,
+		PeerFinishedAuthKeyID: st.PeerFinishedAuthKeyID, PeerFinishedAuthKnown: st.PeerFinishedAuthKnown, RestartGeneration: st.RestartGeneration,
+	}
+	if st.HandshakeComplete {
+		s.SCTPAuth = AuthVerified
+	}
+	for i, cert := range st.PeerCertificates {
+		if cert == nil {
+			break
+		}
+		if i == 0 {
+			s.commonName = cert.Subject.CommonName
+		}
+		s.peerChain = append(s.peerChain, string(cert.Raw))
+	}
 	return s
 }
 

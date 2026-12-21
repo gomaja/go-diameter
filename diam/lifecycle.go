@@ -24,6 +24,8 @@ type RetirementReason uint8
 const (
 	SCTPAssociationRestart RetirementReason = iota + 1
 	AcceptedCERRenewal
+	// DTLSAssociationRestart always ends the physical connection.
+	DTLSAssociationRestart
 )
 
 // ErrConnectionRetired identifies writes fenced by generation retirement.

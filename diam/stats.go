@@ -139,6 +139,16 @@ func (c *conn) snapshot() ConnectionSnapshot {
 		if a, err := sc.PeerAddrs(); err == nil {
 			v.Remote = addressPorts(a)
 		}
+	} else if dc, ok := p.rwc.(interface {
+		LocalAddrs() ([]netip.AddrPort, error)
+		RemoteAddrs() ([]netip.AddrPort, error)
+	}); ok {
+		if a, err := dc.LocalAddrs(); err == nil {
+			v.Local = a
+		}
+		if a, err := dc.RemoteAddrs(); err == nil {
+			v.Remote = a
+		}
 	}
 	if len(v.Local) == 0 {
 		v.Local = addressPorts(p.rwc.LocalAddr())
