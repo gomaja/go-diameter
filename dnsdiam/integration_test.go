@@ -30,7 +30,6 @@ func TestAuthoritativeDNSAndTLSManager(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		clientTLS.KeyLogWriter = log
 		serverTLS.KeyLogWriter = log
 	}
 	credential := clientTLS.Certificates[0]
@@ -94,7 +93,7 @@ func TestAuthoritativeDNSAndTLSManager(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	controller, err := NewController(d, manager, Policy{TLSConfig: clientTLS, Authorize: authorizeFixture})
+	controller, err := NewController(d, manager, Policy{TLS: clientProfile(clientTLS), Authorize: authorizeFixture})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +114,7 @@ func TestAuthoritativeDNSAndTLSManager(t *testing.T) {
 		t.Fatalf("DNS/TLS admission or certificate cap missing: %+v tcp=%d", peers, tcpQueries.Load())
 	}
 	// Force refresh through the same controller path used by Watch. A dynamic
-	// client credential cap must survive TLS-config reuse on the live connection.
+	// client credential cap must survive refresh on the live connection.
 	key := bindingKey{"example.net", 4}
 	if err = controller.lockKey(ctx, key); err != nil {
 		t.Fatal(err)

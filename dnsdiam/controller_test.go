@@ -26,6 +26,15 @@ func TestControllerRejectsMissingDependencies(t *testing.T) {
 	}
 }
 
+func staticEndpoint(t *testing.T, port uint16) peer.Endpoint {
+	t.Helper()
+	ep, err := diam.NewTCP(diam.Address{Host: "127.0.0.1", Port: port}, diam.AllowUnprotectedDevelopment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return peer.Endpoint{Endpoint: ep}
+}
+
 type controllerTarget struct {
 	host string
 	port uint16
@@ -137,7 +146,7 @@ func controllerFixture(t *testing.T, m *peer.Manager, r *controllerResolver, aut
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewController(d, m, Policy{AllowPlaintext: true, Authorize: authorize})
+	c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorize})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +183,7 @@ func controllerRefresh(t *testing.T, c *Controller, app uint32) error {
 }
 func TestControllerStaticRoutePrecedesDNS(t *testing.T) {
 	target := controllerPeer(t, "manual.example.net", "example.net")
-	m := controllerManager(t, time.Now, []peer.PeerConfig{{Host: datatype.DiameterIdentity(target.host), Endpoints: []peer.Endpoint{{Network: "tcp", Address: net.JoinHostPort("127.0.0.1", strconv.Itoa(int(target.port)))}}}}, []peer.Route{{Realm: "example.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{datatype.DiameterIdentity(target.host)}}})
+	m := controllerManager(t, time.Now, []peer.PeerConfig{{Host: datatype.DiameterIdentity(target.host), Endpoints: []peer.Endpoint{staticEndpoint(t, target.port)}}}, []peer.Route{{Realm: "example.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{datatype.DiameterIdentity(target.host)}}})
 	controllerAwait(t, func() bool { return m.HasRoute("example.net", 4) })
 	r := &controllerResolver{ttl: 60, now: time.Now, failure: errors.New("DNS must not be queried")}
 	c := controllerFixture(t, m, r, nil)
@@ -374,11 +383,11 @@ func TestControllerDoesNotStealStaticHost(t *testing.T) {
 		t.Fatal("static peer was replaced")
 	}
 }
-func TestControllerDTLSOnlyWatchRejectedWithoutDNS(t *testing.T) {
+func TestControllerDTLSWatchWithoutProfileRejectedBeforeDNS(t *testing.T) {
 	m := controllerManager(t, time.Now, nil, nil)
 	r := &controllerResolver{ttl: 60, now: time.Now}
 	c := controllerFixture(t, m, r, nil)
-	if err := c.Watch(context.Background(), Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{DTLS}}); !errors.Is(err, ErrUnsupportedTransport) {
+	if err := c.Watch(context.Background(), Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{DTLS}}); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal(err)
 	}
 	if r.queries.Load() != 0 {
@@ -459,7 +468,7 @@ func TestControllerCloseCancelsInFlightDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewController(d, m, Policy{AllowPlaintext: true, Authorize: func(Candidate, diam.Conn, *smpeer.Metadata) error { return nil }})
+	c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: func(Candidate, diam.Conn, *smpeer.Metadata) error { return nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,7 +709,7 @@ func TestControllerDefaultRoutePrecedesDNS(t *testing.T) {
 	m := controllerManager(t, time.Now,
 		[]peer.PeerConfig{{
 			Host:      datatype.DiameterIdentity(defaultPeer.host),
-			Endpoints: []peer.Endpoint{{Network: "tcp", Address: net.JoinHostPort("127.0.0.1", strconv.Itoa(int(defaultPeer.port)))}},
+			Endpoints: []peer.Endpoint{staticEndpoint(t, defaultPeer.port)},
 		}},
 		[]peer.Route{{
 			Realm:         peer.DefaultRealm,

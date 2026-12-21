@@ -4,6 +4,11 @@ package dnsdiam
 
 import (
 	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +50,10 @@ func TestSCTPDiscoveryManager(t *testing.T) {
 			t.Error(err)
 		}
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
 		case <-time.After(3 * time.Second):
 			t.Error("SCTP server did not stop")
 		}
@@ -67,7 +75,7 @@ func TestSCTPDiscoveryManager(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	controller, err := NewController(d, manager, Policy{AllowPlaintext: true, Authorize: authorizeFixture})
+	controller, err := NewController(d, manager, Policy{External: developmentProtection(), Authorize: authorizeFixture})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +122,10 @@ func TestSCTPMultihomeBootstrapDiscoveryLinux(t *testing.T) {
 			t.Error(err)
 		}
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil && !errors.Is(err, diam.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
 		case <-time.After(3 * time.Second):
 			t.Error("SCTP multihome server did not stop")
 		}
@@ -155,8 +166,8 @@ func TestSCTPMultihomeBootstrapDiscoveryLinux(t *testing.T) {
 	})
 	var admittedRemote string
 	controller, err := NewController(d, manager, Policy{
-		AllowPlaintext: true,
-		SCTPMultihome:  true,
+		External:      developmentProtection(),
+		SCTPMultihome: true,
 		Authorize: func(c Candidate, conn diam.Conn, meta *smpeer.Metadata) error {
 			if conn != nil && conn.RemoteAddr() != nil {
 				admittedRemote = conn.RemoteAddr().String()
@@ -184,13 +195,14 @@ func TestSCTPMultihomeBootstrapDiscoveryLinux(t *testing.T) {
 	}
 	controller.mu.Lock()
 	owned := controller.owned["peer.example.net"]
-	var primaryAddr string
+	var primaryAddr diam.Address
 	if owned != nil && len(owned.spec.Peer.Endpoints) > 0 {
-		primaryAddr = owned.spec.Peer.Endpoints[0].Address
+		primaryAddr = owned.spec.Peer.Endpoints[0].Endpoint.Address()
 	}
 	controller.mu.Unlock()
-	if want := "127.0.0.1/127.0.0.2" + addr[portIdx:]; primaryAddr != want {
-		t.Fatalf("primary SCTP bootstrap endpoint = %q, want %q", primaryAddr, want)
+	want := []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}
+	if !slices.Equal(primaryAddr.RemoteAddrs, want) || strconv.Itoa(int(primaryAddr.Port)) != addr[portIdx+1:] {
+		t.Fatalf("primary SCTP bootstrap endpoint = %+v", primaryAddr)
 	}
 	// Verify the established SCTP association actually negotiated both remote
 	// peer addresses from the multihomed INIT/INIT_ACK handshake.

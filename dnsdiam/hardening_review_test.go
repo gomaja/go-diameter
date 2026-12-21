@@ -71,9 +71,9 @@ func TestControllerStrongerWatchWithdrawsWeakerBindingsImmediately(t *testing.T)
 	}
 	m := controllerManager(t, time.Now, nil, nil)
 	c, err := NewController(d, m, Policy{
-		TLSConfig:      clientTLS,
-		AllowPlaintext: true,
-		Authorize:      authorizeFixture,
+		TLS:       clientProfile(clientTLS),
+		External:  developmentProtection(),
+		Authorize: authorizeFixture,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func TestControllerThreeWayTransportConflictRejectedAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := controllerManager(t, time.Now, nil, nil)
-	c, err := NewController(d, m, Policy{TLSConfig: clientTLS, AllowPlaintext: true, Authorize: authorizeFixture})
+	c, err := NewController(d, m, Policy{TLS: clientProfile(clientTLS), External: developmentProtection(), Authorize: authorizeFixture})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +374,7 @@ func TestControllerReaperGenerationCheckPreventsDeletingFreshLease(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewController(d, m, Policy{AllowPlaintext: true, Authorize: authorizeFixture, Clock: clock})
+	c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorizeFixture, Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +455,7 @@ func TestControllerWatchPanicReleasesGatesAndSlots(t *testing.T) {
 		}
 		m := controllerManager(t, time.Now, nil, nil)
 		c, err := NewController(d, m, Policy{
-			AllowPlaintext:               true,
+			External:                     developmentProtection(),
 			Authorize:                    authorizeFixture,
 			MaxConcurrentReconciliations: 1,
 		})
@@ -502,7 +502,7 @@ func TestControllerWatchPanicReleasesGatesAndSlots(t *testing.T) {
 		var shouldPanic atomic.Bool
 		shouldPanic.Store(true)
 		c, err := NewController(d, m, Policy{
-			AllowPlaintext:               true,
+			External:                     developmentProtection(),
 			Authorize:                    authorizeFixture,
 			MaxConcurrentReconciliations: 1,
 			OrderAddresses: func(in []netip.Addr) []netip.Addr {
@@ -563,7 +563,7 @@ func TestControllerWatchPanicReleasesGatesAndSlots(t *testing.T) {
 		}
 		m := controllerManager(t, time.Now, nil, nil)
 		c, err := NewController(d, m, Policy{
-			AllowPlaintext:               true,
+			External:                     developmentProtection(),
 			Authorize:                    authorizeFixture,
 			MaxConcurrentReconciliations: 1,
 		})
@@ -635,7 +635,7 @@ func TestControllerSameKeyWaitersDoNotExhaustGlobalSlots(t *testing.T) {
 	}
 	m := controllerManager(t, time.Now, nil, nil)
 	c, err := NewController(d, m, Policy{
-		AllowPlaintext:               true,
+		External:                     developmentProtection(),
 		Authorize:                    authorizeFixture,
 		MaxConcurrentReconciliations: 2,
 	})
@@ -686,8 +686,8 @@ func TestControllerOnRefreshCloseReentrancyPanicAndCancel(t *testing.T) {
 	closedOK := make(chan error, 1)
 	var c *Controller
 	c, err = NewController(d, m, Policy{
-		AllowPlaintext: true,
-		Authorize:      authorizeFixture,
+		External:  developmentProtection(),
+		Authorize: authorizeFixture,
 		OnRefresh: func(RefreshEvent) {
 			n := calls.Add(1)
 			if n == 1 {
@@ -776,7 +776,7 @@ func TestControllerReapsCertCappedEffectiveExpiryAndClearsStalePersistence(t *te
 		}
 		m := controllerManager(t, now, nil, nil)
 		clock := &scriptClock{}
-		c, err := NewController(d, m, Policy{TLSConfig: clientTLS, Authorize: authorizeFixture, Clock: clock})
+		c, err := NewController(d, m, Policy{TLS: clientProfile(clientTLS), Authorize: authorizeFixture, Clock: clock})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -845,113 +845,58 @@ func TestControllerReapsCertCappedEffectiveExpiryAndClearsStalePersistence(t *te
 }
 
 func TestTLSClientCredentialPerHandshakeAndResumption(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	clock := func() time.Time { return now }
+	server, client := fixtureTLS(t, []string{"example.net", "_diameters._tcp.example.net", "peer.example.net"})
+	cred := client.Certificates[0]
+	spec, err := (Policy{TLS: clientProfile(client), Authorize: authorizeFixture}).prepare(testCandidate(TLS), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := fixtureEvidence(server, cred.Leaf.NotAfter)
+	bad := good
+	bad.LocalCertPresented = false
+	bad.MutualAuth = false
+	resumed := good
+	resumed.Resumed = true
+	for _, state := range []diam.SecurityState{bad, good, bad, resumed, good} {
+		_, err := spec.Validate(&evidenceConn{state: state}, fixtureMetadata())
+		if state.Resumed || !state.MutualAuth {
+			if !errors.Is(err, ErrUnauthorized) {
+				t.Fatalf("invalid handshake admitted: %v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
-	t.Run("failed-mtls-handshake-does-not-admit-subsequent-non-mtls", func(t *testing.T) {
-		serverTLS, clientTLS := fixtureTLS(t, []string{"peer.example.net"})
-		cred := clientTLS.Certificates[0]
-		clientTLS.Certificates = nil
-		clientTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return &cred, nil
-		}
-		policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
-		cand := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
-		spec, ev, err := policy.prepareWithEvidence(cand, clock, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		leaf := serverTLS.Certificates[0].Leaf
-		state := tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
-		meta := &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
-
-		// Handshake A passes VerifyConnection and GetClientCertificate, then fails before Validate.
-		if err := ev.config.VerifyConnection(state); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-			t.Fatal(err)
-		}
-		// Handshake B connects to a server that does NOT request a client cert:
-		// VerifyConnection runs, GetClientCertificate does NOT run.
-		if err := ev.config.VerifyConnection(state); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := spec.Validate(&refreshTLSConn{state: state}, meta); !errors.Is(err, ErrUnauthorized) {
-			t.Fatalf("non-mTLS handshake B admitted using stale failed-handshake A evidence: %v", err)
-		}
-	})
-
-	t.Run("overlapping-verified-only-one-selects-rejects-uncertified", func(t *testing.T) {
-		serverTLS, clientTLS := fixtureTLS(t, []string{"peer.example.net"})
-		cred := clientTLS.Certificates[0]
-		clientTLS.Certificates = nil
-		clientTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return &cred, nil
-		}
-		policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
-		cand := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
-		spec, ev, err := policy.prepareWithEvidence(cand, clock, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		leaf := serverTLS.Certificates[0].Leaf
-		state := tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
-		meta := &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
-
-		// Interleaving: A verifies -> B verifies (no cert requested) -> A selects -> B validates.
-		// B must NOT steal A's selection evidence.
-		if err := ev.config.VerifyConnection(state); err != nil {
-			t.Fatal(err)
-		}
-		if err := ev.config.VerifyConnection(state); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := spec.Validate(&refreshTLSConn{state: state}, meta); !errors.Is(err, ErrUnauthorized) {
-			t.Fatalf("uncertified overlapping handshake B stole A's selection evidence: %v", err)
-		}
-	})
-
-	t.Run("transient-get-client-cert-error-does-not-poison-next-handshake", func(t *testing.T) {
-		serverTLS, clientTLS := fixtureTLS(t, []string{"peer.example.net"})
-		cred := clientTLS.Certificates[0]
-		clientTLS.Certificates = nil
-		var attempts atomic.Int32
-		clientTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			if attempts.Add(1) == 1 {
-				return nil, errors.New("transient kms error")
+func TestTLSClientCredentialSelection(t *testing.T) {
+	t.Run("transient-selection-error-and-full-handshakes", func(t *testing.T) {
+		server, client := fixtureTLS(t, []string{"example.net", "_diameters._tcp.example.net", "peer.example.net"})
+		cred := client.Certificates[0]
+		addr := fixturePeer(t, fixtureSettings("peer.example.net", "example.net"), server, nil)
+		d := liveDiscovery(t, addr, TLS)
+		profile := clientProfile(client)
+		var calls atomic.Int32
+		profile.X509.Identity = diam.CertificateSource{GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			if calls.Add(1) == 1 {
+				return nil, errors.New("transient selection error")
 			}
 			return &cred, nil
+		}}
+		profile.X509.TLSConfig = &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(16)}
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		for i := range 3 {
+			conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4}, DialConfig{Settings: fixtureSettings("client.example.net", "example.net"), Policy: Policy{TLS: profile, Authorize: authorizeFixture}})
+			if conn != nil {
+				conn.Close()
+			}
+			if (i == 0) != (err != nil) {
+				t.Fatalf("attempt %d: %v", i, err)
+			}
 		}
-		policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
-		cand := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
-		spec, ev, err := policy.prepareWithEvidence(cand, clock, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		leaf := serverTLS.Certificates[0].Leaf
-		state := tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
-		meta := &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
-
-		// Attempt 1 passes VerifyConnection, then aborts in GetClientCertificate.
-		if err := ev.config.VerifyConnection(state); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err == nil {
-			t.Fatal("expected transient GetClientCertificate error on attempt 1")
-		}
-		// Attempt 2 on the same shared tlsEvidence succeeds and MUST be admitted.
-		if err := ev.config.VerifyConnection(state); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-			t.Fatalf("attempt 2 GetClientCertificate: %v", err)
-		}
-		if deadline, err := spec.Validate(&refreshTLSConn{state: state}, meta); err != nil || !deadline.Equal(cred.Leaf.NotAfter) {
-			t.Fatalf("attempt 2 rejected after transient attempt 1 error: deadline=%s err=%v", deadline, err)
+		if calls.Load() != 3 {
+			t.Fatalf("credential selections = %d", calls.Load())
 		}
 	})
 
@@ -967,136 +912,13 @@ func TestTLSClientCredentialPerHandshakeAndResumption(t *testing.T) {
 		defer cancel()
 		conn, err := d.DialContext(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TLS}}, DialConfig{
 			Settings: fixtureSettings("client.example.net", "example.net"),
-			Policy:   Policy{TLSConfig: clientTLS, Authorize: authorizeFixture},
+			Policy:   Policy{TLS: clientProfile(clientTLS), Authorize: authorizeFixture},
 		})
 		if conn != nil {
 			conn.Close()
 		}
 		if !errors.Is(err, ErrUnauthorized) {
 			t.Fatalf("static-cert DialContext against non-mTLS server = %v, want ErrUnauthorized", err)
-		}
-	})
-
-	t.Run("overlapping-handshakes-never-grant-longer-deadline", func(t *testing.T) {
-		serverTLS, clientTLS := fixtureTLS(t, []string{"peer.example.net"})
-		// Both client cert lifetimes stay under fixtureTLS's 60m server cert expiry.
-		shortCert, _, _ := makeCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(50), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(20 * time.Minute), KeyUsage: x509.KeyUsageDigitalSignature}, nil, nil)
-		longCert, _, _ := makeCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(51), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(45 * time.Minute), KeyUsage: x509.KeyUsageDigitalSignature}, nil, nil)
-		var call atomic.Int32
-		clientTLS.Certificates = nil
-		clientTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			if call.Add(1) == 1 {
-				return &shortCert, nil
-			}
-			return &longCert, nil
-		}
-		policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
-		cand := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(3 * time.Hour)}
-		spec, ev, err := policy.prepareWithEvidence(cand, clock, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		leaf := serverTLS.Certificates[0].Leaf
-		state := tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
-		meta := &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
-
-		// Overlap A (20m) and B (45m) before either validates.
-		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-			t.Fatal(err)
-		}
-		connA := &refreshTLSConn{state: state}
-		connB := &refreshTLSConn{state: state}
-		expA, err := spec.Validate(connA, meta)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if expA.After(now.Add(20 * time.Minute)) {
-			t.Fatalf("overlapping handshake A inherited B's longer 45m deadline: got %s", expA)
-		}
-		if _, err := spec.Validate(connB, meta); err != nil {
-			t.Fatal(err)
-		}
-		// Once overlapping cohort settles, a subsequent sequential handshake C
-		// selecting 45m MUST receive its full 45m lifetime (no permanent cap).
-		if _, err := ev.config.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil {
-			t.Fatal(err)
-		}
-		connC := &refreshTLSConn{state: state}
-		expC, err := spec.Validate(connC, meta)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !expC.Equal(now.Add(45 * time.Minute)) {
-			t.Fatalf("post-cohort handshake C capped at %s, want %s", expC, now.Add(45*time.Minute))
-		}
-	})
-
-	t.Run("session-resumption-disabled-and-rejected", func(t *testing.T) {
-		serverTLS, clientTLS := fixtureTLS(t, []string{"peer.example.net"})
-		cred := clientTLS.Certificates[0]
-		clientTLS.Certificates = nil
-		// Caller supplies a ClientSessionCache; Policy must disable resumption.
-		clientTLS.ClientSessionCache = tls.NewLRUClientSessionCache(16)
-		var selections atomic.Int32
-		clientTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			selections.Add(1)
-			return &cred, nil
-		}
-		policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
-		cand := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: now.Add(2 * time.Hour)}
-		spec, ev, err := policy.prepareWithEvidence(cand, clock, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ev.config.ClientSessionCache != nil || !ev.config.SessionTicketsDisabled {
-			t.Fatal("Policy did not disable TLS client session resumption")
-		}
-		// Direct resumed state must be rejected in both VerifyConnection and Validate.
-		leaf := serverTLS.Certificates[0].Leaf
-		resumed := tls.ConnectionState{HandshakeComplete: true, DidResume: true, PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
-		if err := ev.config.VerifyConnection(resumed); !errors.Is(err, ErrUnauthorized) {
-			t.Fatalf("VerifyConnection accepted resumed session: %v", err)
-		}
-		meta := &smpeer.Metadata{OriginHost: "peer.example.net", OriginRealm: "example.net", Applications: []uint32{4}}
-		if _, err := spec.Validate(&refreshTLSConn{state: resumed}, meta); !errors.Is(err, ErrUnauthorized) {
-			t.Fatalf("Validate accepted resumed session: %v", err)
-		}
-		// Real back-to-back TLS 1.3 handshakes with a ticket-capable server MUST
-		// both invoke GetClientCertificate (never resume).
-		ln, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = ln.Close() }()
-		go func() {
-			for {
-				sc, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go func(conn net.Conn) {
-					defer func() { _ = conn.Close() }()
-					_ = conn.(*tls.Conn).Handshake()
-					_, _ = conn.Read(make([]byte, 1))
-				}(sc)
-			}
-		}()
-		for range 2 {
-			tc, err := tls.Dial("tcp", ln.Addr().String(), ev.config.Clone())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tc.ConnectionState().DidResume {
-				_ = tc.Close()
-				t.Fatal("real TLS handshake unexpectedly resumed session")
-			}
-			_ = tc.Close()
-		}
-		if got := selections.Load(); got != 2 {
-			t.Fatalf("GetClientCertificate calls across 2 handshakes = %d, want 2", got)
 		}
 	})
 }
@@ -1112,7 +934,7 @@ func TestAddressValidationAndPartialDiscoveryBoundaries(t *testing.T) {
 			Names:         []string{"example.net", "peer.example.net"},
 			ExpiresAt:     time.Now().Add(time.Minute),
 		}
-		pol := Policy{AllowPlaintext: true, Authorize: authorizeFixture}
+		pol := Policy{External: developmentProtection(), Authorize: authorizeFixture}
 		for _, badIP := range []string{"0.0.0.0", "::", "224.0.0.1", "ff02::1"} {
 			c := base
 			c.Addresses = []netip.Addr{netip.MustParseAddr(badIP)}
@@ -1140,7 +962,8 @@ func TestAddressValidationAndPartialDiscoveryBoundaries(t *testing.T) {
 		want := []string{"[2001:db8::1]:3868", "192.0.2.1:3868"}
 		got := make([]string, len(spec.Peer.Endpoints))
 		for i, ep := range spec.Peer.Endpoints {
-			got[i] = ep.Address
+			a := ep.Endpoint.Address()
+			got[i] = netip.AddrPortFrom(netip.MustParseAddr(a.Host), a.Port).String()
 		}
 		if !slices.Equal(got, want) {
 			t.Fatalf("endpoints = %v, want %v", got, want)
@@ -1237,7 +1060,7 @@ func TestControllerSharedHostReplacementRacesStrongerSiblingWatch(t *testing.T) 
 		t.Fatal(err)
 	}
 	m := controllerManager(t, time.Now, nil, nil)
-	c, err := NewController(d, m, Policy{AllowPlaintext: true, Authorize: authorizeFixture})
+	c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorizeFixture})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1387,7 +1210,7 @@ func TestControllerSharedHostReplacementRacesStrongerSiblingWatch(t *testing.T) 
 		resumeAuthorize := make(chan struct{})
 		var authOnce sync.Once
 		c2, err := NewController(d2, m2, Policy{
-			AllowPlaintext: true,
+			External: developmentProtection(),
 			Authorize: func(cand Candidate, _ diam.Conn, _ *smpeer.Metadata) error {
 				if slices.Contains(cand.Names, "_diameter._tcp.v2.example.net") {
 					authOnce.Do(func() {
@@ -1580,7 +1403,7 @@ func TestDialMultiEndpointFreezesOrderAndIsolatesTLSEvidence(t *testing.T) {
 	}
 	var orderCalls atomic.Int32
 	pol := Policy{
-		TLSConfig: clientTLS,
+		TLS:       clientProfile(clientTLS),
 		Authorize: authorizeFixture,
 		OrderAddresses: func(in []netip.Addr) []netip.Addr {
 			if orderCalls.Add(1) == 1 {

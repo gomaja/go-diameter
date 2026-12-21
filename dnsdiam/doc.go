@@ -9,10 +9,11 @@
 // RRset TTL handling, including the zero interpretation of the TTL high bit.
 //
 // Resolver answers are absolute names without search suffixes. Missing NAPTR
-// records permit realm SRV fallback; failed DNS queries do not. TLS/TCP is the
-// default. Discovery reports DTLS/SCTP advertisements using the IANA
+// records permit realm SRV fallback; failed DNS queries do not. Discover alone
+// defaults to TLS/TCP. DialContext, Ensure and Watch default to the configured
+// profiles in DTLS, TLS, then external transport order. DTLS/SCTP accepts the IANA
 // diameter.dtls.sctp tag (RFC 6733 §11.6) and the RFC 6733 §5.2 diameter.dtls
-// alias, while current managed and plain-dial integrations reject DTLS.
+// alias. DTLS connections require Linux with SCTP-AUTH enabled.
 // Plaintext requires explicit configuration for external security, normally
 // IPsec. Codeberg client types remain private.
 //
@@ -25,10 +26,10 @@
 // Diameter authority. Trusted validating resolver configuration is required
 // before relying on authenticated DNS; DNSSEC is optional (RFC 3958 §8).
 //
-// All route/peer lifetimes are capped by the earliest DNS dependency and
-// certificate expiry. Zero TTL records can be inspected with Discover but never
+// Each admission ends at the earliest DNS, certificate, transport or role
+// authorization deadline. Zero TTL records can be inspected with Discover but never
 // installed as managed leases. Controller.Watch refreshes live leases;
-// failed refresh never extends authorization. Plain connections expire and must
+// failed refresh never extends authorization. Dialed connections expire and must
 // be rediscovered with DialContext. Callbacks and configuration are immutable
 // after construction, concurrent where documented, and must return promptly.
 package dnsdiam

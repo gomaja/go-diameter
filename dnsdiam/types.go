@@ -2,7 +2,6 @@ package dnsdiam
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"net/netip"
 	"time"
@@ -85,7 +84,8 @@ const (
 )
 
 // Request describes the service and transports a caller can use. An empty
-// transport list permits TLS/TCP only. RequireAuthenticated requires trusted
+// transport list uses TLS for Discover and the authorized profiles for
+// DialContext and Watch. RequireAuthenticated requires trusted
 // DNS validation in addition to transport and role authentication.
 type Request struct {
 	Realm                string
@@ -119,14 +119,50 @@ type RefreshEvent struct {
 	NextRetry     time.Time
 }
 
+// TLSProfile authorizes mutual TLS/TCP. When credentials or trust are
+// selected dynamically, Revision must report a new value on rotation.
+// Controllers sample it on reconciliation and replace stale sessions.
+type TLSProfile struct {
+	X509     diam.X509Config
+	Revision func() uint64
+}
+
+// DTLSProfile authorizes mutual DTLS/SCTP with reliable delivery.
+// Revision has the same semantics as TLSProfile.Revision.
+type DTLSProfile struct {
+	Config   diam.DTLSSCTPConfig
+	SCTP     diam.SCTPOptions
+	Revision func() uint64
+}
+
+// ExternalProtectionPolicy declares how traffic outside TLS/DTLS is
+// protected. Transports defaults to both TCP and SCTP.
+type ExternalProtectionPolicy struct {
+	Protection diam.ExternalProtection
+	SCTP       diam.SCTPOptions
+	Transports []Transport
+}
+
 // Policy supplies transport credentials and explicit Diameter role authority.
-// TLS and authenticated DNS alone do not authorize a Diameter role (RFC 6733
-// §5.2). Authorize must be configured for both secure and plaintext peers.
+// NewController and DialContext snapshot the profiles. Callbacks and opaque
+// signers must be safe for concurrent use. Authorize is required independently
+// of certificate and DNS validation (RFC 6733 §5.2).
 type Policy struct {
-	TLSConfig      *tls.Config
-	AllowPlaintext bool
-	Authorize      func(Candidate, diam.Conn, *smpeer.Metadata) error
-	AllowRealm     func(requested, actual string) bool
+	TLS      *TLSProfile
+	DTLS     *DTLSProfile
+	External *ExternalProtectionPolicy
+	// Runtime applies to DialContext. Configure a managed runtime on peer.Manager.
+	Runtime *diam.Runtime
+	// Family restricts remote and local addresses. LocalPort zero is ephemeral.
+	// Multiple local addresses require SCTP.
+	Family     diam.AddressFamily
+	LocalAddrs []netip.Addr
+	LocalPort  uint16
+	// AuthorizationExpiry optionally limits a successful role grant. A zero
+	// time means the grant has no additional deadline.
+	AuthorizationExpiry func(Candidate, diam.Conn, *smpeer.Metadata) time.Time
+	Authorize           func(Candidate, diam.Conn, *smpeer.Metadata) error
+	AllowRealm          func(requested, actual string) bool
 
 	// TargetPeers sets the desired number of discovered peers acquired per
 	// (realm, application) binding by Controller. Zero defaults to 2; values
@@ -139,7 +175,7 @@ type Policy struct {
 	MaxConcurrentReconciliations int
 
 	// SCTPMultihome, when true, constructs a primary multihomed SCTP bootstrap
-	// endpoint containing all discovered candidate addresses (ip1/ip2/...:port)
+	// endpoint containing the selected remote addresses on a shared port
 	// before single-address fallbacks.
 	SCTPMultihome bool
 

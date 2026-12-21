@@ -55,6 +55,18 @@ func makeCertificate(t *testing.T, template, parent *x509.Certificate, parentKey
 	return tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: key, Leaf: parsed}, parsed, key
 }
 
+func developmentProtection() *ExternalProtectionPolicy {
+	return &ExternalProtectionPolicy{Protection: diam.AllowUnprotectedDevelopment}
+}
+
+func clientProfile(cfg *tls.Config) *TLSProfile {
+	id := diam.CertificateSource{GetClientCertificate: cfg.GetClientCertificate}
+	if len(cfg.Certificates) != 0 {
+		id.Certificate = cfg.Certificates[0]
+	}
+	return &TLSProfile{X509: diam.X509Config{TrustRoots: cfg.RootCAs, Identity: id, MinVersion: cfg.MinVersion}}
+}
+
 func fixtureTLS(t *testing.T, names []string) (*tls.Config, *tls.Config) {
 	t.Helper()
 	now := time.Now()
@@ -160,7 +172,7 @@ func TestDialMutualTLSDiscoveryAdmission(t *testing.T) {
 			var admitted atomic.Bool
 			settings := fixtureSettings("client.example.net", "example.net")
 			settings.OnHandshake = func(diam.Conn, *smpeer.Metadata) { admitted.Store(true) }
-			policy := Policy{TLSConfig: clientTLS, Authorize: authorizeFixture}
+			policy := Policy{TLS: clientProfile(clientTLS), Authorize: authorizeFixture}
 			if tc.rejectRole {
 				policy.Authorize = func(Candidate, diam.Conn, *smpeer.Metadata) error { return errors.New("role denied") }
 			}
@@ -188,14 +200,14 @@ func TestDialMutualTLSDiscoveryAdmission(t *testing.T) {
 func TestPolicyRejectsUnsafeConfiguration(t *testing.T) {
 	candidate := Candidate{Realm: "example.net", ApplicationID: 4, Transport: TLS, Host: "peer.example.net", Port: 5868, Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, ExpiresAt: time.Now().Add(time.Minute)}
 	_, client := fixtureTLS(t, []string{"peer.example.net"})
-	for _, policy := range []Policy{{}, {Authorize: authorizeFixture}, {TLSConfig: client}, {TLSConfig: &tls.Config{InsecureSkipVerify: true}, Authorize: authorizeFixture}} {
+	for _, policy := range []Policy{{}, {Authorize: authorizeFixture}, {TLS: clientProfile(client)}, {TLS: &TLSProfile{X509: diam.X509Config{TLSConfig: &tls.Config{InsecureSkipVerify: true}}}, Authorize: authorizeFixture}} {
 		if _, err := policy.prepare(candidate, time.Now); err == nil {
 			t.Fatal("unsafe policy accepted")
 		}
 	}
 	zeroPort := candidate
 	zeroPort.Port = 0
-	if _, err := (Policy{TLSConfig: client, Authorize: authorizeFixture}).prepare(zeroPort, time.Now); !errors.Is(err, ErrInvalid) {
+	if _, err := (Policy{TLS: clientProfile(client), Authorize: authorizeFixture}).prepare(zeroPort, time.Now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("zero port accepted: %v", err)
 	}
 	candidate.Transport = TCP
@@ -203,7 +215,7 @@ func TestPolicyRejectsUnsafeConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate.Transport = DTLS
-	if _, err := (Policy{Authorize: authorizeFixture}).prepare(candidate, time.Now); !errors.Is(err, ErrUnsupportedTransport) {
+	if _, err := (Policy{Authorize: authorizeFixture}).prepare(candidate, time.Now); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal(err)
 	}
 }
@@ -226,7 +238,7 @@ func TestManagerTLSLeaseAndDelegatedRealm(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	controller, err := NewController(d, manager, Policy{TLSConfig: clientTLS, Authorize: authorizeFixture, AllowRealm: func(expected, actual string) bool { return expected == "example.net" && actual == "delegated.net" }})
+	controller, err := NewController(d, manager, Policy{TLS: clientProfile(clientTLS), Authorize: authorizeFixture, AllowRealm: func(expected, actual string) bool { return expected == "example.net" && actual == "delegated.net" }})
 	if err != nil {
 		t.Fatal(err)
 	}

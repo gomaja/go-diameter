@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gomaja/go-diameter/diam/peer"
+	"github.com/gomaja/go-diameter/diam"
 )
 
 type addressOrderResolver struct {
@@ -52,7 +52,7 @@ func TestControllerPermutedAddresses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c, err := NewController(d, m, Policy{AllowPlaintext: true, Authorize: authorizeFixture})
+			c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorizeFixture})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,7 +83,7 @@ func TestControllerPermutedAddresses(t *testing.T) {
 				t.Fatal("same address set replaced the connected lease")
 			}
 			for i, endpoint := range c.owned[target.host].spec.Peer.Endpoints {
-				if endpoint.Address != attempts[i].Address {
+				if !endpoint.Endpoint.EqualPolicy(attempts[i].Endpoint) {
 					t.Fatal("refresh changed the retained connection's attempt order")
 				}
 			}
@@ -101,17 +101,29 @@ func TestControllerAddressSetEquality(t *testing.T) {
 	if !sameProof(a, b) {
 		t.Fatal("normalized address sets differ")
 	}
-	x := peer.PeerConfig{Host: "peer.example.net", Endpoints: []peer.Endpoint{{Network: "tcp", Address: "192.0.2.1:3868"}, {Network: "tcp", Address: "[2001:db8::1]:3868"}}}
-	y := peer.PeerConfig{Host: x.Host, Endpoints: []peer.Endpoint{{Network: "tcp", Address: "[2001:db8::1]:3868"}, {Network: "tcp", Address: "[::ffff:192.0.2.1]:3868"}}}
-	if !sameEndpoint(x, y) {
+	pol := Policy{External: developmentProtection(), Authorize: authorizeFixture}
+	a.ExpiresAt = time.Now().Add(time.Minute)
+	b.ExpiresAt = a.ExpiresAt
+	x, err := pol.prepare(a, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, err := pol.prepare(b, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameEndpoint(x.Peer, y.Peer) {
 		t.Fatal("normalized endpoint sets differ")
 	}
 	b.Addresses = []netip.Addr{netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("2001:db8::1")}
 	if sameProof(a, b) {
 		t.Fatal("changed address set accepted")
 	}
-	y.Endpoints[1].Address = "192.0.2.1:5868"
-	if sameEndpoint(x, y) {
+	y.Peer.Endpoints[1].Endpoint, err = diam.NewTCP(diam.Address{Host: "192.0.2.1", Port: 5868}, diam.AllowUnprotectedDevelopment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameEndpoint(x.Peer, y.Peer) {
 		t.Fatal("changed port accepted")
 	}
 }
