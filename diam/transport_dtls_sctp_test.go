@@ -349,7 +349,7 @@ func TestDTLSHandshakeAdmission(t *testing.T) {
 	srv := &Server{Runtime: r, OnNewConnection: func(Conn) { t.Error("published incomplete handshake") }}
 	l := &runtimeListener{sockets: make(chan net.Conn, 2), done: make(chan struct{})}
 	done := make(chan error, 1)
-	go func() { done <- srv.ServeEndpoint(t.Context(), l, ep) }()
+	go func() { done <- srv.serveEndpoint(t.Context(), l, ep) }()
 	var calls atomic.Int32
 	var engines []*mockDTLS
 	for range 2 {
@@ -385,7 +385,7 @@ func TestDTLSDialBudget(t *testing.T) {
 	}
 	r := testRuntime(t, ServerLimits{}, Timeouts{})
 	srv := &Server{Runtime: r}
-	_, err = srv.DialEndpointWithContext(t.Context(), ep, func(ctx context.Context) (net.Conn, error) {
+	_, err = srv.dialEndpointWithContext(t.Context(), ep, func(ctx context.Context) (net.Conn, error) {
 		if stats := r.Stats(); stats.ActiveHandshakes != 1 || stats.ActiveConnections != 1 {
 			t.Errorf("dial not admitted: %+v", stats)
 		}

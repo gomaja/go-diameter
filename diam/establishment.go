@@ -141,6 +141,13 @@ func (e Endpoint) listen(ctx context.Context) (net.Listener, error) {
 // interrupt Accept and cancels pending handshakes. Use Close or Shutdown
 // to terminate established sessions.
 func (srv *Server) ServeEndpoint(ctx context.Context, l net.Listener, ep Endpoint) error {
+	if ep.kind == DTLSOverSCTP && !nativeDTLS {
+		return ErrUnsupportedPlatform
+	}
+	return srv.serveEndpoint(ctx, l, ep)
+}
+
+func (srv *Server) serveEndpoint(ctx context.Context, l net.Listener, ep Endpoint) error {
 	if err := ep.validateRole(RoleServer); err != nil {
 		return err
 	}
@@ -148,9 +155,6 @@ func (srv *Server) ServeEndpoint(ctx context.Context, l net.Listener, ep Endpoin
 		return err
 	}
 	if l == nil {
-		if ep.kind == DTLSOverSCTP && !nativeDTLS {
-			return ErrUnsupportedPlatform
-		}
 		return ErrInvalidEndpoint
 	}
 	if _, owned := l.(*onceCloseListener); !owned {

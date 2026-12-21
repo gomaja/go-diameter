@@ -263,6 +263,13 @@ func (s *Server) DialWithContext(ctx context.Context, dial func(context.Context)
 // DialEndpointWithContext validates ep and reserves runtime capacity before
 // invoking dial, then enforces ep's transport and security policy on the result.
 func (s *Server) DialEndpointWithContext(ctx context.Context, ep Endpoint, dial func(context.Context) (net.Conn, error)) (Conn, error) {
+	if ep.kind == DTLSOverSCTP && !nativeDTLS {
+		return s.rejectDial(ep.kind, ErrUnsupportedPlatform)
+	}
+	return s.dialEndpointWithContext(ctx, ep, dial)
+}
+
+func (s *Server) dialEndpointWithContext(ctx context.Context, ep Endpoint, dial func(context.Context) (net.Conn, error)) (Conn, error) {
 	if err := ep.validateRole(RoleClient); err != nil {
 		return s.rejectDial(ep.kind, err)
 	}
