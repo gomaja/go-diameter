@@ -191,6 +191,12 @@ func (c *Core) terminate(es []Effect, phase Phase) []Effect {
 	return es
 }
 
+// CanReleaseAdmission reports whether ReleaseAdmission with token will admit
+// the open handshake into ready state without mutating the core.
+func (c *Core) CanReleaseAdmission(token uint64) bool {
+	return c.phase == Open && token != 0 && token == c.admission && !c.ready && c.callbackReady
+}
+
 // Handle returns a batch whose storage is independent of later calls.
 func (c *Core) Handle(in Input) []Effect {
 	return c.HandleInto(in, nil)
@@ -260,6 +266,9 @@ func (c *Core) HandleInto(in Input, dst []Effect) []Effect {
 		return c.terminate(es, Retired)
 	case Abort:
 		c.closeOutcome = Cancelled
+		if errors.Is(in.Err, diam.ErrCapabilitiesExpired) {
+			c.closeOutcome = TimedOut
+		}
 		return c.terminate(es, Closed)
 	case TransportLost:
 		if c.cfg.KeepCERDeadlineAfterTransportLoss && c.phase == WaitCEA {

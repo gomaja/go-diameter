@@ -99,10 +99,14 @@ type actor struct {
 	active            *session
 	closeCause        sm.DisconnectCause
 	snapshotValue     atomic.Value
+	publishedSession  atomic.Pointer[session]
 	activeSession     atomic.Pointer[session]
 	handlersInFlight  atomic.Int64
 	routing           atomic.Pointer[actorRoutingState]
 	pendingCount      int // guarded by Manager.pendingMu
+
+	authenticatedGen    uint64
+	lastAuthenticatedAt time.Time
 
 	endpointIndex      int
 	activeDialIndex    int
@@ -234,6 +238,18 @@ func (a *actor) advanceFailedDialEndpoint() {
 
 func (a *actor) publishedSnapshot() PeerSnapshot {
 	v := a.snapshotValue.Load().(PeerSnapshot)
+	if v.Authenticated {
+		s := a.publishedSession.Load()
+		if s == nil {
+			v.Authenticated = false
+			v.AuthenticatedAt = time.Time{}
+			v.Eligible = false
+		} else if _, gen := s.binding(); gen != v.Generation || s.terminal.Load() || s.isRetired() || s.c.Closed() {
+			v.Authenticated = false
+			v.AuthenticatedAt = time.Time{}
+			v.Eligible = false
+		}
+	}
 	v.Eligible = v.Eligible && !a.retiring.Load() && (v.SecurityValidUntil.IsZero() || a.m.cfg.Now().Before(v.SecurityValidUntil))
 	if d := a.discovery.Load(); d != nil {
 		v.Dynamic = true
@@ -270,7 +286,7 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		gen = a.pendingGen
 	}
 	p := PeerSnapshot{Host: a.cfg.Host, State: a.state, Generation: gen, Watchdog: health}
-	p.LastAuthenticatedAt = prev.LastAuthenticatedAt
+	p.LastAuthenticatedAt = a.lastAuthenticatedAt
 	p.LastFailureReason = prev.LastFailureReason
 	if health == WatchdogSuspect {
 		p.LastFailureReason = diam.ReasonTimeout
@@ -288,14 +304,16 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		p.SecurityValidUntil = p.Security.ValidUntil
 		p.ExpiresAt = p.SecurityValidUntil
 	}
-	readyActive := publishedActive && a.active.securityLive() && !a.active.terminal.Load()
-	p.Eligible = (a.state == IOpen || a.state == ROpen) && readyActive && health == WatchdogOkay && !a.retiring.Load() && a.leaseLive() && !a.ownStop
-	if p.Eligible {
-		if prev.ConnectionID != p.ConnectionID || prev.Generation != gen || p.LastAuthenticatedAt.IsZero() {
-			p.LastAuthenticatedAt = a.m.now()
-		}
-		diam.MarkAuthenticated(a.active.c)
+	// RFC 6733 §§5.3, 5.6 and RFC 3539 §3.4.1 item 5. A recovered
+	// connection has exchanged capabilities before it can carry traffic.
+	p.Authenticated = (a.state == IOpen || a.state == ROpen) && a.active != nil &&
+		a.authenticatedGen == gen && !a.lastAuthenticatedAt.IsZero() &&
+		!a.active.terminal.Load() && !a.active.isRetired() && !a.active.c.Closed()
+	if p.Authenticated {
+		p.AuthenticatedAt = a.lastAuthenticatedAt
 	}
+	p.Eligible = p.Authenticated && publishedActive && a.active.securityLive() &&
+		health == WatchdogOkay && !a.retiring.Load() && a.leaseLive() && !a.ownStop
 	if d := a.discovery.Load(); d != nil {
 		p.Dynamic = true
 		p.ExpiresAt = d.expires
@@ -316,6 +334,11 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		rs.remoteApps = apps
 	}
 	a.routing.Store(rs)
+	if p.Authenticated {
+		a.publishedSession.Store(a.active)
+	} else {
+		a.publishedSession.Store(nil)
+	}
 	a.snapshotValue.Store(p)
 	a.transitions(prev, p, err)
 	if publishedActive {
@@ -569,6 +592,7 @@ func (a *actor) failWithLog(level slog.Level, text string, err error) {
 		a.advanceFailedDialEndpoint()
 	}
 	a.stopTimer()
+	a.deferRoutingPublish = false
 	a.pendingStop = false
 	a.pendingStopSession = nil
 	if a.i != nil {

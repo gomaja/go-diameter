@@ -173,12 +173,47 @@ func (s *session) applyProtocol(in protocol.Input, d *protocolDelivery) {
 	}
 	es := s.prepareProtocol(s.handleProtocolLocked(in))
 	s.coreMu.Unlock()
-	if in.Kind == protocol.ReleaseAdmission {
-		if a, _ := s.binding(); a != nil {
-			a.syncProtocol(s, in)
+	s.runProtocol(in, es, d)
+}
+
+// releaseAdmission commits only the elected leg's validated CEA or completed
+// successful CEA write (RFC 6733 §§5.3, 5.6). Keep both core and actor open
+// transitions private until runtime admission succeeds, before watchdog
+// effects or held input.
+func (a *actor) releaseAdmission(s *session, token uint64, d *protocolDelivery) bool {
+	if s.isRetired() || (!s.inbound && a.i != s) || (s.inbound && a.active != s) {
+		return false
+	}
+	if !s.inbound {
+		if _, ok := transition(a.state, iCEA); !ok {
+			return false
 		}
 	}
+	in := protocol.Input{Kind: protocol.ReleaseAdmission, Connection: s.coreID, Token: token,
+		At: s.m.now(), Interval: a.watchdogInterval()}
+	s.coreMu.Lock()
+	if !s.core.CanReleaseAdmission(token) {
+		s.coreMu.Unlock()
+		return false
+	}
+	if err := diam.CommitCapabilities(s.c); err != nil {
+		s.coreMu.Unlock()
+		if k, r := s.exchange.Fail(diam.ClassifyReason(err)); k != diam.EventUnknown {
+			s.observe(k, diam.LayerProtocol, diam.OutcomeFailure, r)
+		}
+		a.fail(err)
+		return false
+	}
+	es := s.prepareProtocol(s.handleProtocolLocked(in))
+	s.coreMu.Unlock()
+	if !s.inbound {
+		a.openInitiator(s)
+	}
+	a.authenticatedGen = s.gen
+	a.lastAuthenticatedAt = s.m.now()
+	a.syncProtocol(s, in)
 	s.runProtocol(in, es, d)
+	return true
 }
 
 // handleProtocolLocked lends one batch its storage until runProtocol returns.
@@ -467,7 +502,7 @@ effects:
 				a.meta = s.meta.Clone()
 			}
 		case protocol.HandshakeReady:
-			if a == nil || s.isRetired() {
+			if a == nil || s.isRetired() || (!s.inbound && a.i != s) || (s.inbound && a.active != s) {
 				continue
 			}
 			if !s.inbound {
@@ -479,8 +514,9 @@ effects:
 					a.fail(err)
 					continue
 				}
-				a.openInitiator(s)
-				s.applyProtocol(protocol.Input{Kind: protocol.ReleaseAdmission, Token: e.Token}, d)
+				if !a.releaseAdmission(s, e.Token, d) {
+					continue
+				}
 				if a.state == IOpen {
 					a.everOpen = true
 					a.publish(nil)
@@ -493,7 +529,10 @@ effects:
 				// during SendingCEA (for example a pipelined DPR or terminal
 				// rejection) have committed.
 				a.deferRoutingPublish = true
-				s.applyProtocol(protocol.Input{Kind: protocol.ReleaseAdmission, Token: e.Token}, d)
+				if !a.releaseAdmission(s, e.Token, d) {
+					a.deferRoutingPublish = false
+					continue
+				}
 				s.replayHeld(d)
 				if s.beforeRoutingPublish != nil {
 					s.beforeRoutingPublish()

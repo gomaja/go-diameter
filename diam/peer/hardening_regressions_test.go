@@ -168,6 +168,7 @@ func outboundThreePeerManager(t *testing.T, conns [3]diam.Conn, startWriters [3]
 			closed:        make(chan struct{}),
 		}
 		a.i, a.active = s, s
+		fixtureAuthenticated(a)
 		a.publishHealth(WatchdogOkay, nil)
 		close(a.done)
 		m.peers[identity(name)] = a
@@ -1829,6 +1830,7 @@ func TestCustomEndToEndGeneratorCancellationAndConcurrencyBound(t *testing.T) {
 	}
 	s := &session{m: m, c: newFakeConn(testDict), actor: a, gen: 1, writes: make(chan writeRequest, 8), ingress: make(chan incoming, 8), closed: make(chan struct{})}
 	a.i, a.active = s, s
+	fixtureAuthenticated(a)
 	a.publishHealth(WatchdogOkay, nil)
 	close(a.done)
 	m.peers["a.example.net"] = a
@@ -3436,6 +3438,7 @@ func TestSettledNotSentRacingSuspectAndRetire(t *testing.T) {
 					s.requests = tracker.PendingRequests()
 				}
 				a.i, a.active = s, s
+				fixtureAuthenticated(a)
 				a.publishHealth(WatchdogOkay, nil)
 				close(a.done)
 				m.peers[identity(name)] = a

@@ -19,7 +19,13 @@ func renewalCoreSession(t *testing.T, s *session, started, admitted bool, realm 
 		events: make(chan event, 64), done: make(chan struct{}), nextGen: s.gen - 1, pendingGen: s.gen}
 	setup.publish(nil)
 	s.actor = setup
-	defer func() { s.actor = owner }()
+	defer func() {
+		s.actor = owner
+		if admitted {
+			owner.authenticatedGen = setup.authenticatedGen
+			owner.lastAuthenticatedAt = setup.lastAuthenticatedAt
+		}
+	}()
 	if err := s.initProtocol(); err != nil {
 		t.Fatal(err)
 	}

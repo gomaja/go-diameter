@@ -608,7 +608,9 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 	}
 	if a := p.admission; a != nil {
 		a.mu.Lock()
-		if a.admitted {
+		// A pending generation can transfer its permit. Any completed
+		// decision has returned it and requires a fresh reservation.
+		if a.phase != admissionPending {
 			u, err := a.r.controller.Acquire(context.Background(), nil, resource.Unauthenticated, 1, resource.Reject)
 			if err != nil {
 				a.mu.Unlock()
@@ -616,11 +618,12 @@ func (c *conn) renew(reason RetirementReason, restart *TransportRestartError) *c
 				return fail(err)
 			}
 			a.unauth = u
-			a.admitted = false
+			a.phase = admissionPending
 			a.stats.awaiting.Add(1)
 		}
 		if a.timer != nil {
 			a.timer.Stop()
+			a.timer = nil
 		}
 		a.current = next
 		a.mu.Unlock()

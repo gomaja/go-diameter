@@ -549,6 +549,7 @@ func TestManagerRenewalRetirementDuringFailover(t *testing.T) {
 	third := &actor{m: m, cfg: PeerConfig{Host: "c.example.net"}, done: make(chan struct{}), events: make(chan event, 4), state: IOpen, snapshotValue: fixtureHealth(WatchdogOkay), meta: &smpeer.Metadata{OriginHost: "c.example.net", OriginRealm: "example.net", Applications: []uint32{4}}}
 	c := &session{m: m, c: newFakeConn(), actor: third, gen: 3, writes: make(chan writeRequest, 4), closed: make(chan struct{})}
 	third.i, third.active = c, c
+	fixtureAuthenticated(third)
 	third.publish(nil)
 	close(third.done)
 	m.peers[identity(third.cfg.Host)] = third
