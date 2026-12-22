@@ -381,3 +381,65 @@ func TestObserverAuthorizePanicReportsFailure(t *testing.T) {
 		}
 	})
 }
+
+type identifiedObserver struct {
+	Observer
+	key any
+}
+
+func (o identifiedObserver) ObserverIdentity() any { return o.key }
+
+type observerWithValue struct{ value any }
+
+func (observerWithValue) Observe(Event) {}
+
+func TestSharedObserverDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			same bool
+			key  any
+		}{
+			{"comparable", true, nil},
+			{"wrappers", true, "shared"},
+			{"uncomparable key", false, struct{ V any }{[]byte{1}}},
+			{"nil key", false, nil},
+			{"typed nil key", false, (*int)(nil)},
+		} {
+			events := make(chan Event, 3)
+			sink := ObserverFunc(func(e Event) { events <- e })
+			rt := &Runtime{Observer: identifiedObserver{sink, tc.key}}
+			srv := &Server{Runtime: rt, Observer: identifiedObserver{sink, tc.key}}
+			if tc.name == "comparable" {
+				srv.Observer = &sink
+				rt.Observer = &sink
+			}
+
+			srv.emit(Event{Kind: EventAccepted})
+			srv.dispatcher.Close()
+			if tc.same {
+				srv.emit(Event{Kind: EventClosed})
+			}
+			rt.dispatcher.Close()
+			synctest.Wait()
+			if len(events) != 2 || (<-events).Kind != EventAccepted || ((<-events).Kind == EventClosed) != tc.same {
+				t.Errorf("%s: unexpected delivery count or dispatcher", tc.name)
+			}
+		}
+	})
+	value := observerWithValue{[]int{1}}
+	if sameObserver(value, value) || sameObserver(observerWithValue{1}, observerWithValue{2}) {
+		t.Fatal("distinct or uncomparable observers merged")
+	}
+	var typedNil *typedNilIdentityObserver
+	if ObserverIdentityKey(typedNil) != nil || sameObserver(typedNil, typedNil) {
+		t.Fatal("typed-nil observer returned non-nil identity or panicked")
+	}
+}
+
+type typedNilIdentityObserver struct{ key string }
+
+func (o *typedNilIdentityObserver) Observe(Event) {}
+func (o typedNilIdentityObserver) ObserverIdentity() any {
+	return o.key
+}

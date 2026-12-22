@@ -33,6 +33,8 @@ func (d *duplicateSuppressor) stats() DuplicateStats {
 
 // ManagerStats combines peer and session gauges with cumulative operation counts.
 type ManagerStats struct {
+	// ActivePeers counts peers in any state other than Closed.
+	ActivePeers                                                                      int
 	PolicyExcludedPeers, RecoveringPeers                                             int
 	TotalPeers, EligiblePeers, OpenPeers, ConnectingPeers, ClosedPeers, ClosingPeers int
 	ActiveSessions                                                                   int
@@ -47,15 +49,47 @@ type ManagerStats struct {
 	Duplicates                                                      DuplicateStats
 }
 
+// PeerMetricBucket groups peers without exposing identities or addresses.
+type PeerMetricBucket struct {
+	State        PeerState
+	Transport    diam.Transport
+	SecurityKind diam.SecurityKind
+	Dynamic      bool
+}
+
+// MetricsSnapshot combines manager counters with counts by peer attributes.
+type MetricsSnapshot struct {
+	Stats      ManagerStats
+	PeerCounts map[PeerMetricBucket]int
+}
+
+// MetricsSnapshot samples published state without querying transport addresses
+// or copying and sorting individual peer diagnostics.
+func (m *Manager) MetricsSnapshot() MetricsSnapshot {
+	counts := make(map[PeerMetricBucket]int)
+	return MetricsSnapshot{Stats: m.stats(counts), PeerCounts: counts}
+}
+
 // Stats samples each accounting domain separately. A request retransmitted
 // on multiple sessions counts once.
 func (m *Manager) Stats() ManagerStats {
+	return m.stats(nil)
+}
+
+func (m *Manager) stats(counts map[PeerMetricBucket]int) ManagerStats {
 	v := ManagerStats{Failovers: m.failovers.Load(), ReconnectsScheduled: m.reconnects.Load(), ObserverDrops: m.observer.Drops.Load(), ObserverFailures: m.observer.Failures.Load()}
 	actors, sessions := m.snapshotActors()
 	v.TotalPeers = len(actors)
-	v.ActiveSessions = sessions
+	for _, s := range sessions {
+		if !s.isRetired() && !s.c.Closed() {
+			v.ActiveSessions++
+		}
+	}
 	for _, a := range actors {
 		p := a.publishedSnapshot()
+		if counts != nil {
+			counts[PeerMetricBucket{State: p.State, Transport: p.Transport, SecurityKind: p.SecuritySummary.Kind, Dynamic: p.Dynamic}]++
+		}
 		if p.Eligible {
 			v.EligiblePeers++
 		}
@@ -76,6 +110,7 @@ func (m *Manager) Stats() ManagerStats {
 			v.ConnectingPeers++
 		}
 	}
+	v.ActivePeers = v.TotalPeers - v.ClosedPeers
 	m.pendingMu.Lock()
 	v.PendingRequests, v.PendingAttempts = len(m.logicalPending), m.pendingAttempts
 	m.pendingMu.Unlock()
@@ -94,7 +129,7 @@ func (m *Manager) transportObserver() diam.Observer {
 	if m.cfg.Observer == nil {
 		return nil
 	}
-	return observe.Sink[diam.Event](m.enqueueObservation)
+	return observe.Sink[diam.Event]{Enqueue: m.enqueueObservation, Identity: m.observerKey}
 }
 func (m *Manager) enqueueObservation(e diam.Event) {
 	m.observer.Emit(m.cfg.Observer, e, func(n uint64) diam.Event {
@@ -182,14 +217,28 @@ func (a *actor) transitions(prev, p PeerSnapshot, err error) {
 }
 
 func (s *session) observe(k diam.EventKind, l diam.Layer, o diam.Outcome, r diam.Reason) {
+	s.emit(diam.Event{Kind: k, Layer: l, Outcome: o, Reason: r})
+}
+
+func (s *session) emit(e diam.Event) {
 	if s.m.cfg.Observer == nil && s.m.cfg.LogMode == 0 {
 		return
 	}
-	dir := diam.DirectionOutbound
-	if s.inbound {
-		dir = diam.DirectionInbound
+	switch e.Kind {
+	case diam.EventCapabilitiesStarted:
+		// initProtocol runs before publishing the session to any worker.
+		s.capabilitiesStart = s.m.now()
+	case diam.EventCapabilitiesCompleted, diam.EventCapabilitiesFailed:
+		if !s.capabilitiesStart.IsZero() {
+			e.Duration = max(s.m.now().Sub(s.capabilitiesStart), 0)
+		}
 	}
-	e := diam.Event{Kind: k, Layer: l, Outcome: o, Reason: r, ConnectionID: diam.ConnectionID(s.c), Direction: dir, Security: s.security.Summary()}
+	e.Direction = diam.DirectionOutbound
+	if s.inbound {
+		e.Direction = diam.DirectionInbound
+	}
+	e.ConnectionID = diam.ConnectionID(s.c)
+	e.Security = s.security.Summary()
 	if c, ok := diam.ConnAs[diam.TransportConn](s.c); ok {
 		e.Transport = c.Transport()
 	}
@@ -275,8 +324,54 @@ func (d *duplicateSuppressor) emit(k diam.EventKind) {
 	}
 }
 
-func (s *session) observeQueue(result *error) {
-	if errors.Is(*result, ErrQueueFull) {
-		s.observe(diam.EventQueueFull, diam.LayerAdmission, diam.OutcomeRejected, diam.ReasonQueueFull)
+// queueRejection captures occupancy under the admission lock. A consumer
+// can free capacity before the observer is called.
+type queueRejection struct {
+	err            error
+	resource       diam.ResourceKind
+	limit, current int64
+}
+
+func fullQueue(capacity int) *queueRejection {
+	return &queueRejection{ErrQueueFull, diam.ResourceQueuedHandlers, int64(capacity), int64(capacity)}
+}
+
+func runtimeRejection(err error) *queueRejection {
+	r := &queueRejection{err: errors.Join(ErrQueueFull, err)}
+	if limit, ok := errors.AsType[*diam.LimitError](err); ok {
+		r.limit, r.current = limit.Limit, limit.Current
+		switch limit.Resource {
+		case diam.ResourceQueuedBytes.String():
+			r.resource = diam.ResourceQueuedBytes
+		case diam.ResourceQueuedHandlers.String():
+			r.resource = diam.ResourceQueuedHandlers
+		case diam.ResourceHandlers.String():
+			r.resource = diam.ResourceHandlers
+		}
 	}
+	return r
+}
+
+func (r *queueRejection) event() diam.Event {
+	e := diam.Event{Kind: diam.EventQueueFull, Layer: diam.LayerAdmission, Outcome: diam.OutcomeRejected,
+		Reason: diam.ReasonQueueFull, Resource: r.resource, Limit: r.limit, Current: r.current}
+	if r.resource == diam.ResourceHandlers {
+		e.Kind, e.Reason = diam.EventLimitReached, diam.ReasonCapacity
+	}
+	return e
+}
+
+func (s *session) observeQueue(r *queueRejection) {
+	// Runtime shutdown and cancellation can also stop admission.
+	if r != nil && r.resource != diam.ResourceNone {
+		s.emit(r.event())
+	}
+}
+
+func (s *session) observeExecutorFull(r *queueRejection, exec interface{ Limits() (int, int) }) {
+	if r == nil {
+		_, capacity := exec.Limits()
+		r = fullQueue(capacity)
+	}
+	s.observeQueue(r)
 }

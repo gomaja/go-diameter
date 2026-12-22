@@ -93,16 +93,18 @@ func (s *session) allowsRequest(msg *diam.Message) bool {
 }
 
 type peerAppItem struct {
-	work     *resource.Work
-	msg      *diam.Message
-	workDone func()
+	rejection *queueRejection
+	work      *resource.Work
+	msg       *diam.Message
+	workDone  func()
 }
 
 type peerAppExecutor = executor.Executor[peerAppItem]
 type overloadItem struct {
-	msg      *diam.Message
-	workDone func()
-	queued   queueCharge
+	rejection *queueRejection
+	msg       *diam.Message
+	workDone  func()
+	queued    queueCharge
 }
 
 type peerOverloadExecutor = executor.Executor[overloadItem]
@@ -147,6 +149,9 @@ func (s *session) appExecutor() *peerAppExecutor {
 		if c := s.m.cfg.Runtime.ResourceController(); c != nil {
 			hooks.Admit = func(item peerAppItem, queued bool) (peerAppItem, bool) {
 				work, err := c.Admit(context.Background(), nil, int64(item.msg.Len()), queued, true)
+				if err != nil {
+					item.rejection = runtimeRejection(err)
+				}
 				item.work = work
 				return item, err == nil
 			}
@@ -166,9 +171,8 @@ func (s *session) overloadExecutor() *peerOverloadExecutor {
 		capSize := max(s.m.applicationQueueCap()*2, 64)
 		s.overloadExec = executor.New(1, capSize, s.runOverloadRejection, executor.Hooks[overloadItem]{
 			Admit: func(item overloadItem, _ bool) (overloadItem, bool) {
-				q, err := s.chargeQueue(item.queued.size)
-				item.queued = q
-				return item, err == nil
+				item.queued, item.rejection = s.chargeQueue(item.queued.size)
+				return item, item.rejection == nil
 			},
 			Release: func(item overloadItem) {
 				defer s.m.wg.Done()
@@ -223,13 +227,16 @@ func (s *session) dispatchRequestWithWork(msg *diam.Message, workDone func()) {
 	if workDone == nil {
 		workDone, _ = trackConnectionWork(s.c)
 	}
-	switch s.appExecutor().Submit(peerAppItem{msg: msg, workDone: workDone}) {
+	exec := s.appExecutor()
+	item, status := exec.SubmitWithResult(peerAppItem{msg: msg, workDone: workDone})
+	switch status {
 	case executor.Admitted:
 		return
 	case executor.Closed:
 		drop(workDone)
 		return
 	case executor.Full:
+		s.observeExecutorFull(item.rejection, exec)
 		s.m.logFailure(s, msg, "", slog.LevelWarn, "peer: request handler queue full; rejecting request", ErrQueueFull)
 		// Transfer workDone seamlessly to the overload writer before releasing
 		// the request handler reservation so transport shutdown waits for the
@@ -313,13 +320,16 @@ func (s *session) enqueueOverloadRejectionWithWork(msg *diam.Message, workDone f
 	if workDone == nil {
 		workDone, _ = trackConnectionWork(s.c)
 	}
-	switch s.overloadExecutor().Submit(overloadItem{msg: msg, workDone: workDone, queued: queueCharge{size: retainedSize(msg)}}) {
+	exec := s.overloadExecutor()
+	item, status := exec.SubmitWithResult(overloadItem{msg: msg, workDone: workDone, queued: queueCharge{size: retainedSize(msg)}})
+	switch status {
 	case executor.Admitted:
 		return
 	case executor.Closed:
 		releaseWork()
 		s.m.wg.Done()
 	case executor.Full:
+		s.observeExecutorFull(item.rejection, exec)
 		releaseWork()
 		s.m.wg.Done()
 		s.m.logFailure(s, msg, "", slog.LevelWarn, "peer: overload error writer saturated; dropping overload response", ErrQueueFull)

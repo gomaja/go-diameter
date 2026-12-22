@@ -20,6 +20,9 @@ type TransportConn interface {
 
 type TransportSecurity uint8
 
+// SecurityKind identifies the transport security mechanism in metric buckets.
+type SecurityKind = TransportSecurity
+
 const (
 	SecurityNone TransportSecurity = iota
 	SecurityExternalIPsec

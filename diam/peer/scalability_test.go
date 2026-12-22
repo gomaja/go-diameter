@@ -91,7 +91,8 @@ func TestSessionQueueByteOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer rt.Close()
-				m, err := New(Config{Settings: testSettings("local.example.net"), Runtime: rt, Limits: Limits{MaxQueuedBytes: local}})
+				var events queueEvents
+				m, err := New(Config{Observer: &events, Settings: testSettings("local.example.net"), Runtime: rt, Limits: Limits{MaxQueuedBytes: local}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -136,6 +137,11 @@ func TestSessionQueueByteOwnership(t *testing.T) {
 						}
 					}
 					check(2 * size)
+					if mode == "items" {
+						events.check(t, 2, diam.ResourceQueuedHandlers, 1)
+					} else {
+						events.check(t, 2, diam.ResourceQueuedBytes, 2*size)
+					}
 				}
 				if mode == "retire" {
 					m.sessions[c] = s

@@ -142,6 +142,15 @@ func (addr Address) Serialize() []byte {
 	return b
 }
 
+// MarshalBinary returns the checked wire representation of addr.
+func (addr Address) MarshalBinary() ([]byte, error) {
+	b := make([]byte, addr.Len())
+	if _, err := addr.SerializeTo(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 // SerializeTo validates addr and writes its wire representation into b.
 func (addr Address) SerializeTo(b []byte) (int, error) {
 	if err := addr.Valid(); err != nil {

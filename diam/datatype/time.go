@@ -77,6 +77,15 @@ func (t Time) Serialize() []byte {
 	return b
 }
 
+// MarshalBinary returns the checked wire representation of t.
+func (t Time) MarshalBinary() ([]byte, error) {
+	b := make([]byte, t.Len())
+	if _, err := t.SerializeTo(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 // SerializeTo validates t and writes its 4-byte wire representation into b.
 func (t Time) SerializeTo(b []byte) (int, error) {
 	if err := t.Valid(); err != nil {

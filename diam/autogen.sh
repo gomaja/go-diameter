@@ -82,11 +82,6 @@ xml_attributes command code short | awk -F '\t' '
  | "$SED" -e 's/^[[:lower:]]/\u&/' | sort -u >> $src
 
 echo ')' >> $src
-cat << EOF >> $src
-
-// Deprecated: Use MultimediaAuth instead.
-const MultimediaAuthentication = MultimediaAuth
-EOF
 go fmt $src
 
 ## Generate applications.go

@@ -3,7 +3,6 @@ package diam
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -12,8 +11,8 @@ import (
 )
 
 func TestCompletedRequestWaitingForWriteGate(t *testing.T) {
-	for _, retries := range []uint{0, 1} {
-		t.Run(fmt.Sprintf("retries=%d", retries), func(t *testing.T) {
+	for _, write := range messageWrites {
+		t.Run(write.name, func(t *testing.T) {
 			local, peer := net.Pipe()
 			defer func() { _ = peer.Close() }()
 			c := (&Server{}).newConn(local)
@@ -26,7 +25,7 @@ func TestCompletedRequestWaitingForWriteGate(t *testing.T) {
 			}
 			wrapped := pendingAdmissionConn{c.writer, make(chan struct{})}
 			result := make(chan error, 1)
-			go func() { _, err := request.WriteToWithRetry(wrapped, retries); result <- err }()
+			go func() { _, err := write.send(request, wrapped); result <- err }()
 			<-wrapped.entered
 			reservation.Cancel()
 			select {

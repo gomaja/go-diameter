@@ -656,6 +656,8 @@ func (m *Manager) scheduleRetry(p *pendingRequest, cause error) {
 	defer m.wg.Done()
 	if status == executor.Full {
 		m.retryQueueRejections.Add(1)
+		_, capacity := m.retries.Limits()
+		m.emit(fullQueue(capacity).event())
 		// Preserve answer grace when an administrative transfer cannot start.
 		m.pendingMu.Lock()
 		p.failovering = false

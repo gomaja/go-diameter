@@ -849,10 +849,36 @@ func unknownCopy(b []byte) datatype.Unknown {
 // CloneScalarData detaches a non-nil scalar value for a message copy.
 // A nil snapshot uses the original codec of a decoded, detached AVP.
 func (a *AVP) CloneScalarData(snapshot *dict.Snapshot, appID uint32) datatype.Type {
-	raw := append([]byte(nil), a.Data.Serialize()...)
+	if isNilDatatype(a.Data) {
+		return a.Data
+	}
+	// A copy must not turn an out-of-range time into a different date or
+	// malformed IP data into an unchecked Unknown. Keep invalid values
+	// detached so the eventual write reports the original validation error.
+	var raw []byte
+	var err error
+	data, _ := unwrapBuiltinDatatype(a.Data)
+	switch v := data.(type) {
+	case datatype.Time:
+		raw, err = v.MarshalBinary()
+		if err != nil {
+			return v
+		}
+	case datatype.IPv4:
+		raw, err = v.MarshalBinary()
+		if err != nil {
+			return datatype.IPv4(append([]byte(nil), v...))
+		}
+	case datatype.Address:
+		raw, err = v.MarshalBinary()
+		if err != nil {
+			return v.Clone()
+		}
+	default:
+		raw = append([]byte(nil), a.Data.Serialize()...)
+	}
 	id := a.Data.Type()
 	var value datatype.Type
-	var err error
 	switch {
 	case snapshot != nil && id != datatype.UnknownType:
 		if def, ok := snapshot.AVP(appID, a.Code, a.VendorID); ok && def.CustomDecoder() != nil {

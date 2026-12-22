@@ -223,12 +223,15 @@ func (c *conn) emit(e Event) {
 	c.server.emit(e)
 }
 func (s *Server) emit(e Event) {
-	if sink, ok := s.Observer.(observe.Sink[Event]); ok {
-		sink(e)
-	} else if s.Observer != nil {
-		s.dispatcher.Emit(s.Observer, e, droppedEvent)
+	r := s.Runtime
+	if s.Observer != nil && (r == nil || !sameObserver(s.Observer, r.Observer)) {
+		if sink, ok := s.Observer.(observe.Sink[Event]); ok {
+			sink.Observe(e)
+		} else {
+			s.dispatcher.Emit(s.Observer, e, droppedEvent)
+		}
 	}
-	if r := s.Runtime; r != nil && r.Observer != nil {
+	if r != nil && r.Observer != nil {
 		r.dispatcher.Emit(r.Observer, e, droppedEvent)
 	}
 	if mode := s.logMode(); mode != 0 {

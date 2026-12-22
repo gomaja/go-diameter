@@ -42,6 +42,8 @@ func bootstrapSessionProtocol(s *session) error {
 	}
 	// Only actor publication is muted. s.m remains manager throughout startup.
 	a.m = &Manager{cfg: manager.cfg, callbackQ: make(chan PeerEvent, 128)}
+	a.m.cfg.Observer = nil
+	a.m.cfg.LogMode = 0
 	defer func() { a.m = manager; a.failures = failures }()
 	a.state = Closed
 	a.active, a.r, a.i = nil, nil, nil

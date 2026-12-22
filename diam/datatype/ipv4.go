@@ -40,6 +40,15 @@ func (ip IPv4) Serialize() []byte {
 	return ip
 }
 
+// MarshalBinary returns the checked wire representation of ip.
+func (ip IPv4) MarshalBinary() ([]byte, error) {
+	b := make([]byte, ip.Len())
+	if _, err := ip.SerializeTo(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
 // SerializeTo validates ip and writes its 4-byte wire representation into b.
 func (ip IPv4) SerializeTo(b []byte) (int, error) {
 	ip4 := net.IP(ip).To4()

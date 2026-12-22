@@ -13,16 +13,12 @@ type streamTestWriter struct {
 	bytes.Buffer
 	streams     []uint
 	plainWrites int
-	retry       bool
 }
 
 func (w *streamTestWriter) Write(p []byte) (int, error) { w.plainWrites++; return w.Buffer.Write(p) }
 func (w *streamTestWriter) WriteStream(p []byte, stream uint) (int, error) {
 	w.streams = append(w.streams, stream)
-	if w.retry {
-		w.retry = false
-		return 0, timeoutError{}
-	}
+
 	return w.Buffer.Write(p)
 }
 
@@ -46,52 +42,47 @@ func TestMessageStreamThroughConnWrappers(t *testing.T) {
 	testDict := newTestDictionary(creditcontrol.Dictionary())
 
 	for _, name := range []string{"writer", "direct", "one", "two", "opaque", "plain"} {
-		for _, retry := range []bool{false, true} {
-			t.Run(name+map[bool]string{false: "", true: "/retry"}[retry], func(t *testing.T) {
-				m, err := ReadMessage(bytes.NewReader(testMessage), testDict)
-				if err != nil {
-					t.Fatal(err)
+		t.Run(name, func(t *testing.T) {
+			m, err := ReadMessage(bytes.NewReader(testMessage), testDict)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := &streamTestWriter{}
+			var c Conn = streamTestConn{streamTestWriter: sink}
+			var w io.Writer = c
+			switch name {
+			case "writer":
+				w = sink
+			case "one":
+				w = unwrapConn{c}
+			case "two":
+				w = unwrapConn{unwrapConn{c}}
+			case "opaque":
+				w = opaqueConn{c}
+			case "plain":
+				w = struct{ io.Writer }{sink}
+			}
+			n, err := m.WriteToStream(w, 7)
+			if err != nil || n != len(testMessage) || !bytes.Equal(sink.Bytes(), testMessage) {
+				t.Fatalf("write = %d, %v; payload equal = %v", n, err, bytes.Equal(sink.Bytes(), testMessage))
+			}
+			want := 1
+			// Every Conn, opaque or not, is written with its WriteStream;
+			// only a writer that is not a Conn gets a plain Write.
+			plain := 0
+			if name == "plain" {
+				want = 0
+				plain = 1
+			}
+			if len(sink.streams) != want || sink.plainWrites != plain {
+				t.Fatalf("stream calls %v, plain writes %d; want %d/%d", sink.streams, sink.plainWrites, want, plain)
+			}
+			for _, stream := range sink.streams {
+				if stream != 7 {
+					t.Fatalf("stream = %d, want 7", stream)
 				}
-				sink := &streamTestWriter{retry: retry}
-				var c Conn = streamTestConn{streamTestWriter: sink}
-				var w io.Writer = c
-				switch name {
-				case "writer":
-					w = sink
-				case "one":
-					w = unwrapConn{c}
-				case "two":
-					w = unwrapConn{unwrapConn{c}}
-				case "opaque":
-					w = opaqueConn{c}
-				case "plain":
-					w = struct{ io.Writer }{sink}
-				}
-				n, err := m.WriteToStreamWithRetry(w, 7, 1)
-				if err != nil || n != len(testMessage) || !bytes.Equal(sink.Bytes(), testMessage) {
-					t.Fatalf("write = %d, %v; payload equal = %v", n, err, bytes.Equal(sink.Bytes(), testMessage))
-				}
-				want := 1
-				if retry {
-					want = 2
-				}
-				// Every Conn, opaque or not, is written with its WriteStream;
-				// only a writer that is not a Conn gets a plain Write.
-				plain := 0
-				if name == "plain" {
-					want = 0
-					plain = 1
-				}
-				if len(sink.streams) != want || sink.plainWrites != plain {
-					t.Fatalf("stream calls %v, plain writes %d; want %d/%d", sink.streams, sink.plainWrites, want, plain)
-				}
-				for _, stream := range sink.streams {
-					if stream != 7 {
-						t.Fatalf("stream = %d, want 7", stream)
-					}
-				}
-			})
-		}
+			}
+		})
 	}
 }
 

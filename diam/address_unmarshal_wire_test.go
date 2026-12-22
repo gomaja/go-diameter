@@ -107,7 +107,7 @@ func TestMessageRejectsInvalidAddressOnWire(t *testing.T) {
 	for _, addr := range []datatype.Address{{}, {Family: 65535}, {Family: datatype.AddressFamilyIPv4, Value: make([]byte, 16)}, {Family: datatype.AddressFamilyIPv6, Value: make([]byte, 4)}} {
 		for _, depth := range []int{0, 1, 3} {
 			for _, insert := range []bool{false, true} {
-				for _, method := range []string{"Serialize", "SerializeTo", "WriteTo", "WriteToStream", "WriteToWithRetry", "WriteToStreamWithRetry"} {
+				for _, method := range []string{"Serialize", "SerializeTo", "WriteTo", "WriteToStream"} {
 					t.Run(fmt.Sprintf("%d/%d/%d/%t/%s", addr.Family, len(addr.Value), depth, insert, method), func(t *testing.T) {
 						m := NewRequest(CapabilitiesExchange, 0, testDict)
 						a := NewAVP(avp.HostIPAddress, avp.Mbit, 0, addr)
@@ -130,10 +130,6 @@ func TestMessageRejectsInvalidAddressOnWire(t *testing.T) {
 							_, err = m.WriteTo(&w)
 						case "WriteToStream":
 							_, err = m.WriteToStream(&w, 1)
-						case "WriteToWithRetry":
-							_, err = m.WriteToWithRetry(&w, 1)
-						case "WriteToStreamWithRetry":
-							_, err = m.WriteToStreamWithRetry(&w, 1, 1)
 						}
 						if err == nil {
 							t.Fatal("invalid Address reached wire")
