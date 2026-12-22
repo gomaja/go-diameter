@@ -1032,6 +1032,9 @@ func (m *Manager) Close(ctx context.Context, cause sm.DisconnectCause) error {
 		m.failoverAllPending()
 		close(m.done)
 		m.wg.Wait()
+		if d := m.duplicates; d != nil {
+			d.close()
+		}
 		m.observer.Close()
 		close(m.closed)
 		m.signalDrainedIfIdle()

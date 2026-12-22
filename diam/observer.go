@@ -230,6 +230,7 @@ const (
 	EventShutdownCompleted
 	EventObserverDropped
 	EventObserverFailed
+	EventDuplicateAdmissionRejected
 )
 
 func (v EventKind) String() string {
@@ -284,6 +285,8 @@ func (v EventKind) String() string {
 		EventShutdownCompleted:         "shutdown_completed",
 		EventObserverDropped:           "observer_dropped",
 		EventObserverFailed:            "observer_failed",
+
+		EventDuplicateAdmissionRejected: "duplicate_admission_rejected",
 	}
 	if int(v) >= len(names) {
 		return "unknown"

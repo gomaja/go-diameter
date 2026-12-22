@@ -11,8 +11,23 @@ import (
 
 // DuplicateStats reports cache occupancy, completed replays, and cumulative decisions.
 type DuplicateStats struct {
-	Entries, InFlight, RetainedBytes, Waiters                          int
-	Hits, Misses, Evictions, WaiterRejections, Replays, ReplayFailures uint64
+	Entries, InFlight, Replayable, Tombstones, Waiters    int
+	RetainedBytes                                         int // captures, cached templates and replay buffers
+	Bytes                                                 int // alias for RetainedBytes
+	Hits, Misses, AdmissionRejections, WaiterRejections   uint64
+	Expirations, AnswerEvictions, Replays, ReplayFailures uint64
+	Evictions                                             uint64 // Expirations + AnswerEvictions
+}
+
+func (d *duplicateSuppressor) stats() DuplicateStats {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	v := d.totals
+	v.Entries, v.InFlight, v.Waiters = len(d.entries), d.inFlight, d.waiters
+	v.Replayable, v.Tombstones = d.replayable, d.tombstones
+	v.Bytes, v.RetainedBytes = d.bytes, d.bytes
+	v.Evictions = v.Expirations + v.AnswerEvictions
+	return v
 }
 
 // ManagerStats combines peer and session gauges with cumulative operation counts.
@@ -58,17 +73,7 @@ func (m *Manager) Stats() ManagerStats {
 	v.PendingRequests = len(seen)
 	m.pendingMu.Unlock()
 	if d := m.duplicates; d != nil {
-		d.mu.Lock()
-		v.Duplicates = d.totals
-		v.Duplicates.Entries = len(d.entries)
-		v.Duplicates.RetainedBytes = d.bytes
-		v.Duplicates.Waiters = d.waiters
-		for _, e := range d.entries {
-			if e.state == duplicateInFlight {
-				v.Duplicates.InFlight++
-			}
-		}
-		d.mu.Unlock()
+		v.Duplicates = d.stats()
 	}
 	return v
 }
@@ -206,26 +211,36 @@ func (a *actor) diagnostics(p *PeerSnapshot) {
 	}
 }
 
-func (d *duplicateSuppressor) count(k diam.EventKind) {
+// unlockAndEmit publishes only the evictions made by this critical section.
+// A count avoids allocating an event slice for a large reclamation.
+func (d *duplicateSuppressor) unlockAndEmit(before uint64, kinds ...diam.EventKind) {
+	evicted := d.evictions() - before
+	d.mu.Unlock()
+	if d.owner == nil || (d.owner.cfg.Observer == nil && d.owner.cfg.LogMode == 0) {
+		return
+	}
+	for range evicted {
+		d.owner.emit(diam.Event{Kind: diam.EventDuplicateEvicted, Layer: diam.LayerDuplicate})
+	}
+	for _, k := range kinds {
+		d.emit(k)
+	}
+}
+
+func (d *duplicateSuppressor) evictions() uint64 {
+	return d.totals.Expirations + d.totals.AnswerEvictions
+}
+
+func (d *duplicateSuppressor) emit(k diam.EventKind) {
 	e := diam.Event{Kind: k, Layer: diam.LayerDuplicate}
 	switch k {
-	case diam.EventDuplicateHit:
-		d.totals.Hits++
-	case diam.EventDuplicateMiss:
-		d.totals.Misses++
-	case diam.EventDuplicateEvicted:
-		d.totals.Evictions++
-	case diam.EventDuplicateWaiterRejected:
-		d.totals.WaiterRejections++
-		e.Outcome = diam.OutcomeRejected
-		e.Reason = diam.ReasonCapacity
+	case diam.EventDuplicateAdmissionRejected, diam.EventDuplicateWaiterRejected:
+		e.Outcome, e.Reason = diam.OutcomeRejected, diam.ReasonCapacity
 	case diam.EventDuplicateReplayFailed:
-		d.totals.ReplayFailures++
-		e.Outcome = diam.OutcomeFailure
-		e.Reason = diam.ReasonProtocolRejected
+		e.Outcome, e.Reason = diam.OutcomeFailure, diam.ReasonProtocolRejected
 	}
-	if d.owner != nil && d.owner.cfg.Observer != nil {
-		d.owner.enqueueObservation(e)
+	if d.owner != nil {
+		d.owner.emit(e)
 	}
 }
 

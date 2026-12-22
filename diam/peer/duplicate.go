@@ -1,12 +1,14 @@
 package peer
 
 import (
+	"container/heap"
 	"container/list"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"hash"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -99,20 +101,56 @@ type duplicateEntry struct {
 	ready        chan struct{}
 	state        duplicateState
 	answer       []byte
-	prev, next   *duplicateEntry
+	heapIdx      int // -1 until completion and after removal
+	sequence     uint64
+	readers      int // concurrent copies of the immutable template
 	cached       *list.Element
 }
 
 type duplicateSuppressor struct {
-	owner          *Manager
-	totals         DuplicateStats
-	cfg            DuplicateSuppressionConfig
-	mu             sync.Mutex
-	entries        map[duplicateKey]*duplicateEntry
-	oldest, newest *duplicateEntry // completed in publication order
-	sweep          *duplicateEntry
-	answers        list.List // ready subset, so demotion never scans tombstones
-	bytes, waiters int
+	owner *Manager
+	cfg   DuplicateSuppressionConfig
+
+	mu       sync.Mutex
+	closed   bool
+	entries  map[duplicateKey]*duplicateEntry
+	expiry   expiryHeap
+	sequence uint64
+	maxNow   time.Time
+	answers  list.List // ready subset in completion order
+
+	totals                                    DuplicateStats
+	inFlight, replayable, tombstones, waiters int
+	bytes, pinnedBytes, answerBytes           int
+}
+
+// expiryHeap stores pointers directly. Reserve each leader's slot at admission
+// so publishing its expiry needs neither a wrapper nor a backing array growth.
+type expiryHeap []*duplicateEntry
+
+func (h expiryHeap) Len() int { return len(h) }
+func (h expiryHeap) Less(i, j int) bool {
+	if cmp := h[i].expires.Compare(h[j].expires); cmp != 0 {
+		return cmp < 0
+	}
+	return h[i].sequence < h[j].sequence
+}
+func (h expiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx, h[j].heapIdx = i, j
+}
+func (h *expiryHeap) Push(x any) {
+	e := x.(*duplicateEntry)
+	e.heapIdx = len(*h)
+	*h = append(*h, e)
+}
+func (h *expiryHeap) Pop() any {
+	last := len(*h) - 1
+	e := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	e.heapIdx = -1
+	return e
 }
 
 // RFC 6733 §§4.3.1, 6.3, 7.1.5 and 7.5. Report the first excess
@@ -269,51 +307,43 @@ func (d *duplicateSuppressor) serve(s *session, handler diam.Handler, req *diam.
 		return
 	}
 	key := duplicateKey{origin, req.Header.EndToEndID}
-	now := s.m.now()
+	raw := s.m.clockNow()
 	d.mu.Lock()
-	d.expire(now)
-	e := d.entries[key]
-	if e != nil && e.state != duplicateInFlight && !now.Before(e.expires) {
-		d.remove(e)
-		e = nil
-	}
-	if e == nil {
-		d.count(diam.EventDuplicateMiss)
-		if len(d.entries) >= d.cfg.MaxEntries {
-			d.mu.Unlock()
-			s.rejectOverloadedRequest(req)
-			return
-		}
-		scope.name = strings.Clone(scope.name)
-		e = &duplicateEntry{
-			key: key, scope: scope, fingerprint: sum,
-			app: req.Header.ApplicationID, command: req.Header.CommandCode,
-			ready: make(chan struct{}),
-		}
-		d.entries[key] = e
+	if d.closed {
 		d.mu.Unlock()
+		return
+	}
+	before := d.evictions()
+	e, leader := d.lookupOrInsert(key, scope, req.Header, sum, d.logicalNow(raw))
+	if e == nil {
+		d.unlockAndEmit(before, diam.EventDuplicateMiss, diam.EventDuplicateAdmissionRejected)
+		s.rejectOverloadedRequest(req)
+		return
+	}
+	if leader {
+		d.unlockAndEmit(before, diam.EventDuplicateMiss)
 		c := &recordingConn{Conn: s.handlerConn, d: d, request: *req.Header}
 		defer c.finish(e, s.m)
 		handler.ServeDIAM(c, req)
 		return
 	}
 	if e.scope != scope || e.app != req.Header.ApplicationID || e.command != req.Header.CommandCode || e.fingerprint != sum {
-		d.mu.Unlock()
+		d.unlockAndEmit(before)
 		s.rejectDuplicate(req, diam.UnableToComply, nil)
 		return
 	}
-	d.count(diam.EventDuplicateHit)
+	d.totals.Hits++
 	wait := e.state == duplicateInFlight
 	if wait {
 		if d.waiters >= d.cfg.MaxWaiters {
-			d.count(diam.EventDuplicateWaiterRejected)
-			d.mu.Unlock()
+			d.totals.WaiterRejections++
+			d.unlockAndEmit(before, diam.EventDuplicateHit, diam.EventDuplicateWaiterRejected)
 			s.rejectOverloadedRequest(req)
 			return
 		}
 		d.waiters++
 	}
-	d.mu.Unlock()
+	d.unlockAndEmit(before, diam.EventDuplicateHit)
 	if wait {
 		if !d.wait(s, a, req, e) || !duplicateLive(s, a, gen, req) {
 			return
@@ -330,12 +360,13 @@ func (d *duplicateSuppressor) serve(s *session, handler diam.Handler, req *diam.
 	err = d.replay(s, a, gen, req, e)
 	d.mu.Lock()
 	if err != nil {
-		d.count(diam.EventDuplicateReplayFailed)
+		d.totals.ReplayFailures++
 	} else {
 		d.totals.Replays++
 	}
 	d.mu.Unlock()
 	if err != nil {
+		d.emit(diam.EventDuplicateReplayFailed)
 		s.m.logFailure(s, req, "", slog.LevelDebug, "peer: duplicate request replay failed", err)
 	}
 }
@@ -430,26 +461,37 @@ func duplicateLive(s *session, a *actor, gen uint64, req *diam.Message) bool {
 	if active := a.activeSession.Load(); active != nil && active != s {
 		return false
 	}
+	if !s.security.ValidUntil.IsZero() || a.discovery.Load() != nil {
+		now := s.m.clockNow()
+		if !s.securityLiveAt(now) || !a.leaseLiveAt(now) {
+			return false
+		}
+	}
 	bound, generation := s.binding()
 	return bound == a && gen == generation && req.Context().Err() == nil && !s.isRetired() &&
-		s.securityLive() && !s.closing.Load() && !s.c.Closed() && !a.retiring.Load() && a.leaseLive()
+		!s.closing.Load() && !s.c.Closed() && !a.retiring.Load()
 }
 
 func (d *duplicateSuppressor) wait(s *session, a *actor, req *diam.Message, e *duplicateEntry) bool {
 	defer func() {
 		d.mu.Lock()
-		d.waiters--
+		if !d.closed {
+			d.waiters--
+		}
 		d.mu.Unlock()
 	}()
-	deadline := s.m.now().Add(d.cfg.WaitTimeout)
+	waitBudget := d.cfg.WaitTimeout
 	for {
-		remaining := deadline.Sub(s.m.now())
+		if waitBudget <= 0 {
+			return false
+		}
+		remaining := waitBudget
 		leaseFirst := false
 		if lease := a.discovery.Load(); lease != nil {
 			if lease.revoked {
 				return false
 			}
-			if until := lease.expires.Sub(s.m.cfg.Now()); until < remaining {
+			if until := lease.expires.Sub(s.m.clockNow()); until < remaining {
 				remaining, leaseFirst = until, true
 			}
 		}
@@ -460,8 +502,8 @@ func (d *duplicateSuppressor) wait(s *session, a *actor, req *diam.Message, e *d
 		timer := s.m.cfg.Clock.AfterFunc(remaining, func() { close(tick) })
 		select {
 		case <-e.ready:
-			timer.Stop()
-			return s.m.now().Before(deadline)
+			stopped := timer.Stop()
+			return stopped || leaseFirst
 		case <-req.Context().Done():
 		case <-s.closed:
 		case <-a.leaseStop:
@@ -472,6 +514,7 @@ func (d *duplicateSuppressor) wait(s *session, a *actor, req *diam.Message, e *d
 			if !leaseFirst {
 				return false
 			}
+			waitBudget -= remaining
 			// A refreshed lease may extend beyond the old deadline.
 			continue
 		}
@@ -480,65 +523,129 @@ func (d *duplicateSuppressor) wait(s *session, a *actor, req *diam.Message, e *d
 	}
 }
 
-// All list and budget operations run under mu. Completion order may differ
-// from admission order, so rotate a bounded sweep past unexpired entries.
-func (d *duplicateSuppressor) expire(now time.Time) {
-	if d.sweep == nil {
-		d.sweep = d.oldest
+// Sample the configured clock outside mu. Concurrent workers may acquire mu
+// in a different order than they sampled it.
+func (d *duplicateSuppressor) now() time.Time {
+	raw := d.owner.clockNow()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.logicalNow(raw)
+}
+
+// All index, budget and logical clock operations below require mu.
+func (d *duplicateSuppressor) logicalNow(raw time.Time) time.Time {
+	if raw.Before(d.maxNow) {
+		return d.maxNow
 	}
-	for i := 0; i < 16 && d.sweep != nil; i++ {
-		e := d.sweep
-		d.sweep = e.next
-		if !now.Before(e.expires) {
-			d.remove(e)
+	d.maxNow = raw
+	return raw
+}
+
+// lookupOrInsert returns a nil entry only when every slot is live. A hit
+// still requires scope and fingerprint validation before waiting or replay.
+func (d *duplicateSuppressor) lookupOrInsert(key duplicateKey, scope duplicateScope, h *diam.Header, sum [sha256.Size]byte, now time.Time) (*duplicateEntry, bool) {
+	d.expire(now)
+	if e := d.entries[key]; e != nil {
+		if e.state == duplicateInFlight || now.Before(e.expires) {
+			return e, false
 		}
+		d.removeExpired(e)
+	}
+
+	d.totals.Misses++
+	for len(d.entries) >= d.cfg.MaxEntries && d.expired(now) {
+		d.removeExpired(d.expiry[0])
+	}
+	if len(d.entries) >= d.cfg.MaxEntries {
+		d.totals.AdmissionRejections++
+		return nil, false
+	}
+	scope.name = strings.Clone(scope.name)
+	e := &duplicateEntry{
+		key: key, scope: scope, fingerprint: sum,
+		app: h.ApplicationID, command: h.CommandCode,
+		ready: make(chan struct{}),
+	}
+	d.insert(e)
+	return e, true
+}
+
+func (d *duplicateSuppressor) insert(e *duplicateEntry) {
+	e.heapIdx = -1
+	d.expiry = slices.Grow(d.expiry, d.inFlight+1)
+	d.entries[e.key] = e
+	d.inFlight++
+}
+
+func (d *duplicateSuppressor) expired(now time.Time) bool {
+	return len(d.expiry) != 0 && !now.Before(d.expiry[0].expires)
+}
+
+func (d *duplicateSuppressor) expire(now time.Time) {
+	for i := 0; i < 16 && d.expired(now); i++ {
+		d.removeExpired(d.expiry[0])
 	}
 }
 
-func (d *duplicateSuppressor) remove(e *duplicateEntry) {
-	d.count(diam.EventDuplicateEvicted)
+func (d *duplicateSuppressor) removeExpired(e *duplicateEntry) {
+	d.totals.Expirations++
 	delete(d.entries, e.key)
-	d.discard(e)
-	if d.sweep == e {
-		d.sweep = e.next
+	if e.heapIdx >= 0 {
+		heap.Remove(&d.expiry, e.heapIdx)
 	}
-	if e.prev == nil {
-		d.oldest = e.next
-	} else {
-		e.prev.next = e.next
+	switch e.state {
+	case duplicateReady:
+		d.dropAnswer(e)
+	case duplicateNoReplay:
+		d.tombstones--
+	case duplicateInFlight:
+		d.inFlight--
 	}
-	if e.next == nil {
-		d.newest = e.prev
-	} else {
-		e.next.prev = e.prev
-	}
-	e.prev, e.next = nil, nil
 }
 
 func (d *duplicateSuppressor) discard(e *duplicateEntry) {
-	d.bytes -= len(e.answer)
-	e.answer = nil
-	e.state = duplicateNoReplay
-	if e.cached != nil {
-		d.answers.Remove(e.cached)
-		e.cached = nil
-	}
+	d.dropAnswer(e)
+	d.tombstones++
 }
 
-// reserve may discard older cached answers but never an active capture,
-// an active replay buffer, or the template being copied.
-func (d *duplicateSuppressor) reserve(n int, source *duplicateEntry) bool {
-	for cur := d.answers.Front(); n > d.cfg.MaxBytes-d.bytes && cur != nil; {
+func (d *duplicateSuppressor) dropAnswer(e *duplicateEntry) {
+	// When expiry races a copy, the last reader releases the template.
+	if e.readers == 0 {
+		d.answerBytes -= len(e.answer)
+		d.bytes -= len(e.answer)
+	}
+	d.answers.Remove(e.cached)
+	e.cached = nil
+	e.answer = nil
+	e.state = duplicateNoReplay
+	d.replayable--
+}
+
+// reserve charges an active capture or replay. First reclaim expired
+// identities, then verify that demoting live answers can actually suffice.
+func (d *duplicateSuppressor) reserve(n int, now time.Time, source *duplicateEntry) bool {
+	if d.closed {
+		return false
+	}
+	for n > d.cfg.MaxBytes-d.bytes && d.expired(now) {
+		d.removeExpired(d.expiry[0])
+	}
+	sourceBytes := 0
+	if source != nil && source.state == duplicateReady && source.readers == 0 {
+		sourceBytes = len(source.answer) // otherwise already pinned
+	}
+	if n > d.cfg.MaxBytes-d.pinnedBytes-sourceBytes {
+		return false
+	}
+	for cur := d.answers.Front(); n > d.cfg.MaxBytes-d.bytes; {
 		next := cur.Next()
-		if entry := cur.Value.(*duplicateEntry); entry != source {
-			d.count(diam.EventDuplicateEvicted)
+		if entry := cur.Value.(*duplicateEntry); entry != source && entry.readers == 0 {
 			d.discard(entry)
+			d.totals.AnswerEvictions++
 		}
 		cur = next
 	}
-	if n > d.cfg.MaxBytes-d.bytes {
-		return false
-	}
+	d.pinnedBytes += n
 	d.bytes += n
 	return true
 }
@@ -546,19 +653,35 @@ func (d *duplicateSuppressor) reserve(n int, source *duplicateEntry) bool {
 func (d *duplicateSuppressor) complete(e *duplicateEntry, answer []byte, now time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	e.expires = now.Add(d.cfg.TTL)
-	e.state = duplicateNoReplay
+	if d.closed || e.state != duplicateInFlight {
+		return
+	}
+	d.inFlight--
+	e.expires = d.logicalNow(now).Add(d.cfg.TTL)
+	d.sequence++
+	e.sequence = d.sequence
 	if answer != nil {
+		d.pinnedBytes -= len(answer)
+		d.answerBytes += len(answer)
+		d.replayable++
 		e.answer = answer
 		e.state = duplicateReady
 		e.cached = d.answers.PushBack(e)
-	}
-	e.prev = d.newest
-	if d.newest != nil {
-		d.newest.next = e
 	} else {
-		d.oldest = e
+		d.tombstones++
+		e.state = duplicateNoReplay
 	}
-	d.newest = e
+	heap.Push(&d.expiry, e)
 	close(e.ready)
+}
+
+func (d *duplicateSuppressor) close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed = true
+	d.entries = nil
+	d.expiry = nil
+	d.answers.Init()
+	d.inFlight, d.waiters, d.replayable, d.tombstones = 0, 0, 0, 0
+	d.bytes, d.answerBytes, d.pinnedBytes = 0, 0, 0
 }

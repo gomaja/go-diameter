@@ -60,7 +60,7 @@ func (c *recordingConn) finish(e *duplicateEntry, m *Manager) {
 	answer := c.answer
 	c.answer = nil
 	c.mu.Unlock()
-	c.d.complete(e, answer, m.now())
+	c.d.complete(e, answer, m.clockNow())
 }
 
 func (c *recordingConn) record(b []byte) error {
@@ -91,9 +91,11 @@ func (c *recordingConn) record(b []byte) error {
 	if len(b) > c.d.cfg.MaxAnswerBytes {
 		return nil
 	}
+	raw := c.d.owner.clockNow()
 	c.d.mu.Lock()
-	ok := c.d.reserve(n, nil)
-	c.d.mu.Unlock()
+	before := c.d.evictions()
+	ok := c.d.reserve(n, c.d.logicalNow(raw), nil)
+	c.d.unlockAndEmit(before)
 	if ok {
 		c.answer = make([]byte, n)
 		// The first pass validated every boundary before reserving space.
@@ -192,31 +194,69 @@ var errNoReplay = errors.New("peer: duplicate answer unavailable or expired")
 
 func (d *duplicateSuppressor) replayBuffer(c diam.Conn, e *duplicateEntry, extra int, now time.Time) ([]byte, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if e.state != duplicateReady || !now.Before(e.expires) {
+	now = d.logicalNow(now)
+	if d.closed || e.state != duplicateReady || !now.Before(e.expires) {
+		d.mu.Unlock()
 		return nil, errNoReplay
 	}
-	n := len(e.answer) + extra
+	template := e.answer
+	n := len(template) + extra
 	if err := diam.CheckMessageSize(c, n); err != nil {
+		d.mu.Unlock()
 		return nil, err
 	}
 	if n > d.cfg.MaxAnswerBytes || n > diam.MaxMessageLength {
+		d.mu.Unlock()
 		return nil, errNoReplay
 	}
-	// Never free the source while budgeting its copy. If only one answer
-	// fits, transfer sole ownership of the oldest buffer to this last replay.
-	if !d.reserve(n, e) {
-		if extra != 0 {
+	before := d.evictions()
+	if !d.reserve(n, now, e) {
+		// Only a sole owner can rewrite the template in place.
+		if extra != 0 || e.readers != 0 {
+			d.unlockAndEmit(before)
 			return nil, ErrQueueFull
 		}
-		wire := e.answer
 		d.discard(e)
+		d.totals.AnswerEvictions++
+		d.pinnedBytes += n
 		d.bytes += n
-		return wire, nil
+		d.unlockAndEmit(before)
+		return template, nil
 	}
+	d.pinTemplate(e)
+	d.unlockAndEmit(before)
+
 	wire := make([]byte, n)
-	copy(wire, e.answer)
+	copy(wire, template)
+
+	d.releaseTemplate(e, len(template))
 	return wire, nil
+}
+
+// Pin the source once across overlapping copies. Keep its FIFO position
+// and prevent a single-buffer replay from modifying it under a reader.
+// The caller holds d.mu.
+func (d *duplicateSuppressor) pinTemplate(e *duplicateEntry) {
+	if e.readers == 0 {
+		d.answerBytes -= len(e.answer)
+		d.pinnedBytes += len(e.answer)
+	}
+	e.readers++
+}
+
+func (d *duplicateSuppressor) releaseTemplate(e *duplicateEntry, size int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	e.readers--
+	if e.readers != 0 || d.closed {
+		return
+	}
+	d.pinnedBytes -= size
+	if e.state == duplicateReady {
+		d.answerBytes += size
+	} else {
+		d.bytes -= size
+	}
 }
 
 func (d *duplicateSuppressor) replay(s *session, a *actor, gen uint64, req *diam.Message, e *duplicateEntry) error {
@@ -231,13 +271,16 @@ func (d *duplicateSuppressor) replay(s *session, a *actor, gen uint64, req *diam
 			}
 		}
 	}
-	wire, err := d.replayBuffer(s.handlerConn, e, extra, s.m.now())
+	wire, err := d.replayBuffer(s.handlerConn, e, extra, s.m.clockNow())
 	if err != nil {
 		return err
 	}
 	defer func() {
 		d.mu.Lock()
-		d.bytes -= len(wire)
+		if !d.closed {
+			d.bytes -= len(wire)
+			d.pinnedBytes -= len(wire)
+		}
 		d.mu.Unlock()
 	}()
 	offset := len(wire) - extra
@@ -263,7 +306,7 @@ func (d *duplicateSuppressor) replay(s *session, a *actor, gen uint64, req *diam
 			stream %= uint(out)
 		}
 	}
-	if !duplicateLive(s, a, gen, req) || !s.m.now().Before(e.expires) {
+	if !duplicateLive(s, a, gen, req) || !d.now().Before(e.expires) {
 		return errNoReplay
 	}
 	_, err = s.handlerConn.WriteStreamContext(req.Context(), wire, stream)
