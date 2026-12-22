@@ -30,9 +30,14 @@ func duplicateManager(t *testing.T, cfg *DuplicateSuppressionConfig, handler dia
 
 func duplicateManagerWithLimits(t *testing.T, cfg *DuplicateSuppressionConfig, handler diam.HandlerFunc, limits Limits) *Manager {
 	t.Helper()
+	return duplicateManagerWithObserver(t, cfg, handler, limits, nil)
+}
+
+func duplicateManagerWithObserver(t *testing.T, cfg *DuplicateSuppressionConfig, handler diam.HandlerFunc, limits Limits, observer diam.Observer) *Manager {
+	t.Helper()
 	settings := testSettings("server.example.test")
 	settings.AuthApplicationID = []*diam.AVP{diam.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(5)), diam.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(4))}
-	m, err := New(Config{Settings: settings, Limits: limits, DuplicateSuppression: cfg})
+	m, err := New(Config{Settings: settings, Limits: limits, DuplicateSuppression: cfg, Observer: observer})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +224,7 @@ func TestDuplicateConcurrent(t *testing.T) {
 			checkDuplicateAnswer(t, ans, hop, 123, diam.Success)
 		}
 		synctest.Wait()
-		if calls.Load() != 1 || m.duplicates.waiterCount() != 0 || m.activeHandlers.Load() != 0 || m.duplicates.bytes != len(m.duplicates.oldest.answer) {
+		if calls.Load() != 1 || m.duplicates.waiterCount() != 0 || m.activeHandlers.Load() != 0 || m.duplicates.bytes != len(m.duplicates.expiry[0].answer) {
 			t.Fatal("duplicate execution or leaked waiter, handler or replay buffer")
 		}
 	})
@@ -481,8 +486,11 @@ func TestDuplicateHandlerExit(t *testing.T) {
 				}
 				synctest.Wait()
 				d := m.duplicates
-				if calls.Load() != 1 || d.waiterCount() != 0 || m.activeHandlers.Load() != 0 || (d.oldest.state == duplicateReady) != replay || (!replay && d.bytes != 0) {
-					t.Fatalf("calls=%d waiters=%d active=%d bytes=%d state=%d", calls.Load(), d.waiterCount(), m.activeHandlers.Load(), d.bytes, d.oldest.state)
+				if stats := d.stats(); stats.InFlight != 0 || stats.Entries != 1 || len(d.expiry) != 1 || d.expiry[0].heapIdx != 0 || (stats.Replayable == 1) != replay || stats.Tombstones+stats.Replayable != 1 {
+					t.Fatalf("completion after %s: %+v", outcome, stats)
+				}
+				if calls.Load() != 1 || d.waiterCount() != 0 || m.activeHandlers.Load() != 0 || (d.expiry[0].state == duplicateReady) != replay || (!replay && d.bytes != 0) {
+					t.Fatalf("calls=%d waiters=%d active=%d bytes=%d state=%d", calls.Load(), d.waiterCount(), m.activeHandlers.Load(), d.bytes, d.expiry[0].state)
 				}
 			})
 		})
@@ -636,7 +644,7 @@ func TestDuplicateBounds(t *testing.T) {
 		send(1, diam.Success)
 		time.Sleep(time.Second)
 		send(2, diam.Success)
-		if d.bytes != size || d.oldest.state != duplicateNoReplay || d.newest.state != duplicateReady {
+		if d.bytes != size || d.entries[duplicateKey{duplicateClient, 1}].state != duplicateNoReplay || d.entries[duplicateKey{duplicateClient, 2}].state != duplicateReady {
 			t.Fatal("oldest answer was not demoted")
 		}
 		send(1, 0)
@@ -650,7 +658,7 @@ func TestDuplicateBounds(t *testing.T) {
 		}
 		time.Sleep(9 * time.Second)
 		send(1, diam.Success)
-		if calls.Load() != 3 || d.oldest.key.end != 2 || d.newest.key.end != 1 || d.bytes != size {
+		if calls.Load() != 3 || d.expiry[0].key.end != 2 || d.answers.Front().Value.(*duplicateEntry).key.end != 1 || d.bytes != size {
 			t.Fatal("absolute TTL or FIFO invariant violated")
 		}
 		send(1, diam.Success)
@@ -670,7 +678,7 @@ func TestDuplicateActiveBudget(t *testing.T) {
 		// Hold each physical write at the pipe while checking the reservation.
 		write(t, c, duplicateRequest(1, 123, duplicateClient))
 		synctest.Wait()
-		if d.bytes != size || d.oldest != nil {
+		if d.bytes != size || d.pinnedBytes != size || d.answerBytes != 0 || len(d.expiry) != 0 {
 			t.Fatal("missing active capture reservation")
 		}
 		write(t, c, duplicateRequest(2, 234, duplicateClient))
@@ -687,7 +695,7 @@ func TestDuplicateActiveBudget(t *testing.T) {
 		}
 		write(t, c, duplicateRequest(4, 123, duplicateClient))
 		synctest.Wait()
-		if d.bytes != 2*size {
+		if d.bytes != 2*size || d.pinnedBytes != size || d.answerBytes != size {
 			t.Fatalf("active replay bytes=%d", d.bytes)
 		}
 		checkDuplicateAnswer(t, read(t, c), 4, 123, diam.Success)
@@ -829,36 +837,30 @@ func TestDuplicateCaptureAndRecovery(t *testing.T) {
 	}
 }
 
-func TestDuplicateBoundedSweep(t *testing.T) {
-	// Concurrent finishers may sample time before taking the cache lock.
+func TestDuplicateBoundedExpiry(t *testing.T) {
 	now := time.Now()
-	d := &duplicateSuppressor{entries: make(map[duplicateKey]*duplicateEntry)}
+	d := &duplicateSuppressor{entries: make(map[duplicateKey]*duplicateEntry), cfg: DuplicateSuppressionConfig{MaxBytes: 40 * diam.HeaderLength}}
 	for id := range uint32(40) {
-		e := &duplicateEntry{key: duplicateKey{end: id}, ready: make(chan struct{})}
-		completed := now
-		if id == 0 || id == 39 {
-			completed = now.Add(time.Hour)
-		}
-		d.entries[e.key] = e
+		e := &duplicateEntry{key: duplicateKey{end: id}, ready: make(chan struct{}), heapIdx: -1}
+		d.insert(e)
+		var answer []byte
 		if id%2 == 0 {
-			d.bytes += diam.HeaderLength
-			d.complete(e, make([]byte, diam.HeaderLength), completed)
-		} else {
-			d.complete(e, nil, completed)
+			if !d.reserve(diam.HeaderLength, now, nil) {
+				t.Fatal("capture failed")
+			}
+			answer = make([]byte, diam.HeaderLength)
 		}
+		d.complete(e, answer, now)
+	}
+	// Zero internal TTL expires immediately. Ties follow publication order.
+	d.expire(now)
+	if len(d.entries) != 24 || d.expiry[0].key.end != 16 || d.bytes != 12*diam.HeaderLength {
+		t.Fatalf("first batch: %+v", d.stats())
 	}
 	d.expire(now)
-	if len(d.entries) != 25 {
-		t.Fatalf("first sweep retained %d entries", len(d.entries))
-	}
 	d.expire(now)
-	d.expire(now)
-	if len(d.entries) != 2 || d.oldest.key.end != 0 || d.newest.key.end != 39 || d.oldest.next != d.newest || d.newest.prev != d.oldest || d.bytes != diam.HeaderLength || d.answers.Len() != 1 {
-		t.Fatal("sweep corrupted surviving entries")
-	}
-	d.expire(now.Add(time.Hour))
-	if len(d.entries) != 0 || d.answers.Len() != 0 || d.oldest != nil || d.newest != nil || d.bytes != 0 {
-		t.Fatal("expired state retained")
+	if len(d.entries) != 0 || d.answers.Len() != 0 || len(d.expiry) != 0 || d.bytes != 0 || d.stats().Expirations != 40 {
+		t.Fatalf("expired state retained: %+v", d.stats())
 	}
 }
 
@@ -947,7 +949,7 @@ func TestDuplicateQueuedRetrySlowLeader(t *testing.T) {
 			checkDuplicateAnswer(t, read(t, c), hop, 123, diam.Success)
 		}
 		synctest.Wait()
-		if calls.Load() != 1 || !d.oldest.expires.Equal(m.now().Add(2*time.Second)) {
+		if calls.Load() != 1 || !d.expiry[0].expires.Equal(m.clockNow().Add(2*time.Second)) {
 			t.Fatal("retention did not start at completion")
 		}
 		time.Sleep(2 * time.Second)
@@ -1027,7 +1029,7 @@ func TestDuplicateProtectedSource(t *testing.T) {
 				checkDuplicateAnswer(t, ans, 3, 1, diam.Success)
 				synctest.Wait()
 				d := m.duplicates
-				if ans.Len() != size+extra || calls.Load() != 2 || d.oldest.state != duplicateReady || d.newest.state != duplicateNoReplay || d.bytes != size {
+				if ans.Len() != size+extra || calls.Load() != 2 || d.entries[duplicateKey{duplicateClient, 1}].state != duplicateReady || d.entries[duplicateKey{duplicateClient, 2}].state != duplicateNoReplay || d.bytes != size {
 					t.Fatal("replay did not preserve source and demote newer answer")
 				}
 			})
