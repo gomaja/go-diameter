@@ -284,7 +284,7 @@ func TestManagerDPAOwnership(t *testing.T) {
 			} else {
 				if fault == "zero identifiers" {
 					a.m.nextHop = ^uint32(0)
-					a.m.endToEnd.next.Store(0)
+					a.m.cfg.EndToEnd = func() (uint32, error) { return 0, nil }
 				}
 				a.stop(sm.DisconnectRebooting)
 				selected = <-s.writes

@@ -3,32 +3,37 @@ package peer
 import (
 	"sync"
 	"testing"
+
+	"github.com/gomaja/go-diameter/diam"
 )
 
 func TestEndToEndAllocatorPrefixCounterWrap(t *testing.T) {
-	a := endToEndAllocator{}
-	a.next.Store((0xabc << 20) | 0xffffe)
+	a := diam.NewEndToEndAllocatorFromState(0xabcffffd)
 	for _, want := range []uint32{0xabcffffe, 0xabcfffff, 0xabd00000} {
-		if got := a.allocate(); got != want {
+		if got := a.Next(); got != want {
 			t.Fatalf("got %08x want %08x", got, want)
 		}
 	}
 }
 
 func TestEndToEndAllocatorConcurrentUnique(t *testing.T) {
-	a := endToEndAllocator{}
-	a.next.Store(0x12345678)
+	a, _, _ := outboundTestManager(t)
+	b, _, _ := outboundTestManager(t)
+	managers := []*Manager{a, b}
 	const workers, count = 16, 4096
 	ids := make(chan uint32, workers*count)
 	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for i := range workers {
+		wg.Go(func() {
 			for range count {
-				ids <- a.allocate()
+				id, err := managers[i%len(managers)].nextEndToEndID(t.Context(), 0, nil, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				ids <- id
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(ids)

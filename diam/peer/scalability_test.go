@@ -30,6 +30,7 @@ func TestBoundedFailoverOnClose(t *testing.T) {
 		for i := range requests {
 			requests[i] = &pendingRequest{current: sessions[0], msg: msg, ctx: t.Context(), result: make(chan sendResult, 1),
 				entries: make(map[*session]pendingAttempt), attemptedHosts: map[string]bool{"a.example.net": true}}
+			m.logicalPending[requests[i]] = struct{}{}
 		}
 		synctest.Wait()
 		before := runtime.NumGoroutine()

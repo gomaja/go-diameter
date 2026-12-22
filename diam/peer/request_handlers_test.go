@@ -91,6 +91,13 @@ func TestManagerRequestHandlerLimitDefault(t *testing.T) {
 	for _, limit := range []int{-1, 0, 3} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			m, err := New(Config{Settings: testSettings("local.example.net"), Limits: Limits{HandlersPerConnection: limit}})
+			if limit < 0 {
+				if err == nil {
+					closeManager(t, m, nil)
+					t.Fatal("negative handler limit accepted")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +109,7 @@ func TestManagerRequestHandlerLimitDefault(t *testing.T) {
 			}
 			defer s.close()
 			want := limit
-			if want <= 0 {
+			if want == 0 {
 				want = 64
 			}
 			if got, _ := s.appExecutor().Limits(); got != want {

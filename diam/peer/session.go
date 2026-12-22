@@ -87,24 +87,31 @@ var ErrQueueFull = diam.ErrQueueFull
 
 var errQueueFull = ErrQueueFull
 
-// queueCharge follows a single channel entry, never the pending request
-// (which can have several legs). Only its receiver or a failed enqueue
-// releases it. Store the admission size so later edits cannot change the debit.
+// queueCharge follows one queue entry. Store the admission size so later
+// edits cannot change the debit.
 type queueCharge struct {
 	permit *resource.Permit
 	size   int64
 }
 
-// Both producers hold ingressMu. Consumers can only lower the balance.
+// Protocol holds, overload jobs and channel producers use different locks.
+// Reserve the local balance atomically before charging the shared runtime.
 func (s *session) chargeQueue(size int64) (queueCharge, error) {
-	if limit := s.m.cfg.Limits.MaxQueuedBytes; limit > 0 && size > limit-s.queuedBytes.Load() {
-		return queueCharge{}, ErrQueueFull
+	limit := s.m.cfg.Limits.MaxQueuedBytes
+	for {
+		used := s.queuedBytes.Load()
+		if size < 0 || limit > 0 && size > limit-used {
+			return queueCharge{}, ErrQueueFull
+		}
+		if s.queuedBytes.CompareAndSwap(used, used+size) {
+			break
+		}
 	}
 	p, err := s.m.cfg.Runtime.ResourceController().Acquire(context.Background(), s.closed, resource.Queued, size, resource.Reject)
 	if err != nil {
+		s.queuedBytes.Add(-size)
 		return queueCharge{}, errors.Join(ErrQueueFull, err)
 	}
-	s.queuedBytes.Add(size)
 	return queueCharge{permit: p, size: size}, nil
 }
 
@@ -142,14 +149,29 @@ type protocolWrite struct {
 	workDone   func()
 }
 
+// Retain the full frame charge even when only some AVPs decoded
+// (RFC 6733 §3, Verified Erratum 3805).
+func retainedSize(msg *diam.Message) int64 {
+	if msg == nil {
+		return 0
+	}
+	size, err := msg.SerializedLength()
+	if err != nil {
+		return -1
+	}
+	return max(int64(size), int64(msg.Header.MessageLength))
+}
+
 type heldInput struct {
+	queued     queueCharge
 	input      protocol.Input
 	workDone   func()
 	fatalReply *fatalReplyCompletion
 }
 
-func releaseHeldInputs(held []heldInput) {
+func (s *session) releaseHeldInputs(held []heldInput) {
 	for i := range held {
+		s.releaseQueue(held[i].queued)
 		if held[i].fatalReply != nil {
 			held[i].fatalReply.complete()
 		}
@@ -177,7 +199,8 @@ type session struct {
 	core                  *protocol.Core
 	coreID                protocol.Connection
 	startup               []protocol.Effect
-	held                  []heldInput // bounded by Manager.ingressQueueCap; guarded by coreMu
+	held                  []heldInput // guarded by coreMu
+	heldBytes             int64       // guarded by coreMu
 	heldClosed            bool        // guarded by coreMu; prevents post-close Hold installation
 	beforeHoldInstall     func()      // test-only hook between trackConnectionWork and held install
 	beforeRoutingPublish  func()      // test-only barrier after CEA replay
@@ -510,8 +533,7 @@ func (s *session) sealClose(immediate, asyncLog bool) {
 			}
 		}
 		s.heldClosed = true
-		droppedHeld = s.held
-		s.held = nil
+		droppedHeld = s.takeHeldLocked()
 		for tok, pw := range s.coreWrites {
 			if pw.fatalReply != nil {
 				droppedWrites = append(droppedWrites, pw)
@@ -540,7 +562,7 @@ func (s *session) sealClose(immediate, asyncLog bool) {
 		delete(s.m.controls, s)
 		s.m.pendingMu.Unlock()
 	})
-	releaseHeldInputs(droppedHeld)
+	s.releaseHeldInputs(droppedHeld)
 	for i := range droppedWrites {
 		droppedWrites[i].fatalReply.complete()
 	}
@@ -658,8 +680,7 @@ func (s *session) writeOne(w writeRequest) bool {
 	}
 	if !s.leaseAllowsWrite(w) {
 		if w.pending != nil {
-			s.m.failoverUnsentAttempt(s, w.pending, ErrFailover)
-			return false
+			return s.rejectLeasedRequest(w.pending)
 		}
 		if w.required {
 			s.m.reportLocal(s, w.msg, "peer: write failed; closing connection", ErrLeaseExpired)
@@ -694,8 +715,7 @@ func (s *session) writeOne(w writeRequest) bool {
 		}
 		if attempt.actor != nil && (s.m.routeSession(attempt.actor, w.msg.Header.ApplicationID) != s || !attempt.actor.discoveryDestination(w.msg)) {
 			s.m.pendingMu.Unlock()
-			s.m.failoverUnsentAttempt(s, w.pending, ErrFailover)
-			return false
+			return s.rejectLeasedRequest(w.pending)
 		}
 		attempt.writing = true
 		w.pending.entries[s] = attempt
@@ -875,6 +895,18 @@ func connectionDone(c diam.Conn) <-chan struct{} {
 		}
 	}
 	return nil
+}
+
+// A narrower application or realm scope leaves other traffic authorized.
+// Only loss of the connection's security or entire lease stops the writer.
+func (s *session) rejectLeasedRequest(p *pendingRequest) bool {
+	s.m.failoverUnsentAttempt(s, p, ErrLeaseExpired)
+	a, _ := s.binding()
+	if s.securityLive() && (a == nil || a.leaseLive()) {
+		return false
+	}
+	s.close()
+	return true
 }
 
 // A live lease scopes originated application requests, but permits answers to

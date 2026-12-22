@@ -13,14 +13,15 @@ import (
 )
 
 func TestSendPreservesDecoderError(t *testing.T) {
-	m, err := New(Config{Settings: testSettings("local.example.net")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer closeManager(t, m, nil)
-	msg := outboundRequest("", "example.net")
+	rt := accountingRuntime(t, diam.ServerLimits{})
+	m, _, _ := outboundTestManagerWithConfig(t, Config{Runtime: rt})
+	// Reach the decoder after route selection and admission.
+	msg := outboundRequest("a.example.net", "example.net")
 	msg.AddAVP(diam.NewAVP(avp.InbandSecurityID, avp.Mbit, 0, datatype.Unknown{1, 2}))
-	_, err = m.Send(context.Background(), msg)
+	_, err := m.Send(context.Background(), msg)
+	if got := rt.Stats(); got.PendingRequests+got.QueuedBytes+got.BufferedBytes != 0 || m.Stats().PendingRequests != 0 {
+		t.Fatal(got)
+	}
 	var me *diam.MessageError
 	if !errors.Is(err, ErrInvalidRequest) || !errors.As(err, &me) || me.ResultCode != diam.InvalidAVPLength {
 		t.Fatalf("Send lost decoder cause: %v", err)

@@ -450,19 +450,17 @@ effects:
 			if s.beforeHoldInstall != nil {
 				s.beforeHoldInstall()
 			}
+			size := retainedSize(e.Input.Message)
 			rejected := false
 			overflow := false
 			var dropped []heldInput
 			s.coreMu.Lock()
 			if s.heldClosed || s.core == nil || s.core.Phase() >= protocol.Closed || s.isRetired() {
 				rejected = true
-			} else if len(s.held) >= s.m.ingressQueueCap() {
-				dropped = s.held
-				s.held = nil
+			} else if !s.holdLocked(heldInput{input: *e.Input, workDone: workDone, fatalReply: fatalReply}, size) {
+				dropped = s.takeHeldLocked()
 				s.heldClosed = true
 				overflow = true
-			} else {
-				s.held = append(s.held, heldInput{input: *e.Input, workDone: workDone, fatalReply: fatalReply})
 			}
 			s.coreMu.Unlock()
 			if rejected {
@@ -475,7 +473,7 @@ effects:
 				continue
 			}
 			if overflow {
-				releaseHeldInputs(dropped)
+				s.releaseHeldInputs(dropped)
 				if fatalReply != nil {
 					fatalReply.complete()
 				}
@@ -794,13 +792,35 @@ func (s *session) releaseControlHop(hop uint32) {
 	}
 }
 
+const maxPeerHeldBytes = 4 << 20
+
+func (s *session) holdLocked(item heldInput, size int64) bool {
+	if len(s.held) >= s.m.ingressQueueCap() || size > maxPeerHeldBytes-s.heldBytes {
+		return false
+	}
+	q, err := s.chargeQueue(size)
+	if err != nil {
+		return false
+	}
+	item.queued = q
+	s.held = append(s.held, item)
+	s.heldBytes += size
+	return true
+}
+
+func (s *session) takeHeldLocked() []heldInput {
+	held := s.held
+	s.held = nil
+	s.heldBytes = 0
+	return held
+}
+
 func (s *session) clearHeld() {
 	s.coreMu.Lock()
 	s.heldClosed = true
-	dropped := s.held
-	s.held = nil
+	dropped := s.takeHeldLocked()
 	s.coreMu.Unlock()
-	releaseHeldInputs(dropped)
+	s.releaseHeldInputs(dropped)
 }
 
 func (s *session) replayHeld(_ *protocolDelivery) {
@@ -827,16 +847,16 @@ func (s *session) replayHeld(_ *protocolDelivery) {
 		}
 		s.coreMu.Lock()
 		if len(s.held) == 0 || s.core == nil || s.core.Phase() >= protocol.Closed {
-			dropped := s.held
-			s.held = nil
+			dropped := s.takeHeldLocked()
 			if s.core == nil || s.core.Phase() >= protocol.Closed {
 				s.heldClosed = true
 			}
 			s.coreMu.Unlock()
-			releaseHeldInputs(dropped)
+			s.releaseHeldInputs(dropped)
 			return
 		}
 		held := s.held[0]
+		s.heldBytes -= held.queued.size
 		s.held[0] = heldInput{}
 		s.held = s.held[1:]
 		if len(s.held) == 0 {
@@ -844,6 +864,7 @@ func (s *session) replayHeld(_ *protocolDelivery) {
 		}
 		s.coreMu.Unlock()
 
+		s.releaseQueue(held.queued)
 		if held.input.Error != nil && held.input.Error.Fatal {
 			// A fatal decode error commits this session to closing even when
 			// closure is reader-owned rather than CloseAfter.
@@ -1230,11 +1251,10 @@ func (s *session) abortProtocol() {
 		}
 	}
 	s.heldClosed = true
-	droppedHeld := s.held
-	s.held = nil
+	droppedHeld := s.takeHeldLocked()
 	es := s.prepareProtocol(s.core.Handle(protocol.Input{Kind: protocol.Abort, Connection: s.coreID, At: s.m.now()}))
 	s.coreMu.Unlock()
-	releaseHeldInputs(droppedHeld)
+	s.releaseHeldInputs(droppedHeld)
 	for _, e := range es {
 		if e.Kind == protocol.ReleaseIDs {
 			s.releaseControlHop(e.Reservation.Hop)

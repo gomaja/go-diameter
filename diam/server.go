@@ -1978,12 +1978,15 @@ type Server struct {
 	shutdownStarted atomic.Bool
 
 	// Runtime and Limits are mutually exclusive. Limits creates a private runtime.
+	// A peer.Manager handler must share this exact Runtime. BindServer
+	// inherits the manager's runtime when the server has none.
 	// Leaving both unset preserves legacy dispatch and admission.
 	Runtime     *Runtime
 	Limits      ServerLimits
 	dialCtx     context.Context
 	stopDials   context.CancelFunc
 	runtimeOnce sync.Once
+	runtimeInit bool // guarded by mu
 	runtime     *Runtime
 	runtimeErr  error
 
@@ -2213,7 +2216,7 @@ func (srv *Server) closeStopChLocked() {
 func (srv *Server) ConfigureHandlerBeforeServe(handler Handler, onNew func(Conn), onShutdown func(context.Context, Conn)) error {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	if srv.closed || len(srv.listeners) != 0 || len(srv.conns) != 0 {
+	if srv.closed || srv.runtimeInit || len(srv.listeners) != 0 || len(srv.conns) != 0 {
 		return fmt.Errorf("diam: server is already serving or closed")
 	}
 	if srv.Handler != nil {

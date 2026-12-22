@@ -304,14 +304,10 @@ func (m *Manager) claimRetiredRequests(s *session) []*pendingRequest {
 				// definitive NotSent before falling back to Cancel.
 				if attempt.write.CancelIfUnsent() {
 					unsent = true
-				} else if !unsent {
-					attempt.write.Cancel()
 				}
 			}
 			transmitted = !unsent
-			if attempt.actor != nil {
-				attempt.actor.pendingCount--
-			}
+			m.releasePendingLocked(s, p, attempt)
 		}
 		delete(p.entries, s)
 		if transmitted {

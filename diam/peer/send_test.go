@@ -46,7 +46,13 @@ func (c *blockedWriteConn) WriteStreamContext(ctx context.Context, b []byte, _ u
 
 func outboundTestManager(t *testing.T) (*Manager, []*actor, []*session) {
 	t.Helper()
-	m, err := New(Config{Settings: testSettings("local.example.net")})
+	return outboundTestManagerWithConfig(t, Config{})
+}
+
+func outboundTestManagerWithConfig(t *testing.T, cfg Config) (*Manager, []*actor, []*session) {
+	t.Helper()
+	cfg.Settings = testSettings("local.example.net")
+	m, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

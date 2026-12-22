@@ -70,6 +70,7 @@ func (d *discoveryState) clone() *discoveryState {
 		revoked:   d.revoked,
 	}
 }
+
 type discoveryCommand struct {
 	ctx    context.Context
 	spec   Discovery
@@ -607,7 +608,7 @@ func (m *Manager) HasRoute(realm datatype.DiameterIdentity, app uint32) bool {
 	if m.closing || m.draining.Load() {
 		return false
 	}
-	_, _, _, err := m.selectRouteLocked(now, norm, app, nil, nil, plainTransport, false)
+	_, _, _, err := m.selectRouteLocked(now, norm, app, nil, nil, plainTransport, false, 0)
 	return err == nil
 }
 
