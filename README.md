@@ -935,23 +935,33 @@ if err != nil {
 defer inst.Close()
 rt.Observer = inst.Observer()
 server.Runtime = rt
-if err := inst.RegisterRuntime(rt); err != nil {
+unregisterRuntime, err := inst.RegisterRuntime(rt)
+if err != nil {
     return err
 }
-if err := inst.RegisterServer(server); err != nil {
+defer unregisterRuntime()
+unregisterServer, err := inst.RegisterServer(server)
+if err != nil {
     return err
 }
+defer unregisterServer()
 ```
 
 Install `Observer()` before starting the runtime. It records transport and
 handshake outcomes, authentication failures and lifecycle spans for dialing,
-handshakes and capabilities exchange. A runtime already receives its servers'
-transport events. Install the observer separately on `peer.Config` for peer
+handshakes and capabilities exchange. Observers from one instrumentation
+share an identity, so a runtime and its servers can use the same observer
+without duplicating transport events. Set `peer.Config.Observer` for peer
 events and call `RegisterManager` for peer and session statistics.
-`RegisterServer` and `RegisterRuntime` supply live gauges and cumulative
-totals, including resource use and admission rejections. Call `Close` before
-shutting down the meter provider to unregister collection and release the
-sources. It leaves the providers and registered owners open.
+
+Register each owner before starting it. Cumulative snapshots determine
+counter totals. Event labels supply detail when they account for the full
+increase between collections. DTLS record and byte histograms sample buffer
+occupancy when a record limit is reached. Each registration returns an
+idempotent function that stops collecting live gauges and retains the
+owner's final counters. Call `Close` before shutting down the meter provider
+to unregister collection and release the sources. It leaves the providers
+and registered owners open.
 
 Use `WrapHandler` or `WrapHandlerFunc` on application handlers, `Send` for
 a logical outbound request including retries, and `ProtocolErrorObserver`
@@ -1220,6 +1230,9 @@ return controller.Watch(ctx, dnsdiam.Request{
 `Discover` defaults to TLS/TCP. `DialContext`, `Controller.Ensure` and
 `Controller.Watch` default to the configured profiles in DTLS, TLS, then
 external transport order. Use `Ensure` for a single reconciliation.
+An eligible default route suppresses DNS discovery for its application.
+Set `Policy.RequireExactRoute` to require an eligible route for the requested
+realm before skipping discovery (RFC 6733 §5.2).
 The DTLS-only watch above accepts both `diameter.dtls.sctp` (RFC 6733 §11.6)
 and its `diameter.dtls` alias (§5.2). Direct dialing and managed peers use
 native DTLS/SCTP on Linux. With `SCTPMultihome`, both SCTP transports try

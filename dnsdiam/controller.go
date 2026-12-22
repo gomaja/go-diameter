@@ -1,6 +1,7 @@
 package dnsdiam
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,11 @@ const (
 type bindingKey struct {
 	realm string
 	app   uint32
+}
+
+type bindingRef struct {
+	host string
+	key  bindingKey
 }
 
 type watchConstraints struct {
@@ -197,6 +203,10 @@ type Controller struct {
 	mu              sync.Mutex
 	closed          bool
 	owned           map[string]*managedHost
+	ownersByKey     map[bindingKey]map[string]struct{}
+	deadlines       map[bindingRef]*expiry[bindingRef]
+	reapHeap        expiryHeap[bindingRef]
+	reapGen         uint64
 	inFlightHosts   map[string]map[bindingKey]managedBinding
 	publishingHosts map[string]map[bindingKey]managedBinding
 	persistent      map[bindingKey]bool
@@ -244,6 +254,8 @@ func NewController(discoverer *Discoverer, manager *peer.Manager, policy Policy)
 		done:            make(chan struct{}),
 		concSem:         make(chan struct{}, conc),
 		owned:           make(map[string]*managedHost),
+		ownersByKey:     make(map[bindingKey]map[string]struct{}),
+		deadlines:       make(map[bindingRef]*expiry[bindingRef]),
 		inFlightHosts:   make(map[string]map[bindingKey]managedBinding),
 		publishingHosts: make(map[string]map[bindingKey]managedBinding),
 		persistent:      make(map[bindingKey]bool),
@@ -492,7 +504,8 @@ func effectiveBindingExpiry(b managedBinding, lease *peer.Lease) time.Time {
 }
 
 // Ensure uses an eligible configured route, including an application-specific
-// peer.DefaultRealm route (RFC 6733 §2.7), before querying DNS. Acquired leases
+// peer.DefaultRealm route unless RequireExactRoute is set (RFC 6733 §§2.7,
+// 5.2, verified erratum 3806), before querying DNS. Acquired leases
 // remain until their deadlines or Close. Cancellation during this operation
 // rolls back uncommitted changes started by this call while preserving
 // pre-existing live bindings owned by active watches or prior Ensure calls.
@@ -528,7 +541,7 @@ func (c *Controller) Ensure(ctx context.Context, realm string, app uint32) error
 	}
 	defer c.releaseSlot()
 
-	c.reapExpiredKeys(op)
+	c.reapExpiredWithContext(op, 0)
 
 	c.mu.Lock()
 	effReq, reqErr := c.effectiveRequestLocked(key, request)
@@ -547,7 +560,6 @@ func (c *Controller) Ensure(ctx context.Context, realm string, app uint32) error
 		c.mu.Lock()
 		if c.ownsLocked(key) {
 			c.persistent[key] = true
-			c.scheduleReapLocked()
 		}
 		c.mu.Unlock()
 	}
@@ -556,7 +568,8 @@ func (c *Controller) Ensure(ctx context.Context, realm string, app uint32) error
 
 func (c *Controller) ownsLocked(key bindingKey) bool {
 	now := c.discoverer.cfg.Now()
-	for _, host := range c.owned {
+	for name := range c.ownersByKey[key] {
+		host := c.owned[name]
 		if b, ok := host.bindings[key]; ok && now.Before(effectiveBindingExpiry(b, host.lease)) {
 			return true
 		}
@@ -571,7 +584,11 @@ func (c *Controller) owns(key bindingKey) bool {
 }
 
 func (c *Controller) reconcileKey(ctx context.Context, request Request, key bindingKey, force bool) ([]hostMutation, error) {
-	if (!force || !c.owns(key)) && c.manager.HasRoute(datatype.DiameterIdentity(key.realm), key.app) {
+	realm := datatype.DiameterIdentity(key.realm)
+	if (!force || !c.owns(key)) &&
+		(!c.policy.RequireExactRoute || c.manager.HasExactRoute(realm, key.app)) &&
+		c.manager.HasRoute(realm, key.app) &&
+		(!c.policy.RequireExactRoute || c.manager.HasExactRoute(realm, key.app)) {
 		return nil, nil
 	}
 	constraints, err := c.policy.normalizeConstraints(request)
@@ -636,8 +653,8 @@ func (c *Controller) reconcileKey(ctx context.Context, request Request, key bind
 	var staleHosts []string
 	c.mu.Lock()
 	onStaleWithdraw := c.testOnStaleWithdraw
-	for host, owned := range c.owned {
-		if _, ok := owned.bindings[key]; ok && !selected[host] {
+	for host := range c.ownersByKey[key] {
+		if !selected[host] {
 			staleHosts = append(staleHosts, host)
 		}
 	}
@@ -662,9 +679,6 @@ func (c *Controller) reconcileKey(ctx context.Context, request Request, key bind
 	if err = ctx.Err(); err != nil {
 		return mutations, err
 	}
-	c.mu.Lock()
-	c.scheduleReapLocked()
-	c.mu.Unlock()
 	return mutations, nil
 }
 
@@ -841,6 +855,9 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 	}
 	aggregate = c.wrapAggregateValidate(hostKey, aggregate, bindings)
 
+	if old != nil {
+		defer c.pruneWithdrawn(old)
+	}
 	defer c.beginInFlightHost(hostKey, bindings)()
 
 	if old != nil && !replacement {
@@ -862,8 +879,7 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 			filtered, dropped := c.filterCompatibleBindingsLocked(bindings)
 			if !dropped {
 				if cur := c.owned[hostKey]; cur == old {
-					cur.bindings = bindings
-					cur.spec = aggregate
+					c.setHostLocked(hostKey, &managedHost{lease: cur.lease, bindings: bindings, spec: aggregate})
 				}
 				c.mu.Unlock()
 				return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, priorSiblings: priorSiblings, installedGen: newGen}, nil
@@ -887,7 +903,7 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 	if old != nil {
 		c.mu.Lock()
 		if c.owned[hostKey] == old {
-			delete(c.owned, hostKey)
+			c.setHostLocked(hostKey, nil)
 		}
 		c.mu.Unlock()
 		if err = old.lease.Release(ctx); err != nil {
@@ -933,7 +949,7 @@ func (c *Controller) installHost(ctx context.Context, key bindingKey, hostKey st
 	}
 	filtered, dropped := c.filterCompatibleBindingsLocked(bindings)
 	if !dropped {
-		c.owned[hostKey] = &managedHost{lease: lease, bindings: bindings, spec: aggregate}
+		c.setHostLocked(hostKey, &managedHost{lease: lease, bindings: bindings, spec: aggregate})
 		c.mu.Unlock()
 		return hostMutation{host: hostKey, hadPriorKey: hadPriorKey, priorBinding: priorBinding, priorSiblings: priorSiblings, installedGen: newGen}, nil
 	}
@@ -963,7 +979,7 @@ func (c *Controller) applyFilteredLeaseLockedHost(hostKey string, lease *peer.Le
 	if len(filtered) == 0 {
 		c.mu.Lock()
 		if existing != nil && c.owned[hostKey] == existing {
-			delete(c.owned, hostKey)
+			c.setHostLocked(hostKey, nil)
 		}
 		c.mu.Unlock()
 		c.retireLease(lease)
@@ -979,7 +995,7 @@ func (c *Controller) applyFilteredLeaseLockedHost(hostKey string, lease *peer.Le
 	if err != nil {
 		c.mu.Lock()
 		if existing != nil && c.owned[hostKey] == existing {
-			delete(c.owned, hostKey)
+			c.setHostLocked(hostKey, nil)
 		}
 		c.mu.Unlock()
 		c.retireLease(lease)
@@ -991,13 +1007,7 @@ func (c *Controller) applyFilteredLeaseLockedHost(hostKey string, lease *peer.Le
 		c.retireLease(lease)
 		return context.Canceled
 	}
-	if existing != nil && c.owned[hostKey] == existing {
-		existing.bindings = filtered
-		existing.spec = spec
-	} else {
-		c.owned[hostKey] = &managedHost{lease: lease, bindings: filtered, spec: spec}
-	}
-	c.scheduleReapLocked()
+	c.setHostLocked(hostKey, &managedHost{lease: lease, bindings: filtered, spec: spec})
 	c.mu.Unlock()
 	return nil
 }
@@ -1022,7 +1032,7 @@ func (c *Controller) resyncLeaseLockedHost(hostKey string, owned *managedHost, p
 	if len(valid) == 0 {
 		c.mu.Lock()
 		if c.owned[hostKey] == owned {
-			delete(c.owned, hostKey)
+			c.setHostLocked(hostKey, nil)
 		}
 		c.mu.Unlock()
 		c.retireLease(owned.lease)
@@ -1038,7 +1048,7 @@ func (c *Controller) resyncLeaseLockedHost(hostKey string, owned *managedHost, p
 	if err != nil {
 		c.mu.Lock()
 		if c.owned[hostKey] == owned {
-			delete(c.owned, hostKey)
+			c.setHostLocked(hostKey, nil)
 		}
 		c.mu.Unlock()
 		c.retireLease(owned.lease)
@@ -1046,9 +1056,7 @@ func (c *Controller) resyncLeaseLockedHost(hostKey string, owned *managedHost, p
 	}
 	c.mu.Lock()
 	if cur := c.owned[hostKey]; cur == owned {
-		cur.bindings = valid
-		cur.spec = spec
-		c.scheduleReapLocked()
+		c.setHostLocked(hostKey, &managedHost{lease: cur.lease, bindings: valid, spec: spec})
 	}
 	c.mu.Unlock()
 }
@@ -1134,8 +1142,7 @@ func (c *Controller) restoreHostBindingsLockedHost(hostKey string, priorBindings
 	}
 	compat, dropped := c.filterCompatibleBindingsLocked(filtered)
 	if !dropped {
-		c.owned[hostKey] = &managedHost{lease: lease, bindings: filtered, spec: aggregate}
-		c.scheduleReapLocked()
+		c.setHostLocked(hostKey, &managedHost{lease: lease, bindings: filtered, spec: aggregate})
 		c.mu.Unlock()
 		return
 	}
@@ -1410,6 +1417,9 @@ func (c *Controller) runWatchCycle(ctx context.Context, key bindingKey, request 
 				c.watchOwners[key] = owners
 			}
 			owners[id] = constraints
+			if len(owners) == 1 {
+				c.updateWatchDeadlinesLocked(key)
+			}
 			*ownerID = id
 			*registered = true
 
@@ -1417,8 +1427,8 @@ func (c *Controller) runWatchCycle(ctx context.Context, key bindingKey, request 
 			// violate the tightened effective policy so they are synchronously
 			// withdrawn (serializing on hostGates[host]) before discovery starts.
 			incompatSet := make(map[string]bool)
-			for host, owned := range c.owned {
-				if b, exists := owned.bindings[key]; exists && !bindingMatchesConstraints(b, effConstraints) {
+			for host := range c.ownersByKey[key] {
+				if !bindingMatchesConstraints(c.owned[host].bindings[key], effConstraints) {
 					incompatSet[host] = true
 				}
 			}
@@ -1449,7 +1459,7 @@ func (c *Controller) runWatchCycle(ctx context.Context, key bindingKey, request 
 	}
 	defer c.releaseSlot()
 
-	c.reapExpiredKeys(op)
+	c.reapExpiredWithContext(op, 0)
 	c.mu.Lock()
 	effReq, reqErr := c.effectiveRequestLocked(key, request)
 	wasPersistent := c.persistent[key]
@@ -1526,7 +1536,8 @@ func (c *Controller) earliestExpiry(key bindingKey) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var expiry time.Time
-	for _, owned := range c.owned {
+	for name := range c.ownersByKey[key] {
+		owned := c.owned[name]
 		if b, ok := owned.bindings[key]; ok {
 			expiry = earlier(expiry, effectiveBindingExpiry(b, owned.lease))
 		}
@@ -1571,17 +1582,14 @@ func (c *Controller) removeWatcher(key bindingKey, ownerID uint64) {
 		delete(owners, ownerID)
 		if len(owners) == 0 {
 			delete(c.watchOwners, key)
+			c.updateWatchDeadlinesLocked(key)
 		}
 	}
 	remainingWatchers := len(c.watchOwners[key])
 	persistent := c.persistent[key]
-	if remainingWatchers == 0 && persistent {
-		if !c.ownsLocked(key) {
-			delete(c.persistent, key)
-			persistent = false
-		} else {
-			c.scheduleReapLocked()
-		}
+	if remainingWatchers == 0 && persistent && !c.ownsLocked(key) {
+		delete(c.persistent, key)
+		persistent = false
 	}
 	c.mu.Unlock()
 
@@ -1628,7 +1636,6 @@ func (c *Controller) rollbackMutations(key bindingKey, mutations []hostMutation,
 	if !c.closed {
 		if wasPersistent && c.ownsLocked(key) {
 			c.persistent[key] = true
-			c.scheduleReapLocked()
 		} else if !c.ownsLocked(key) {
 			delete(c.persistent, key)
 		}
@@ -1694,9 +1701,7 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 				if err == nil {
 					c.mu.Lock()
 					if curHost := c.owned[m.host]; curHost == owned {
-						curHost.bindings = restored
-						curHost.spec = spec
-						c.scheduleReapLocked()
+						c.setHostLocked(m.host, &managedHost{lease: curHost.lease, bindings: restored, spec: spec})
 					}
 					c.mu.Unlock()
 					return
@@ -1708,7 +1713,8 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 		}
 		c.mu.Lock()
 		if c.owned[m.host] == owned {
-			delete(c.owned, m.host)
+			c.setHostLocked(m.host, nil)
+			defer c.pruneWithdrawn(owned)
 		}
 		c.mu.Unlock()
 		if err := owned.lease.Release(c.ctx); err != nil {
@@ -1803,9 +1809,7 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 			if err == nil {
 				c.mu.Lock()
 				if curHost := c.owned[m.host]; curHost == owned {
-					curHost.bindings = restored
-					curHost.spec = spec
-					c.scheduleReapLocked()
+					c.setHostLocked(m.host, &managedHost{lease: curHost.lease, bindings: restored, spec: spec})
 				}
 				c.mu.Unlock()
 				return
@@ -1819,7 +1823,8 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 	// lease and re-acquire prior unexpired bindings (including siblings).
 	c.mu.Lock()
 	if c.owned[m.host] == owned {
-		delete(c.owned, m.host)
+		c.setHostLocked(m.host, nil)
+		defer c.pruneWithdrawn(owned)
 	}
 	c.mu.Unlock()
 	if err := owned.lease.Release(c.ctx); err != nil {
@@ -1831,11 +1836,9 @@ func (c *Controller) rollbackHostMutation(key bindingKey, m hostMutation) {
 
 func (c *Controller) removeBinding(key bindingKey) {
 	c.mu.Lock()
-	hosts := make([]string, 0, len(c.owned))
-	for host, owned := range c.owned {
-		if _, ok := owned.bindings[key]; ok {
-			hosts = append(hosts, host)
-		}
+	hosts := make([]string, 0, len(c.ownersByKey[key]))
+	for host := range c.ownersByKey[key] {
+		hosts = append(hosts, host)
 	}
 	c.mu.Unlock()
 	sort.Strings(hosts)
@@ -1879,11 +1882,10 @@ func (c *Controller) removeHostBindingWithLock(host string, key bindingKey, owne
 		}
 	}
 	if len(remaining) == 0 {
-		delete(c.owned, host)
+		c.setHostLocked(host, nil)
 		if !c.ownsLocked(key) {
 			delete(c.persistent, key)
 		}
-		c.scheduleReapLocked()
 		c.mu.Unlock()
 		c.retireLease(owned.lease)
 		return
@@ -1900,27 +1902,24 @@ func (c *Controller) removeHostBindingWithLock(host string, key bindingKey, owne
 	if err != nil {
 		c.mu.Lock()
 		if c.owned[host] == owned {
-			delete(c.owned, host)
+			c.setHostLocked(host, nil)
 		}
 		for k := range owned.bindings {
 			if !c.ownsLocked(k) {
 				delete(c.persistent, k)
 			}
 		}
-		c.scheduleReapLocked()
 		c.mu.Unlock()
 		c.retireLease(owned.lease)
 		return
 	}
 	c.mu.Lock()
 	if cur := c.owned[host]; cur == owned {
-		cur.bindings = remaining
-		cur.spec = spec
+		c.setHostLocked(host, &managedHost{lease: cur.lease, bindings: remaining, spec: spec})
 	}
 	if !c.ownsLocked(key) {
 		delete(c.persistent, key)
 	}
-	c.scheduleReapLocked()
 	c.mu.Unlock()
 }
 
@@ -1948,6 +1947,82 @@ func (c *Controller) removeExpiredHostBinding(ctx context.Context, host string, 
 	c.removeHostBindingWithLock(host, key, owned)
 }
 
+// A replacement can temporarily remove the only host serving an application.
+// Wait until restoration has finished before dropping its Ensure marker.
+func (c *Controller) pruneWithdrawn(old *managedHost) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key := range old.bindings {
+		if len(c.ownersByKey[key]) == 0 {
+			delete(c.persistent, key)
+		}
+	}
+}
+
+// Publish ownership and both indexes together, including on rollback. A
+// lease refresh can change the effective deadline of every sibling binding.
+func (c *Controller) setHostLocked(host string, next *managedHost) {
+	if old := c.owned[host]; old != nil {
+		for key := range old.bindings {
+			if next != nil {
+				if _, kept := next.bindings[key]; kept {
+					continue
+				}
+			}
+			delete(c.ownersByKey[key], host)
+			if len(c.ownersByKey[key]) == 0 {
+				delete(c.ownersByKey, key)
+			}
+			c.removeDeadlineLocked(bindingRef{host, key})
+		}
+	}
+	if next == nil {
+		delete(c.owned, host)
+	} else {
+		c.owned[host] = next
+		for key := range next.bindings {
+			if c.ownersByKey[key] == nil {
+				c.ownersByKey[key] = make(map[string]struct{})
+			}
+			c.ownersByKey[key][host] = struct{}{}
+			c.updateDeadlineLocked(bindingRef{host, key})
+		}
+	}
+	c.scheduleReapLocked()
+}
+
+func (c *Controller) removeDeadlineLocked(ref bindingRef) {
+	if e := c.deadlines[ref]; e != nil {
+		c.reapHeap.remove(e)
+		delete(c.deadlines, ref)
+	}
+}
+
+func (c *Controller) updateDeadlineLocked(ref bindingRef) {
+	if len(c.watchOwners[ref.key]) != 0 {
+		c.removeDeadlineLocked(ref)
+		return
+	}
+	h := c.owned[ref.host]
+	b := h.bindings[ref.key]
+	at := effectiveBindingExpiry(b, h.lease)
+	if e := c.deadlines[ref]; e != nil {
+		e.expires, e.sequence = at, b.gen
+		heap.Fix(&c.reapHeap, e.index)
+		return
+	}
+	e := &expiry[bindingRef]{key: ref, expires: at, sequence: b.gen}
+	c.deadlines[ref] = e
+	heap.Push(&c.reapHeap, e)
+}
+
+func (c *Controller) updateWatchDeadlinesLocked(key bindingKey) {
+	for host := range c.ownersByKey[key] {
+		c.updateDeadlineLocked(bindingRef{host, key})
+	}
+	c.scheduleReapLocked()
+}
+
 // scheduleReapLocked arms a single controller reaper timer for the earliest
 // Ensure-only (unwatched) effective binding deadline so expired object graphs
 // are reclaimed even when no further Ensure or Watch calls occur.
@@ -1955,16 +2030,7 @@ func (c *Controller) scheduleReapLocked() {
 	if c.closed || c.ctx.Err() != nil {
 		return
 	}
-	var earliest time.Time
-	for _, owned := range c.owned {
-		for key, b := range owned.bindings {
-			if len(c.watchOwners[key]) > 0 {
-				continue
-			}
-			earliest = earlier(earliest, effectiveBindingExpiry(b, owned.lease))
-		}
-	}
-	if earliest.IsZero() {
+	if len(c.reapHeap) == 0 {
 		if c.reapTimer != nil {
 			c.reapTimer.Stop()
 			c.reapTimer = nil
@@ -1972,6 +2038,7 @@ func (c *Controller) scheduleReapLocked() {
 		}
 		return
 	}
+	earliest := c.reapHeap[0].expires
 	if c.reapTimer != nil && c.reapAt.Equal(earliest) {
 		return
 	}
@@ -1980,12 +2047,14 @@ func (c *Controller) scheduleReapLocked() {
 	}
 	delay := max(earliest.Sub(c.discoverer.cfg.Now()), time.Millisecond)
 	c.reapAt = earliest
+	c.reapGen++
+	gen := c.reapGen
 	onFire := func() {
 		if !c.beginOp() {
 			return
 		}
 		defer c.endOp()
-		c.reapExpired()
+		c.reapExpiredWithContext(c.ctx, gen)
 	}
 	if c.policy.Clock != nil {
 		c.reapTimer = c.policy.Clock.AfterFunc(delay, onFire)
@@ -1994,74 +2063,51 @@ func (c *Controller) scheduleReapLocked() {
 	}
 }
 
-func (c *Controller) reapExpiredKeys(ctx context.Context) {
-	c.reapExpiredWithContext(ctx)
-}
-
-func (c *Controller) reapExpired() {
-	c.reapExpiredWithContext(c.ctx)
-}
-
-func (c *Controller) reapExpiredWithContext(ctx context.Context) {
-	now := c.discoverer.cfg.Now()
-	type expiredItem struct {
-		host string
-		key  bindingKey
-		gen  uint64
-	}
-	var expired []expiredItem
+// Generation zero denotes an opportunistic sweep by Ensure or Watch. A
+// stopped timer may already be running when its replacement is installed.
+func (c *Controller) reapExpiredWithContext(ctx context.Context, gen uint64) {
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || gen != 0 && (c.reapTimer == nil || gen != c.reapGen) {
 		c.mu.Unlock()
 		return
 	}
-	if ctx == c.ctx {
+	if gen != 0 {
 		c.reapTimer = nil
 		c.reapAt = time.Time{}
 	}
 	beforeRemove := c.testReapBeforeRemove
-	for host, owned := range c.owned {
-		for key, b := range owned.bindings {
-			if len(c.watchOwners[key]) > 0 {
-				continue
-			}
-			if !now.Before(effectiveBindingExpiry(b, owned.lease)) {
-				expired = append(expired, expiredItem{host: host, key: key, gen: b.gen})
-			}
-		}
+	now := c.discoverer.cfg.Now()
+	var expired []*expiry[bindingRef]
+	for c.reapHeap.due(now) {
+		e := heap.Pop(&c.reapHeap).(*expiry[bindingRef])
+		delete(c.deadlines, e.key)
+		expired = append(expired, e)
 	}
+	c.scheduleReapLocked()
 	c.mu.Unlock()
-
-	sort.Slice(expired, func(i, j int) bool {
-		if expired[i].host != expired[j].host {
-			return expired[i].host < expired[j].host
-		}
-		if expired[i].key.realm != expired[j].key.realm {
-			return expired[i].key.realm < expired[j].key.realm
-		}
-		return expired[i].key.app < expired[j].key.app
-	})
-	lockCtx := c.ctx
-	if ctx != nil {
-		lockCtx = ctx
+	if len(expired) == 0 {
+		return
 	}
-	for _, item := range expired {
-		if ctx != nil && ctx.Err() != nil {
+
+	for _, e := range expired {
+		if ctx.Err() != nil {
 			break
 		}
+		ref := e.key
 		if beforeRemove != nil {
-			beforeRemove(item.host, item.key)
+			beforeRemove(ref.host, ref.key)
 		}
-		c.removeExpiredHostBinding(lockCtx, item.host, item.key, item.gen)
+		c.removeExpiredHostBinding(ctx, ref.host, ref.key, e.sequence)
 	}
-
+	// Cancellation while waiting for a host gate or a lease extension can
+	// leave a popped binding alive. Restore only those still missing.
 	c.mu.Lock()
-	for key := range c.persistent {
-		if len(c.watchOwners[key]) == 0 && !c.ownsLocked(key) {
-			delete(c.persistent, key)
+	for _, e := range expired {
+		ref := e.key
+		if _, ok := c.ownersByKey[ref.key][ref.host]; ok && c.deadlines[ref] == nil {
+			c.updateDeadlineLocked(ref)
 		}
 	}
-	c.reapAt = time.Time{}
 	c.scheduleReapLocked()
 	c.mu.Unlock()
 }
@@ -2091,6 +2137,7 @@ func (c *Controller) Close(ctx context.Context) error {
 		if c.reapTimer != nil {
 			c.reapTimer.Stop()
 			c.reapTimer = nil
+			c.reapAt = time.Time{}
 		}
 		c.mu.Unlock()
 		c.cancel()
@@ -2104,6 +2151,9 @@ func (c *Controller) Close(ctx context.Context) error {
 				delete(c.owned, host)
 				c.retireLease(owned.lease)
 			}
+			clear(c.ownersByKey)
+			clear(c.deadlines)
+			c.reapHeap = nil
 			clear(c.inFlightHosts)
 			clear(c.publishingHosts)
 			clear(c.persistent)

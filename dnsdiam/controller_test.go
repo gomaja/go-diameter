@@ -703,7 +703,8 @@ func TestControllerZeroTTLWithdrawsOnlyAffectedApplication(t *testing.T) {
 	}
 }
 
-func TestControllerDefaultRoutePrecedesDNS(t *testing.T) {
+func defaultRouteFixture(t *testing.T) (*peer.Manager, *controllerResolver) {
+	t.Helper()
 	defaultPeer := controllerPeer(t, "default.example.net", "example.net")
 	discoveredPeer := controllerPeer(t, "app1.other.example.net", "other.example.net")
 	m := controllerManager(t, time.Now,
@@ -720,6 +721,11 @@ func TestControllerDefaultRoutePrecedesDNS(t *testing.T) {
 	controllerAwait(t, func() bool { return m.HasRoute("other.example.net", 4) })
 
 	r := &controllerResolver{targets: []controllerTarget{discoveredPeer}, ttl: 60, now: time.Now}
+	return m, r
+}
+
+func TestControllerDefaultRoutePrecedesDNS(t *testing.T) {
+	m, r := defaultRouteFixture(t)
 	c := controllerFixture(t, m, r, nil)
 
 	// Eligible static DefaultRealm route for app 4 satisfies Ensure without DNS.
@@ -740,4 +746,141 @@ func TestControllerDefaultRoutePrecedesDNS(t *testing.T) {
 	if r.queries.Load() == 0 || !m.HasRoute("other.example.net", 1) {
 		t.Fatalf("app 1 did not discover route: queries=%d hasRoute=%v", r.queries.Load(), m.HasRoute("other.example.net", 1))
 	}
+}
+
+func TestControllerRequireExactRoute(t *testing.T) {
+	m, r := defaultRouteFixture(t)
+	// Opting into exact routes bypasses the eligible default for app 4.
+	d, err := New(Config{Resolver: r, Now: r.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorizeFixture, RequireExactRoute: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = exact.Close(context.Background()) }()
+	if err := exact.Ensure(t.Context(), "other.example.net", 4); err != nil {
+		t.Fatal(err)
+	}
+	if r.queries.Load() == 0 || !m.HasExactRoute("other.example.net", 4) {
+		t.Fatal("exact route policy did not discover app 4")
+	}
+	queries := r.queries.Load()
+	if err := exact.Ensure(t.Context(), "other.example.net", 4); err != nil || r.queries.Load() != queries {
+		t.Fatalf("eligible exact route did not suppress discovery: %v", err)
+	}
+}
+
+func TestControllerReaperIndexesAndTimerReplacement(t *testing.T) {
+	var nanos atomic.Int64
+	nanos.Store(time.Now().UnixNano())
+	now := func() time.Time { return time.Unix(0, nanos.Load()) }
+	clock := &scriptClock{}
+	target := controllerPeer(t, "indexed.example.net", "example.net")
+	m := controllerManager(t, now, nil, nil)
+	r := &controllerResolver{targets: []controllerTarget{target}, ttl: 60, now: now}
+	d, err := New(Config{Resolver: r, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan RefreshEvent, 1)
+	c, err := NewController(d, m, Policy{External: developmentProtection(), Authorize: authorizeFixture, Clock: clock, OnRefresh: func(e RefreshEvent) { events <- e }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	check := func(owners, deadlines int) {
+		t.Helper()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if len(c.ownersByKey) != owners || len(c.deadlines) != deadlines || len(c.reapHeap) != deadlines {
+			t.Fatalf("owners=%v deadlines=%d heap=%d, want %d/%d", c.ownersByKey, len(c.deadlines), len(c.reapHeap), owners, deadlines)
+		}
+		for key, hosts := range c.ownersByKey {
+			if _, ok := hosts[target.host]; !ok || !c.ownsLocked(key) {
+				t.Fatalf("no owner for %v", key)
+			}
+			e := c.deadlines[bindingRef{target.host, key}]
+			if (e == nil) != (len(c.watchOwners[key]) > 0) {
+				t.Fatalf("watch deadline mismatch for %v", key)
+			}
+		}
+		for j, e := range c.reapHeap {
+			host := c.owned[e.key.host]
+			b := host.bindings[e.key.key]
+			if e.index != j || c.deadlines[e.key] != e || e.sequence != b.gen || !e.expires.Equal(effectiveBindingExpiry(b, host.lease)) {
+				t.Fatalf("stale heap item %+v", e)
+			}
+		}
+		if deadlines == 0 {
+			if c.reapTimer != nil || !c.reapAt.IsZero() {
+				t.Fatal("timer still armed")
+			}
+		} else if c.reapTimer == nil || !c.reapAt.Equal(c.reapHeap[0].expires) {
+			t.Fatal("wrong next deadline")
+		}
+	}
+	ensure := func(app uint32) {
+		t.Helper()
+		if err := c.Ensure(t.Context(), "example.net", app); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ensure(4)
+	check(1, 1)
+	first := c.reapTimer.(*scriptTimer)
+	nanos.Add(int64(time.Second))
+	if err := controllerRefresh(t, c, 4); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 1)
+	replacement, at, gen := c.reapTimer, c.reapAt, c.reapGen
+	if replacement == first || !first.stopped.Load() {
+		t.Fatal("refresh did not replace timer")
+	}
+	first.f() // Stop raced with a callback that was already dispatched.
+	if c.reapTimer != replacement || !c.reapAt.Equal(at) || c.reapGen != gen {
+		t.Fatal("stale callback changed replacement timer")
+	}
+	ensure(1)
+	check(2, 2)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Watch(ctx, Request{Realm: "example.net", ApplicationID: 4, Transports: []Transport{TCP}})
+	}()
+	select {
+	case event := <-events:
+		if event.Err != nil {
+			t.Fatal(event.Err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing initial watch refresh")
+	}
+	check(2, 1)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	check(2, 2)
+	c.removeBinding(bindingKey{"example.net", 1})
+	check(1, 1)
+	nanos.Add(int64(61 * time.Second))
+	// A canceled opportunistic sweep must leave the deadline armed.
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	c.reapExpiredWithContext(canceled, 0)
+	if len(c.reapHeap) != 1 || c.reapTimer == nil {
+		t.Fatal("canceled sweep stranded a deadline")
+	}
+	clock.fireAll()
+	check(0, 0)
+	ensure(4)
+	check(1, 1)
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 0)
 }

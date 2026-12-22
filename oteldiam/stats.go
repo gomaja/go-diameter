@@ -13,7 +13,11 @@ import (
 // A bucket is the finest breakdown available in cumulative Stats. Event
 // labels can be more specific, e.g. a failed handshake includes its reason.
 type bucket struct{ name, class string }
-type progress struct{ delivered, published int64 }
+type progress struct {
+	published int64
+	pending   int64
+	details   samples
+}
 type series struct {
 	name   string
 	labels attribute.Distinct
@@ -34,12 +38,11 @@ func (m *lifecycleMetrics) event(name, class string, n int64, a ...attribute.Key
 	defer m.mu.Unlock()
 	b := bucket{name, class}
 	p := m.counts[b]
-	p.delivered += n
-	// A scrape may have already counted a delayed notification.
-	if p.delivered > p.published {
-		m.totals.add(name, p.delivered-p.published, attribute.NewSet(a...))
-		p.published = p.delivered
+	if p.details == nil {
+		p.details = make(samples)
 	}
+	p.details.add(name, n, attribute.NewSet(a...))
+	p.pending += n
 	m.counts[b] = p
 }
 
@@ -59,103 +62,107 @@ func (s *snapshot) total(name, class string, n uint64, a ...attribute.KeyValue) 
 	s.totals[b] = sample{s.totals[b].value + int64(n), attribute.NewSet(a...)}
 }
 
-func (i *Instrumentation) collect(ctx context.Context, o metric.Observer) error {
-	i.mu.Lock()
-	sources := maps.Clone(i.sources)
-	i.mu.Unlock()
-	s := snapshot{points: make(samples), totals: make(map[bucket]sample)}
-	for src, rt := range sources {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		switch v := src.(type) {
-		case *diam.Runtime:
-			s.runtime(v.Stats())
-		case *diam.Server:
-			// Runtime connections and buffers include attached servers.
-			shared := false
-			if rt != nil {
-				_, shared = sources[rt]
-			}
-			s.server(v, shared)
-		case *peer.Manager:
-			s.manager(v)
-		}
+func newSnapshot() snapshot {
+	return snapshot{points: make(samples), totals: make(map[bucket]sample)}
+}
+
+func (s *snapshot) source(src any, shared bool) {
+	switch v := src.(type) {
+	case *diam.Runtime:
+		s.runtime(v.Stats())
+	case *diam.Server:
+		s.server(v, shared)
+	case *peer.Manager:
+		s.manager(v)
 	}
-	m := i.metrics
-	m.merge(&s)
+}
+
+// Serialize sampling with detach so a collection sees each source exactly
+// once, either in the live set or in the cumulative baseline.
+func (i *Instrumentation) snapshot(ctx context.Context) (snapshot, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.sources == nil {
+		return snapshot{}, nil
+	}
+	s := newSnapshot()
+	maps.DeleteFunc(i.detached, func(_ any, d detachedSource) bool { return !d.alive() })
+	maps.Copy(s.totals, i.baseline)
+	for src, rt := range i.sources {
+		if err := ctx.Err(); err != nil {
+			return snapshot{}, err
+		}
+		// Runtime connections and buffers include attached servers.
+		_, shared := i.sources[rt]
+		s.source(src, shared)
+	}
+	// Once the last transport source detaches, delayed notifications cannot
+	// resurrect its live gauges.
+	s.hasActive = s.hasActive || i.detachedTransport
+	i.metrics.merge(&s)
+	return s, nil
+}
+
+func (i *Instrumentation) collect(ctx context.Context, o metric.Observer) error {
+	s, err := i.snapshot(ctx)
+	if err != nil {
+		return err
+	}
 	for k, v := range s.points {
-		o.ObserveInt64(m.observable[k.name], v.value, metric.WithAttributeSet(v.attrs))
+		o.ObserveInt64(i.metrics.observable[k.name], v.value, metric.WithAttributeSet(v.attrs))
 	}
 	return nil
 }
 
-// Reconcile once per bucket after summing all registered sources. Stats
-// may run ahead of the FIFO or survive a drop. Only the gap is attributed
-// to fallback labels. Published counter series never move backwards.
+// Events describe only the current collection interval. For a snapshot-backed
+// bucket use their breakdown only when it accounts for exactly the increase.
+// Otherwise publish that increase under the snapshot labels and discard the
+// ambiguous details. Late notifications cannot raise the cumulative total.
 func (m *lifecycleMetrics) merge(s *snapshot) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// First account for any newly observed permanent dispatcher drops so their
-	// credit can restore detailed event attribution for reconciled buckets.
 	for b, v := range s.totals {
-		if b.name != ObserverDroppedMetric {
-			continue
-		}
 		p := m.counts[b]
-		if v.value > p.published {
-			gap := v.value - p.published
+		delta := v.value - p.published
+		if b.name == ObserverDroppedMetric && delta > 0 {
 			m.tainted = true
-			m.dropCredits += gap
-			m.totals.add(b.name, gap, v.attrs)
-			p.published = v.value
-			p.delivered = max(p.delivered, v.value)
-			m.counts[b] = p
-		} else if p.published == 0 {
-			m.totals.add(b.name, 0, v.attrs)
 		}
+		switch {
+		case delta > 0 && delta == p.pending:
+			m.publish(p.details)
+		case delta > 0 || p.published == 0:
+			m.totals.add(b.name, max(delta, 0), v.attrs)
+		}
+		p.published = max(p.published, v.value)
+		p.pending = 0
+		clear(p.details)
+		m.counts[b] = p
 	}
-	for b, v := range s.totals {
-		if b.name == ObserverDroppedMetric {
+	for b, p := range m.counts {
+		if p.pending == 0 {
 			continue
 		}
-		p := m.counts[b]
-		if v.value > p.published {
-			gap := v.value - p.published
-			m.totals.add(b.name, gap, v.attrs)
-			p.published = v.value
-			// Permanently dropped notifications will never arrive on the FIFO;
-			// advance delivered up to the drop credit so subsequent events
-			// keep their transport, security, and reason labels.
-			if m.dropCredits > 0 && p.delivered < p.published {
-				credit := min(p.published-p.delivered, m.dropCredits)
-				p.delivered += credit
-				m.dropCredits -= credit
-			}
-			m.counts[b] = p
-		} else if p.published == 0 {
-			m.totals.add(b.name, 0, v.attrs)
+		// Dispatcher reports have no owner. The per-owner snapshots already
+		// include these drops and failures, even if delivery was delayed.
+		if len(s.totals) == 0 || b.name != ObserverDroppedMetric && b.name != ObserverFailuresMetric {
+			m.publish(p.details)
+			p.published += p.pending
 		}
+		p.pending = 0
+		clear(p.details)
+		m.counts[b] = p
 	}
-	// Dispatchers report their combined loss as LayerObservation without
-	// identifying the owner. Prefer the per-owner counters when available.
-	for key, value := range m.totals {
-		if key.name == ObserverDroppedMetric || key.name == ObserverFailuresMetric {
-			if layer, _ := value.attrs.Value(LayerKey); layer.AsString() == "observation" && s.hasObserverTotal(key.name) {
-				continue
-			}
-		}
-		s.points[key] = value
-	}
+	maps.Copy(s.points, m.totals)
 	m.active(s, ConnectionsActiveMetric, s.connections)
 	m.active(s, HandshakesActiveMetric, s.handshakes)
 	if s.hasActive && s.connections == 0 && s.handshakes == 0 {
 		m.tainted = false
 	}
-	if m.hasDTLS {
-		phase := PhaseKey.String("record")
-		s.gauge(DTLSRecordsBufferedMetric, m.dtlsRecords, phase)
-		s.gauge(DTLSBufferedBytesMetric, m.dtlsBytes, phase)
+}
+
+func (m *lifecycleMetrics) publish(details samples) {
+	for key, v := range details {
+		m.totals.add(key.name, v.value, v.attrs)
 	}
 }
 
@@ -206,8 +213,12 @@ func (s *snapshot) server(server *diam.Server, shared bool) {
 }
 
 func (s *snapshot) manager(m *peer.Manager) {
-	v := m.Stats()
-	for _, p := range m.Peers() {
+	s.peerMetrics(m.MetricsSnapshot())
+}
+
+func (s *snapshot) peerMetrics(snap peer.MetricsSnapshot) {
+	v := snap.Stats
+	for p, n := range snap.PeerCounts {
 		state := "connecting"
 		switch p.State {
 		case peer.IOpen, peer.ROpen:
@@ -217,8 +228,15 @@ func (s *snapshot) manager(m *peer.Manager) {
 		case peer.Closed:
 			state = "closed"
 		}
-		s.gauge(PeerCountMetric, 1, StateKey.String(state), SecurityKindKey.String(securityName(p.Transport, p.SecuritySummary.Kind)), DynamicKey.Bool(p.Dynamic))
+		s.gauge(PeerCountMetric, int64(n), StateKey.String(state), TransportKey.String(transportName(p.Transport)),
+			SecurityKindKey.String(securityName(p.Transport, p.SecurityKind)), DynamicKey.Bool(p.Dynamic))
 	}
+	s.gauge(PeerPolicyExcludedMetric, int64(v.PolicyExcludedPeers))
+	s.gauge(PeerRecoveringMetric, int64(v.RecoveringPeers))
+	s.gauge(PeerPendingAttemptsMetric, int64(v.PendingAttempts))
+	s.gauge(QueueDepthMetric, int64(v.RetryQueueDepth), LayerKey.String("peer"), QueueKey.String("retry"))
+	s.total(PeerRetryRejectionsMetric, "", v.RetryQueueRejections)
+	s.total(PeerCallbackDropsMetric, "", v.CallbackDrops)
 	s.gauge(PeerSessionsMetric, int64(v.ActiveSessions))
 	s.gauge(PeerPendingRequestsMetric, int64(v.PendingRequests))
 	o, r := OutcomeKey.String("unknown"), ReasonKey.String("unknown")
@@ -226,25 +244,18 @@ func (s *snapshot) manager(m *peer.Manager) {
 	s.total(PeerFailoversMetric, "", v.Failovers, o, r)
 	d := v.Duplicates
 	s.gauge(DuplicateEntriesMetric, int64(d.InFlight), StateKey.String("in_flight"))
-	s.gauge(DuplicateEntriesMetric, int64(d.Entries-d.InFlight), StateKey.String("completed"))
+	s.gauge(DuplicateEntriesMetric, int64(d.Replayable), StateKey.String("replayable"))
+	s.gauge(DuplicateEntriesMetric, int64(d.Tombstones), StateKey.String("tombstone"))
 	s.gauge(DuplicateBytesMetric, int64(d.RetainedBytes))
 	s.gauge(DuplicateWaitersMetric, int64(d.Waiters))
 	for op, n := range map[string]uint64{
-		"hit": d.Hits, "miss": d.Misses, "evicted": d.Evictions,
+		"hit": d.Hits, "miss": d.Misses, "admission_rejected": d.AdmissionRejections,
+		"expired": d.Expirations, "answer_evicted": d.AnswerEvictions,
 		"waiter_rejected": d.WaiterRejections, "replay": d.Replays, "replay_failed": d.ReplayFailures,
 	} {
 		s.total(DuplicateOperationsMetric, op, n, OutcomeKey.String(op))
 	}
 	s.observer("peer", v.ObserverDrops, v.ObserverFailures)
-}
-
-func (s *snapshot) hasObserverTotal(name string) bool {
-	for _, layer := range []string{"server", "runtime", "peer"} {
-		if s.totals[bucket{name, layer}].value > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func (m *lifecycleMetrics) activity(name string, delta int64, a ...attribute.KeyValue) {

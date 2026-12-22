@@ -164,6 +164,11 @@ type Policy struct {
 	Authorize           func(Candidate, diam.Conn, *smpeer.Metadata) error
 	AllowRealm          func(requested, actual string) bool
 
+	// RequireExactRoute prevents a default route alone from suppressing DNS
+	// discovery. By default any eligible configured route takes precedence
+	// (RFC 6733 §5.2).
+	RequireExactRoute bool
+
 	// TargetPeers sets the desired number of discovered peers acquired per
 	// (realm, application) binding by Controller. Zero defaults to 2; values
 	// above 64 are rejected by NewController.

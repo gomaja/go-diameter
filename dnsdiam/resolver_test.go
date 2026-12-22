@@ -755,3 +755,66 @@ func TestResolverFailureSuppressionSurvivesNegativeCacheChurn(t *testing.T) {
 		t.Fatalf("post-suppression failAQueries = %d, want 2", failAQueries.Load())
 	}
 }
+
+func TestResolverIndexedExpiryAtCapacity(t *testing.T) {
+	now := time.Unix(1, 0)
+	var queries atomic.Int32
+	addr := authoritative(t, func(q *dns.Msg, _ string) *dns.Msg {
+		queries.Add(1)
+		r := reply(q)
+		r.Rcode = dns.RcodeServerFailure
+		return r
+	})
+	r := adapter(t, addr, DNSConfig{Network: "tcp", Attempts: 1, MaxCacheEntries: 3, Now: func() time.Time { return now }}).(*dnsResolver)
+	key := func(name string) dnsKey { return dnsKey{name + ".test.", TypeA} }
+	short, long := now.Add(time.Second), now.Add(time.Minute)
+	r.putFailLocked(key("live"), ErrDNS, long)
+	r.putFailLocked(key("early"), ErrDNS, short)
+	r.inFlight[key("busy")] = &dnsInFlight{}
+	// RFC 9520 §3.2 reserves a failure slot even for an unfinished query.
+	if _, err := r.Lookup(t.Context(), "new.test", TypeA); !errors.Is(err, ErrLimit) || queries.Load() != 0 {
+		t.Fatalf("admitted past reservation: %v, queries=%d", err, queries.Load())
+	}
+	now = short
+	if _, err := r.Lookup(t.Context(), "new.test", TypeA); !errors.Is(err, ErrDNS) || queries.Load() != 1 {
+		t.Fatalf("expired failure blocked admission: %v, queries=%d", err, queries.Load())
+	}
+	if len(r.failExpiryHeap) != 2 || r.failCache[key("early")] != nil || r.failCache[key("live")] == nil || r.failExpiryHeap[0].key != key("new") {
+		t.Fatal("wrong protected failure set after reclamation")
+	}
+	delete(r.inFlight, key("busy"))
+	r.putFailLocked(key("third"), ErrDNS, long)
+	now = now.Add(time.Second)
+	r.putFailLocked(key("fourth"), ErrDNS, long)
+	if len(r.failCache) != 3 || r.failCache[key("new")] != nil || r.failExpiryHeap[0].key != key("live") {
+		t.Fatal("failure insertion did not reclaim by deadline and sequence")
+	}
+	for i, e := range r.failExpiryHeap {
+		if e.index != i || &r.failCache[e.key].expiry != e {
+			t.Fatalf("bad failure index %d", i)
+		}
+	}
+
+	put := func(name string, at time.Time) { r.putNegCacheLocked(key(name), Answer{RCode: RCodeNameError}, at) }
+	put("oldest", long)
+	put("middle", long)
+	put("recent", long)
+	put("recent", now.Add(time.Second))
+	if len(r.negExpiryHeap) != 3 || r.negExpiryHeap[0].key != key("recent") {
+		t.Fatal("refresh did not update heap in place")
+	}
+	now = now.Add(time.Second)
+	put("next", long)
+	if r.cache[key("recent")] != nil || r.lru.Back() != r.cache[key("oldest")] {
+		t.Fatal("expired MRU displaced a live LRU entry")
+	}
+	put("last", long)
+	if r.cache[key("oldest")] != nil || r.lru.Back() != r.cache[key("middle")] || len(r.negExpiryHeap) != 3 {
+		t.Fatal("live LRU order lost")
+	}
+	for i, e := range r.negExpiryHeap {
+		if e.index != i || &r.cache[e.key].Value.(*dnsCacheEntry).expiry != e {
+			t.Fatalf("bad negative index %d", i)
+		}
+	}
+}

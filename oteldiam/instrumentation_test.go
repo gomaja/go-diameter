@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
@@ -80,18 +81,21 @@ func TestInstrumentationRegistration(t *testing.T) {
 	}
 	defer r.Close()
 	s, m := &diam.Server{}, &peer.Manager{}
-	if i.RegisterServer(nil) == nil || i.RegisterRuntime(nil) == nil || i.RegisterManager(nil) == nil {
+	_, serverErr := i.RegisterServer(nil)
+	_, runtimeErr := i.RegisterRuntime(nil)
+	_, managerErr := i.RegisterManager(nil)
+	if serverErr == nil || runtimeErr == nil || managerErr == nil {
 		t.Fatal("nil source accepted")
 	}
-	for _, register := range []func() error{
-		func() error { return i.RegisterServer(s) },
-		func() error { return i.RegisterRuntime(r) },
-		func() error { return i.RegisterManager(m) },
+	for _, register := range []func() (func(), error){
+		func() (func(), error) { return i.RegisterServer(s) },
+		func() (func(), error) { return i.RegisterRuntime(r) },
+		func() (func(), error) { return i.RegisterManager(m) },
 	} {
-		if err := register(); err != nil {
-			t.Fatal(err)
-		}
-		if register() == nil {
+		stop, err := register()
+		mustOK(t, err)
+		defer stop()
+		if _, err := register(); err == nil {
 			t.Fatal("duplicate accepted")
 		}
 	}
@@ -112,12 +116,15 @@ func TestInstrumentationRegistration(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
-			_ = i.RegisterServer(&diam.Server{})
+			_, _ = i.RegisterServer(&diam.Server{})
 			i.Observer().Observe(diam.Event{Kind: diam.EventAccepted})
 		})
 	}
 	wg.Wait()
-	if i.RegisterServer(&diam.Server{}) == nil || i.RegisterManager(&peer.Manager{}) == nil || i.RegisterRuntime(r) == nil {
+	_, serverErr = i.RegisterServer(&diam.Server{})
+	_, runtimeErr = i.RegisterRuntime(r)
+	_, managerErr = i.RegisterManager(&peer.Manager{})
+	if serverErr == nil || runtimeErr == nil || managerErr == nil {
 		t.Fatal("accepted after Close")
 	}
 	if got := collectMetrics(t, reader); got["diameter.peer.pending.requests"].Name != "" || got["diameter.transport.connections.active"].Name != "" {
@@ -243,7 +250,7 @@ func TestInstrumentationEvents(t *testing.T) {
 		diam.EventDialStarted, diam.EventDialFailed, diam.EventHandshakeStarted, diam.EventHandshakeCompleted, diam.EventCapabilitiesStarted, diam.EventCapabilitiesFailed,
 		diam.EventRejected, diam.EventClosed, diam.EventAssociationRestarted, diam.EventAssociationAborted, diam.EventStreamCountChanged, diam.EventSecurityGenerationRetired,
 		diam.EventAuthNegotiationFailed, diam.EventRecordLimitReached, diam.EventMessageRejected, diam.EventAdmissionRejected,
-		diam.EventPeerReconnectScheduled, diam.EventPeerFailover, diam.EventWatchdogSuspect, diam.EventDuplicateWaiterRejected,
+		diam.EventPeerReconnectScheduled, diam.EventPeerFailover, diam.EventWatchdogSuspect, diam.EventDuplicateWaiterRejected, diam.EventDuplicateAdmissionRejected,
 		diam.EventObserverDropped, diam.EventObserverFailed,
 	} {
 		e.Kind = k
@@ -267,8 +274,8 @@ func TestInstrumentationEvents(t *testing.T) {
 	checkPoint(t, ms, "diameter.sctp.association.restarts", 1, dir, sec)
 	checkPoint(t, ms, "diameter.sctp.association.aborts", 1, reason)
 	checkPoint(t, ms, "diameter.dtls.auth.failures", 1, reason)
-	checkPoint(t, ms, "diameter.dtls.records.buffered", 8, PhaseKey.String("record"))
-	checkPoint(t, ms, "diameter.dtls.buffered.bytes", 512, PhaseKey.String("record"))
+	checkPoint(t, ms, DTLSRecordLimitReachedMetric, 1, PhaseKey.String("record"))
+	checkPoint(t, ms, DuplicateOperationsMetric, 1, OutcomeKey.String("admission_rejected"))
 	checkPoint(t, ms, "diameter.transport.messages.rejected", 1, tr, dir, reason)
 	checkPoint(t, ms, "diameter.runtime.limit.rejections", 1, ResourceKey.String("handlers"), reason)
 	checkPoint(t, ms, "diameter.peer.reconnects", 1, OutcomeKey.String("unknown"), reason)
@@ -277,7 +284,7 @@ func TestInstrumentationEvents(t *testing.T) {
 	checkPoint(t, ms, "diameter.peer.duplicate.operations", 1, OutcomeKey.String("waiter_rejected"))
 	checkPoint(t, ms, "diameter.observer.dropped", 8, LayerKey.String("dtls"))
 	checkPoint(t, ms, "diameter.observer.failures", 8, LayerKey.String("dtls"))
-	for name, want := range map[string]int64{"diameter.sctp.streams.negotiated": 8, "diameter.transport.message.size": 512} {
+	for name, want := range map[string]int64{DTLSRecordsBufferedMetric: 8, DTLSBufferedBytesMetric: 512, "diameter.sctp.streams.negotiated": 8, "diameter.transport.message.size": 512} {
 		d, ok := ms[name].Data.(metricdata.Histogram[int64])
 		if !ok || len(d.DataPoints) != 1 || d.DataPoints[0].Sum != want || d.DataPoints[0].Count != 1 {
 			t.Errorf("%s: %v", name, d)
@@ -439,9 +446,15 @@ func TestInstrumentationOwners(t *testing.T) {
 	})))
 	server := &diam.Server{Dict: d, DecodeLimits: diam.DecodeLimits{MaxMessageBytes: 512}}
 	mustOK(t, m.BindServer(server))
-	mustOK(t, i.RegisterServer(server))
-	mustOK(t, i.RegisterRuntime(rt))
-	mustOK(t, i.RegisterManager(m))
+	stopServer, err := i.RegisterServer(server)
+	mustOK(t, err)
+	defer stopServer()
+	stopRuntime, err := i.RegisterRuntime(rt)
+	mustOK(t, err)
+	defer stopRuntime()
+	stopManager, err := i.RegisterManager(m)
+	mustOK(t, err)
+	defer stopManager()
 	serverTLS, clientTLS := mutualTLS(t)
 	listener := &pipeListener{pending: make(chan net.Conn, 2), done: make(chan struct{})}
 	done := make(chan error, 1)
@@ -458,7 +471,9 @@ func TestInstrumentationOwners(t *testing.T) {
 	answers := make(chan *diam.Message, 4)
 	client := &diam.Server{Dict: d, Observer: i.Observer(), Handler: diam.HandlerFunc(func(_ diam.Conn, r *diam.Message) { answers <- r })}
 	defer func() { _ = client.Close() }()
-	mustOK(t, i.RegisterServer(client))
+	stopClient, err := i.RegisterServer(client)
+	mustOK(t, err)
+	defer stopClient()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	c, err := client.DialWithContext(ctx, func(context.Context) (net.Conn, error) { return tls.Client(b, clientTLS), nil })
@@ -488,13 +503,16 @@ func TestInstrumentationOwners(t *testing.T) {
 	mustOK(t, err)
 	realm.Data = datatype.DiameterIdentity("example.net")
 	exchange(cer)
-	for hop := uint32(1); hop <= 2; hop++ {
+	reAuth := func(hop uint32) {
+		t.Helper()
 		req := diam.NewMessage(diam.ReAuth, diam.RequestFlag|diam.ProxiableFlag, 1, hop, 987654, d)
 		req.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("client.example.net")))
 		req.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example.net")))
 		req.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String("secret-session")))
 		exchange(req)
 	}
+	reAuth(1)
+	reAuth(2)
 	waitFor(t, "duplicate replay", func() bool { return m.Stats().Duplicates.Replays == 1 })
 	if calls.Load() != 1 {
 		t.Fatalf("handler called %d times", calls.Load())
@@ -520,10 +538,10 @@ func TestInstrumentationOwners(t *testing.T) {
 		checkPoint(t, ms, ConnectionsActiveMetric, 1, TransportKey.String("tls_tcp"), DirectionKey.String(direction), SecurityKindKey.String("tls"))
 	}
 	checkPoint(t, ms, "diameter.runtime.limit.rejections", 1, ResourceKey.String("connections"), ReasonKey.String("capacity"))
-	checkPoint(t, ms, "diameter.peer.count", 1, StateKey.String("open"), SecurityKindKey.String("tls"), DynamicKey.Bool(false))
+	checkPoint(t, ms, "diameter.peer.count", 1, StateKey.String("open"), TransportKey.String("tls_tcp"), SecurityKindKey.String("tls"), DynamicKey.Bool(false))
 	checkPoint(t, ms, "diameter.peer.sessions.active", 1)
 	checkPoint(t, ms, "diameter.peer.pending.requests", 0)
-	checkPoint(t, ms, "diameter.peer.duplicate.entries", 1, StateKey.String("completed"))
+	checkPoint(t, ms, "diameter.peer.duplicate.entries", 1, StateKey.String("replayable"))
 	checkPoint(t, ms, "diameter.peer.duplicate.bytes", int64(m.Stats().Duplicates.RetainedBytes))
 	checkPoint(t, ms, "diameter.peer.duplicate.waiters", 0)
 	for _, op := range []string{"hit", "miss", "replay"} {
@@ -541,12 +559,27 @@ func TestInstrumentationOwners(t *testing.T) {
 	spanCounts := make(map[string]int)
 	for _, span := range sr.Ended() {
 		spanCounts[span.Name()]++
+		if span.Name() == "diameter.capabilities.exchange" && !span.EndTime().After(span.StartTime()) {
+			t.Fatalf("capabilities exchange duration = %v", span.EndTime().Sub(span.StartTime()))
+		}
 		if span.Name() == "diameter.transport.handshake" {
 			wantAttrs(t, span, SecurityKindKey.String("tls"), SecurityVersionKey.String("tls1.3"), NetworkTransportKey.String("tcp"))
 		}
 	}
 	if spanCounts["diameter.transport.handshake"] != 2 || spanCounts["diameter.transport.dial"] != 1 || spanCounts["diameter.capabilities.exchange"] != 1 {
 		t.Fatalf("lifecycle spans: %v", spanCounts)
+	}
+	// A replay between collection and detach must reach the final baseline.
+	reAuth(3)
+	waitFor(t, "second replay", func() bool { return m.MetricsSnapshot().Stats.Duplicates.Replays == 2 })
+	stopManager()
+	stopManager()
+	ms = collectMetrics(t, reader)
+	if ms[PeerSessionsMetric].Name != "" || ms[PeerCountMetric].Name != "" {
+		t.Fatal("detached manager still contributes live gauges")
+	}
+	for op, want := range map[string]int64{"hit": 2, "miss": 1, "replay": 2} {
+		checkPoint(t, ms, DuplicateOperationsMetric, want, OutcomeKey.String(op))
 	}
 	// The declared size alone exceeds the receiver's limit (RFC 6733 §3, verified erratum 3805).
 	header, err := diam.NewRequest(diam.DeviceWatchdog, 0, d).Serialize()
@@ -586,8 +619,12 @@ func TestInstrumentationObserverSaturation(t *testing.T) {
 	})
 	s := &diam.Server{Runtime: rt, Logger: slog.New(slog.DiscardHandler)}
 	defer func() { _ = s.Close() }()
-	mustOK(t, i.RegisterRuntime(rt))
-	mustOK(t, i.RegisterServer(s))
+	stopRuntime, err := i.RegisterRuntime(rt)
+	mustOK(t, err)
+	defer stopRuntime()
+	stopServer, err := i.RegisterServer(s)
+	mustOK(t, err)
+	defer stopServer()
 	a, b := net.Pipe()
 	defer func() { _ = b.Close() }()
 	c, err := s.DialWithContext(t.Context(), func(context.Context) (net.Conn, error) { return a, nil })
@@ -714,11 +751,15 @@ func TestInstrumentationTraceOnly(t *testing.T) {
 func TestInstrumentationTaintedActiveBreakdownFallsBackAfterDrop(t *testing.T) {
 	i, reader, _ := newScope(t)
 	srv := &diam.Server{}
-	mustOK(t, i.RegisterServer(srv))
+	stopServer, err := i.RegisterServer(srv)
+	mustOK(t, err)
+	defer stopServer()
 
 	a, b := net.Pipe()
 	defer func() { _ = a.Close(); _ = b.Close() }()
-	c, err := srv.NewConn(a)
+	ep, err := diam.NewTCP(diam.Address{Host: "localhost"}, diam.AllowUnprotectedDevelopment)
+	mustOK(t, err)
+	c, err := srv.AdoptConn(t.Context(), a, ep, diam.RoleServer)
 	mustOK(t, err)
 	// Simulate an accepted TCP connection followed by an observer drop while
 	// authoritative Connections == 1.
@@ -740,7 +781,7 @@ func TestInstrumentationTaintedActiveBreakdownFallsBackAfterDrop(t *testing.T) {
 	checkPoint(t, ms, ConnectionsActiveMetric, 0, TransportKey.String("unknown"), DirectionKey.String("unknown"), SecurityKindKey.String("unknown"))
 	a2, b2 := net.Pipe()
 	defer func() { _ = a2.Close(); _ = b2.Close() }()
-	c2, err := srv.NewConn(a2)
+	c2, err := srv.AdoptConn(t.Context(), a2, ep, diam.RoleClient)
 	mustOK(t, err)
 	defer c2.Close()
 	i.Observer().Observe(diam.Event{Kind: diam.EventDialCompleted, Transport: diam.TLSOverTCP, Direction: diam.DirectionOutbound, Outcome: diam.OutcomeSuccess, Security: diam.SecuritySummary{Kind: diam.SecurityTLS}})
@@ -748,18 +789,210 @@ func TestInstrumentationTaintedActiveBreakdownFallsBackAfterDrop(t *testing.T) {
 	checkPoint(t, ms, ConnectionsActiveMetric, 1, TransportKey.String("tls_tcp"), DirectionKey.String("outbound"), SecurityKindKey.String("tls"))
 }
 
-func TestInstrumentationRestoresAttributionAfterDrop(t *testing.T) {
-	i, reader, _ := newScope(t)
-	// Simulate 1 dropped handshake failure followed by reconciliation, then a
-	// normal detailed handshake failure. The subsequent failure must retain its
-	// detailed security/reason labels instead of being discarded into fallbacks.
-	i.Observer().Observe(diam.Event{Kind: diam.EventObserverDropped, Layer: diam.LayerObservation, Current: 1})
-	s := snapshot{points: make(samples), totals: make(map[bucket]sample)}
-	s.total(HandshakesMetric, "failure", 1, SecurityKindKey.String("unknown"), OutcomeKey.String("failure"), ReasonKey.String("unknown"))
-	i.metrics.merge(&s)
-	i.Observer().Observe(diam.Event{Kind: diam.EventHandshakeFailed, Transport: diam.TLSOverTCP, Security: diam.SecuritySummary{Kind: diam.SecurityTLS}, Outcome: diam.OutcomeFailure, Reason: diam.ReasonIdentityMismatch})
+func TestInstrumentationDropIsolation(t *testing.T) {
+	i, _, _ := newScope(t)
+	obs := i.Observer()
+	scrape := func(accepted, hits uint64) snapshot {
+		s := newSnapshot()
+		s.observer("runtime", 1, 0)
+		s.total(ConnectionsOpenedMetric, "accept", accepted, TransportKey.String("unknown"))
+		s.total(DuplicateOperationsMetric, "hit", hits, OutcomeKey.String("hit"))
+		i.metrics.merge(&s)
+		for name, want := range map[string]int64{ConnectionsOpenedMetric: int64(accepted), DuplicateOperationsMetric: int64(hits), ObserverDroppedMetric: 1} {
+			var sum int64
+			for k, p := range s.points {
+				if k.name == name {
+					sum += p.value
+				}
+			}
+			if sum != want {
+				t.Fatalf("%s = %d, want %d", name, sum, want)
+			}
+		}
+		return s
+	}
+	// A runtime drop identifies neither a server accept nor a duplicate hit.
+	obs.Observe(diam.Event{Kind: diam.EventObserverDropped, Layer: diam.LayerObservation, Current: 1})
+	scrape(1, 1)
+	obs.Observe(diam.Event{Kind: diam.EventAccepted, Transport: diam.TCP})
+	obs.Observe(diam.Event{Kind: diam.EventDuplicateHit})
+	scrape(1, 1)
+	obs.Observe(diam.Event{Kind: diam.EventAccepted, Transport: diam.TLSOverTCP})
+	s := scrape(2, 2)
+	attrs := attribute.NewSet(TransportKey.String("tls_tcp"), DirectionKey.String("inbound"), SecurityKindKey.String("tls"))
+	if s.points[series{ConnectionsOpenedMetric, attrs.Equivalent()}].value != 1 {
+		t.Fatal("clean interval lost its event breakdown")
+	}
+	scrape(2, 2)
+}
 
-	ms := collectMetrics(t, reader)
-	checkPoint(t, ms, HandshakesMetric, 1, SecurityKindKey.String("unknown"), OutcomeKey.String("failure"), ReasonKey.String("unknown"))
-	checkPoint(t, ms, HandshakesMetric, 1, SecurityKindKey.String("tls"), OutcomeKey.String("failure"), ReasonKey.String("identity_mismatch"))
+func TestInstrumentationPeerMetrics(t *testing.T) {
+	i, _, _ := newScope(t)
+	s := newSnapshot()
+	s.peerMetrics(peer.MetricsSnapshot{
+		Stats: peer.ManagerStats{
+			PolicyExcludedPeers: 2, RecoveringPeers: 3, PendingAttempts: 4,
+			RetryQueueDepth: 5, RetryQueueRejections: 6, CallbackDrops: 7,
+			Duplicates: peer.DuplicateStats{
+				Entries: 6, InFlight: 1, Replayable: 2, Tombstones: 3,
+				Hits: 1, Misses: 2, AdmissionRejections: 3, WaiterRejections: 4,
+				Expirations: 5, AnswerEvictions: 6, Evictions: 11,
+				Replays: 7, ReplayFailures: 8,
+			},
+		},
+		PeerCounts: map[peer.PeerMetricBucket]int{{State: peer.IOpen, Transport: diam.TLSOverTCP, SecurityKind: diam.SecurityTLS, Dynamic: true}: 9},
+	})
+	i.Observer().Observe(diam.Event{Kind: diam.EventDuplicateEvicted})
+	i.metrics.merge(&s)
+	check := func(name string, want int64, labels ...attribute.KeyValue) {
+		t.Helper()
+		attrs := attribute.NewSet(labels...)
+		got, ok := s.points[series{name, attrs.Equivalent()}]
+		if !ok || got.value != want || i.metrics.observable[name] == nil {
+			t.Errorf("%s %v = %d, want %d", name, labels, got.value, want)
+		}
+	}
+	check(PeerPolicyExcludedMetric, 2)
+	check(PeerRecoveringMetric, 3)
+	check(PeerPendingAttemptsMetric, 4)
+	check(QueueDepthMetric, 5, LayerKey.String("peer"), QueueKey.String("retry"))
+	check(PeerRetryRejectionsMetric, 6)
+	check(PeerCallbackDropsMetric, 7)
+	check(PeerCountMetric, 9, StateKey.String("open"), TransportKey.String("tls_tcp"), SecurityKindKey.String("tls"), DynamicKey.Bool(true))
+	for j, state := range []string{"in_flight", "replayable", "tombstone"} {
+		check(DuplicateEntriesMetric, int64(j+1), StateKey.String(state))
+	}
+	for j, op := range []string{"hit", "miss", "admission_rejected", "waiter_rejected", "expired", "answer_evicted", "replay", "replay_failed"} {
+		check(DuplicateOperationsMetric, int64(j+1), OutcomeKey.String(op))
+	}
+	for k, v := range s.points {
+		if k.name == DuplicateOperationsMetric {
+			if op, _ := v.attrs.Value(OutcomeKey); op.AsString() == "evicted" {
+				t.Fatal("conflated eviction counted again")
+			}
+		}
+	}
+}
+
+func TestInstrumentationSharedObserver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		i, reader, sr := newScope(t)
+		rt, err := diam.NewRuntime(diam.ServerLimits{}, diam.Timeouts{})
+		mustOK(t, err)
+		defer rt.Close()
+		rt.Observer = i.Observer()
+		s := &diam.Server{Runtime: rt, Observer: i.Observer()}
+		defer func() { _ = s.Close() }()
+		a, b := net.Pipe()
+		defer func() { _ = b.Close() }()
+		c, err := s.DialWithContext(t.Context(), func(context.Context) (net.Conn, error) { return a, nil })
+		mustOK(t, err)
+		defer c.Close()
+		synctest.Wait()
+		if spans := sr.Ended(); len(spans) != 1 || spans[0].Name() != "diameter.transport.dial" {
+			t.Fatalf("dial spans = %d", len(spans))
+		}
+		checkPoint(t, collectMetrics(t, reader), ConnectionsOpenedMetric, 1, TransportKey.String("tcp"), DirectionKey.String("outbound"), SecurityKindKey.String("none"))
+	})
+}
+
+func TestInstrumentationUnregister(t *testing.T) {
+	i, reader, _ := newScope(t)
+	rt, err := diam.NewRuntime(diam.ServerLimits{MaxConnections: 1, SaturationPolicy: diam.RejectImmediately}, diam.Timeouts{})
+	mustOK(t, err)
+	defer rt.Close()
+	s := &diam.Server{Runtime: rt}
+	defer func() { _ = s.Close() }()
+	stopServer, err := i.RegisterServer(s)
+	mustOK(t, err)
+	stopRuntime, err := i.RegisterRuntime(rt)
+	mustOK(t, err)
+	ep, err := diam.NewTCP(diam.Address{Host: "localhost"}, diam.AllowUnprotectedDevelopment)
+	mustOK(t, err)
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	c, err := s.AdoptConn(t.Context(), a, ep, diam.RoleServer)
+	mustOK(t, err)
+	defer c.Close()
+	active := []attribute.KeyValue{TransportKey.String("unknown"), DirectionKey.String("unknown"), SecurityKindKey.String("unknown")}
+	checkPoint(t, collectMetrics(t, reader), ConnectionsActiveMetric, 1, active...)
+	// Detach before the next collection to exercise the final snapshot.
+	x, y := net.Pipe()
+	defer func() { _ = y.Close() }()
+	if _, err = s.AdoptConn(t.Context(), x, ep, diam.RoleServer); !errors.Is(err, diam.ErrLimitReached) {
+		t.Fatalf("second adoption: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(stopRuntime)
+		wg.Go(stopServer)
+	}
+	wg.Wait()
+	i.Observer().Observe(diam.Event{Kind: diam.EventAccepted, Transport: diam.TCP})
+	check := func(wantActive int64) {
+		t.Helper()
+		ms := collectMetrics(t, reader)
+		checkPoint(t, ms, ConnectionsActiveMetric, wantActive, active...)
+		checkPoint(t, ms, LimitRejectionsMetric, 1, ResourceKey.String("connections"), ReasonKey.String("capacity"))
+		checkPoint(t, ms, ConnectionsOpenedMetric, 1, TransportKey.String("unknown"), DirectionKey.String("inbound"), SecurityKindKey.String("unknown"))
+		if wantActive == 0 && ms[HandlersActiveMetric].Name != "" {
+			t.Fatal("detached work gauges still visible")
+		}
+	}
+	check(0)
+	again, err := i.RegisterServer(s)
+	mustOK(t, err)
+	stopServer()
+	check(1)
+	again()
+	check(0)
+}
+
+func TestStateMachineCapabilitiesSpanDuration(t *testing.T) {
+	i, _, sr := newScope(t)
+	d := newTestDictionary(nasreq.Dictionary())
+	state, err := sm.New(&sm.Settings{
+		Dict: d, OriginHost: "server.example.net", OriginRealm: "example.net", ProductName: "server",
+		HostIPAddresses:   []datatype.Address{datatype.AddressFromIP(netip.MustParseAddr("127.0.0.1"))},
+		AcctApplicationID: []*diam.AVP{diam.NewAVP(avp.AcctApplicationID, avp.Mbit, 0, datatype.Unsigned32(1))},
+	})
+	mustOK(t, err)
+	srv := &diam.Server{Handler: state, Dict: d, Observer: i.Observer()}
+	defer func() { _ = srv.Close() }()
+	ep, err := diam.NewTCP(diam.Address{Host: "localhost"}, diam.AllowUnprotectedDevelopment)
+	mustOK(t, err)
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	mustOK(t, b.SetDeadline(time.Now().Add(5*time.Second)))
+	c, err := srv.AdoptConn(t.Context(), a, ep, diam.RoleServer)
+	mustOK(t, err)
+	defer c.Close()
+	_, err = sendCER(b, d)
+	mustOK(t, err)
+	cea, err := diam.ReadMessage(b, d)
+	mustOK(t, err)
+	if _, code, ok := result(cea); !ok || code != diam.Success {
+		t.Fatalf("unexpected capabilities result %d", code)
+	}
+	waitFor(t, "capabilities span", func() bool { return len(sr.Ended()) > 0 })
+	span := sr.Ended()[0]
+	if span.Name() != "diameter.capabilities.exchange" || !span.EndTime().After(span.StartTime()) {
+		t.Fatalf("%s duration = %v", span.Name(), span.EndTime().Sub(span.StartTime()))
+	}
+}
+
+func TestInstrumentationCloseSkipsMerge(t *testing.T) {
+	i, _, _ := newScope(t)
+	srv := &diam.Server{}
+	_, err := i.RegisterServer(srv)
+	mustOK(t, err)
+	// Deliver an event that will remain pending when Close runs.
+	i.Observer().Observe(diam.Event{Kind: diam.EventAccepted, Transport: diam.TCP, Direction: diam.DirectionInbound})
+	mustOK(t, i.Close())
+	// A snapshot racing Close must return empty without merging delayed pending events.
+	s, err := i.snapshot(t.Context())
+	mustOK(t, err)
+	if len(s.points) != 0 {
+		t.Fatalf("closed snapshot published points: %+v", s.points)
+	}
 }
