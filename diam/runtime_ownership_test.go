@@ -46,6 +46,13 @@ func TestRuntimeWrapperCannotConcealInnerConflict(t *testing.T) {
 	if err := srv.initRuntime(); err == nil {
 		t.Fatal("outer wrapper concealed conflicting inner runtime")
 	}
+	// Value-type middleware wrapping a non-comparable HandlerFunc must not panic.
+	valid := &Server{
+		Handler: testRuntimeWrapper{next: HandlerFunc(func(Conn, *Message) {})},
+	}
+	if err := valid.initRuntime(); err != nil {
+		t.Fatalf("value wrapper over HandlerFunc failed initRuntime: %v", err)
+	}
 }
 
 func TestRuntimeBindingRejectedAfterInit(t *testing.T) {

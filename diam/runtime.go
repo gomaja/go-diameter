@@ -154,8 +154,9 @@ func (s *Server) checkHandlerRuntime() (err error) {
 	}()
 	type runtimeOwner interface{ DiameterRuntime() *Runtime }
 	seen := make(map[any]struct{})
-	for cur := s.Handler; cur != nil; {
-		if t := reflect.TypeOf(cur); t != nil && t.Comparable() {
+	const maxHandlerChain = 1024
+	for cur, depth := s.Handler, 0; cur != nil && depth < maxHandlerChain; depth++ {
+		if v := reflect.ValueOf(cur); v.IsValid() && v.Comparable() {
 			if _, dup := seen[cur]; dup {
 				break
 			}
