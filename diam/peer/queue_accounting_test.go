@@ -13,11 +13,33 @@ import (
 	"github.com/gomaja/go-diameter/diam/internal/resource"
 )
 
+type queueEvents []diam.Event
+
+func (events *queueEvents) Observe(e diam.Event) {
+	if e.Kind == diam.EventQueueFull {
+		*events = append(*events, e)
+	}
+}
+
+func (events *queueEvents) check(t *testing.T, count int, resource diam.ResourceKind, limit int64) {
+	t.Helper()
+	synctest.Wait()
+	if len(*events) != count {
+		t.Fatalf("got %d queue events, want %d: %v", len(*events), count, *events)
+	}
+	for _, e := range *events {
+		if e.Resource != resource || e.Limit != limit || e.Current != limit || e.Reason != diam.ReasonQueueFull || e.Outcome != diam.OutcomeRejected {
+			t.Fatalf("queue event %+v, want %s at %d/%d", e, resource, limit, limit)
+		}
+	}
+}
+
 func TestHeldMessageByteOwnership(t *testing.T) {
 	for _, mode := range []string{"count", "bytes", "runtime", "clear", "replay", "abort", "retire"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				m, _, ss := outboundTestManager(t)
+				var events queueEvents
+				m, _, ss := outboundTestManagerWithConfig(t, Config{Observer: &events})
 				s := ss[0]
 				m.cfg.Limits.IngressQueue = 2
 				msg := outboundRequest("", "example.net").Answer(diam.Success)
@@ -53,6 +75,11 @@ func TestHeldMessageByteOwnership(t *testing.T) {
 						check(2)
 					}
 					hold()
+					if mode == "count" {
+						events.check(t, 1, diam.ResourceQueuedHandlers, 2)
+					} else {
+						events.check(t, 1, diam.ResourceQueuedBytes, size)
+					}
 					if !isSessionClosed(s) {
 						t.Error("overflow did not close the session")
 					}
@@ -83,7 +110,8 @@ func TestOverloadByteOwnership(t *testing.T) {
 	for _, mode := range []string{"local", "runtime", "drop"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				m, _, ss := outboundTestManager(t)
+				var events queueEvents
+				m, _, ss := outboundTestManagerWithConfig(t, Config{Observer: &events})
 				s := ss[0]
 				c := &blockedWriteConn{fakeConn: s.c.(*fakeConn), entered: make(chan struct{}), release: make(chan struct{}), written: make(chan []byte, 4)}
 				s.c = c
@@ -113,6 +141,7 @@ func TestOverloadByteOwnership(t *testing.T) {
 				submit()
 				submit()
 				check(2)
+				events.check(t, 1, diam.ResourceQueuedBytes, 2*size)
 				if mode == "runtime" && rt.Stats().Rejections[resource.Queued] != 1 {
 					t.Error("missing global rejection")
 				}
@@ -141,7 +170,8 @@ func TestOverloadByteOwnership(t *testing.T) {
 func TestRetryQueueAccounting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := accountingRuntime(t, diam.ServerLimits{})
-		m, _, ss := outboundTestManagerWithConfig(t, Config{Runtime: rt, Limits: Limits{RetryWorkers: 1, RetryQueue: 1}})
+		var events queueEvents
+		m, _, ss := outboundTestManagerWithConfig(t, Config{Observer: &events, Runtime: rt, Limits: Limits{RetryWorkers: 1, RetryQueue: 1}})
 		accountingRoutes(t, m)
 		block := make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(block) })
@@ -151,6 +181,9 @@ func TestRetryQueueAccounting(t *testing.T) {
 			t.Helper()
 			synctest.Wait()
 			v := m.Stats()
+			if got := m.MetricsSnapshot().Stats; got != v {
+				t.Fatalf("metrics %+v, want %+v", got, v)
+			}
 			if v.PendingRequests != logical || v.PendingAttempts != attempts || v.RetryQueueDepth != queued || v.RetryQueueRejections != rejected || rt.Stats().PendingRequests != int64(logical) {
 				t.Fatalf("want logical=%d attempts=%d queued=%d rejected=%d, got %+v", logical, attempts, queued, rejected, v)
 			}
@@ -179,6 +212,7 @@ func TestRetryQueueAccounting(t *testing.T) {
 			}
 		}
 		check(2, 1, 1, 1)
+		events.check(t, 1, diam.ResourceQueuedHandlers, 1)
 		if out := staticResult(t, results[2]); !errors.Is(out.err, ErrQueueFull) {
 			t.Fatal(out.err)
 		}

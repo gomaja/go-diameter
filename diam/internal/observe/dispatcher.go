@@ -65,6 +65,10 @@ func (d *Dispatcher[T]) Close() {
 }
 
 // Sink connects a child server directly to its owner's asynchronous FIFO.
-type Sink[T any] func(T)
+type Sink[T any] struct {
+	Enqueue  func(T)
+	Identity any
+}
 
-func (f Sink[T]) Observe(e T) { f(e) }
+func (s Sink[T]) Observe(e T)           { s.Enqueue(e) }
+func (s Sink[T]) ObserverIdentity() any { return s.Identity }

@@ -114,6 +114,3 @@ const (
 	ULA = "ULA"
 	ULR = "ULR"
 )
-
-// Deprecated: Use MultimediaAuth instead.
-const MultimediaAuthentication = MultimediaAuth

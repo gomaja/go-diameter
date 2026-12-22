@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam/internal/observe"
@@ -19,6 +20,57 @@ type Observer interface{ Observe(Event) }
 type ObserverFunc func(Event)
 
 func (f ObserverFunc) Observe(e Event) { f(e) }
+
+// ObserverIdentity lets wrappers identify a shared telemetry sink. The method
+// runs synchronously and should return a stable, non-nil, comparable key.
+type ObserverIdentity interface {
+	ObserverIdentity() any
+}
+
+func isNilObserver(o Observer) bool {
+	if o == nil {
+		return true
+	}
+	v := reflect.ValueOf(o)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
+}
+
+// ObserverIdentityKey extracts a comparable, non-nil deduplication key for o,
+// safely ignoring typed-nil observers and panicking ObserverIdentity methods.
+func ObserverIdentityKey(o Observer) (key any) {
+	if isNilObserver(o) {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			key = nil
+		}
+	}()
+	var k any = o
+	if id, ok := o.(ObserverIdentity); ok {
+		k = id.ObserverIdentity()
+	}
+	v := reflect.ValueOf(k)
+	if !v.IsValid() || !v.Comparable() {
+		return nil
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Chan, reflect.UnsafePointer:
+		if v.IsNil() {
+			return nil
+		}
+	}
+	return k
+}
+
+func sameObserver(a, b Observer) bool {
+	x, y := ObserverIdentityKey(a), ObserverIdentityKey(b)
+	return x != nil && x == y
+}
 
 type SecuritySummary struct {
 	Kind                                     TransportSecurity
@@ -393,7 +445,7 @@ func ClassifyReason(err error) Reason {
 		return ReasonInvalidStream
 	case errors.Is(err, ErrInvalidPPID):
 		return ReasonInvalidPPID
-	case errors.Is(err, ErrTLSOverSCTPUnsupported), errors.Is(err, ErrDTLSSCTPUnsupported), errors.Is(err, ErrUnsupportedPlatform), errors.Is(err, dtlssctp.ErrUnsupportedPlatform):
+	case errors.Is(err, ErrTLSOverSCTPUnsupported), errors.Is(err, ErrUnsupportedPlatform), errors.Is(err, dtlssctp.ErrUnsupportedPlatform):
 		return ReasonUnsupportedTransport
 	case errors.Is(err, dtlssctp.ErrAuthRequired), errors.Is(err, dtlssctp.ErrAuthKeyMismatch), errors.Is(err, dtlssctp.ErrAuthKeyUnavailable):
 		return ReasonSCTPAuthUnavailable
@@ -440,16 +492,22 @@ func ClassifyReason(err error) Reason {
 // generation. Only capabilities transitions are accepted.
 func ObserveCapabilities(c Conn, k EventKind, reason Reason) {
 	w, ok := ConnAs[*response](c)
-	if !ok {
+	if !ok || !w.conn.server.observing() {
 		return
 	}
 	e := Event{Kind: k, Layer: LayerProtocol, Reason: reason}
 	switch k {
 	case EventCapabilitiesStarted:
-	case EventCapabilitiesCompleted:
+		start := time.Now()
+		w.conn.capabilitiesStart.Store(&start)
+	case EventCapabilitiesCompleted, EventCapabilitiesFailed:
+		if start := w.conn.capabilitiesStart.Swap(nil); start != nil {
+			e.Duration = max(time.Since(*start), 0)
+		}
 		e.Outcome = OutcomeSuccess
-	case EventCapabilitiesFailed:
-		e.Outcome = OutcomeFailure
+		if k == EventCapabilitiesFailed {
+			e.Outcome = OutcomeFailure
+		}
 	default:
 		return
 	}

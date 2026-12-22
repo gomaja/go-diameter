@@ -113,9 +113,9 @@ func (c *pendingOpaqueTransport) Write(b []byte) (int, error) {
 }
 
 func TestPendingRequestOpaqueWriteClosingWire(t *testing.T) {
-	for _, retries := range []uint{0, 1} {
+	for _, write := range messageWrites {
 		for _, fail := range []bool{false, true} {
-			t.Run(fmt.Sprintf("retries=%d/error=%t", retries, fail), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/error=%t", write.name, fail), func(t *testing.T) {
 				listener, err := net.Listen("tcp", "127.0.0.1:0")
 				if err != nil {
 					t.Fatal(err)
@@ -135,7 +135,7 @@ func TestPendingRequestOpaqueWriteClosingWire(t *testing.T) {
 				requests := c.writer.PendingRequests()
 				request := NewRequest(999, 42, dict.Default)
 				result := make(chan error, 1)
-				go func() { _, err := request.WriteToWithRetry(c.writer, retries); result <- err }()
+				go func() { _, err := write.send(request, c.writer); result <- err }()
 				<-transport.entered
 				closing := make(chan struct{})
 				go func() { requests.CloseAdmission(); close(closing) }()
@@ -177,7 +177,7 @@ func TestPendingRequestOpaqueWriteClosingWire(t *testing.T) {
 					t.Error("opaque answer was not consumed exactly once")
 				}
 				later := NewRequest(999, 42, dict.Default)
-				if _, err := later.WriteToWithRetry(c.writer, retries); fail && !errors.Is(err, net.ErrClosed) || !fail && !errors.Is(err, ErrConnectionClosing) {
+				if _, err := write.send(later, c.writer); fail && !errors.Is(err, net.ErrClosed) || !fail && !errors.Is(err, ErrConnectionClosing) {
 					t.Errorf("post-Closing write=%v (fail=%t)", err, fail)
 				}
 				if requests.MatchAnswer(later.Answer(Success), false) {

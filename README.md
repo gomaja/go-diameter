@@ -417,7 +417,14 @@ Use `parser.SetDecoders` to change codecs while preserving existing type
 bindings. Use `parser.ReplaceProfile` to replace XML and codecs atomically.
 Include all XML sources to keep in the new profile. Programmatic registrations,
 exact overrides and parser policy carry over. If validation fails, the old
-snapshot remains current. Messages already decoded retain their snapshot.
+snapshot remains current. Decoded messages and requests created with
+`diam.NewRequest` keep their dictionary revision. The request's P bit,
+AVP lookups, validation and answers all use that revision. Call
+`RebindDictionary` to opt into a newer revision.
+
+For standalone values, `datatype.Time`, `datatype.IPv4` and
+`datatype.Address` provide `MarshalBinary` for checked encoding into a new
+slice and `SerializeTo` for encoding into a caller-provided buffer.
 
 ### Dictionary Inheritance
 
@@ -700,9 +707,16 @@ blocked.
 ### Lifecycle events and local diagnostics
 
 Set `Observer` on a `diam.Server`, `diam.Runtime` or `peer.Config` before use.
-Each owner delivers events in order on one worker. A shared runtime observes
-its servers independently of their own observers. Registering the same
-callback on both can therefore deliver the same transition twice.
+Each owner delivers events in order on one worker. When a server and its
+runtime share a comparable observer, the runtime alone delivers their
+common events. This also applies to a server bound by `Manager.BindServer`.
+Wrappers can implement `diam.ObserverIdentity` to return a stable, comparable
+key for the sink. Plain `diam.ObserverFunc` values cannot be compared.
+
+Capabilities completion and failure events report elapsed time in `Duration`
+when the exchange start was observed. On `EventQueueFull`, `Resource` gives
+the unit (queue entries or bytes), `Limit` the capacity and `Current` the
+occupancy at rejection.
 
 The queue holds 4096 events. Saturation drops new events and increments
 `ObserverDrops`. An `EventObserverDropped` reports the accumulated count in
@@ -714,6 +728,9 @@ allocating a queue or starting a worker.
 Use `Server.Stats()` for independently sampled atomic gauges and totals.
 `Runtime.Stats()` describes the shared resource budgets. `Manager.Stats()`
 includes peer and session counts and duplicate suppression under `Duplicates`.
+For metrics, `Manager.MetricsSnapshot()` samples the same counters and
+groups peers by state, transport, security kind and discovery status in one
+pass without sorting peers or querying addresses.
 For privileged diagnostics, `Server.Connections()`, `diam.Snapshot(conn)`
 and `Manager.Peers()` include local and remote addresses. Keep these snapshots
 private and avoid connection IDs, generations and peer names as metric labels.

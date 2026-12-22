@@ -18,7 +18,7 @@ func TestMessageLengthAfterAVPMutation(t *testing.T) {
 	testDict := newTestDictionary(dict.Base())
 
 	for _, path := range []string{"Unmarshal", "FindAVP"} {
-		for _, method := range []string{"Serialize", "SerializeTo", "WriteTo", "WriteToStream", "WriteToWithRetry", "WriteToStreamWithRetry"} {
+		for _, method := range []string{"Serialize", "SerializeTo", "WriteTo", "WriteToStream"} {
 			t.Run(path+"/"+method, func(t *testing.T) {
 				m := NewRequest(CapabilitiesExchange, 0, testDict)
 				m.AddAVP(NewAVP(avp.HostIPAddress, avp.Mbit, 0, datatype.AddressFromIP(netip.MustParseAddr("192.0.2.1"))))
@@ -56,12 +56,6 @@ func TestMessageLengthAfterAVPMutation(t *testing.T) {
 						wire = w.Bytes()
 					case "WriteToStream":
 						_, err = m.WriteToStream(&w, 1)
-						wire = w.Bytes()
-					case "WriteToWithRetry":
-						_, err = m.WriteToWithRetry(&w, 1)
-						wire = w.Bytes()
-					case "WriteToStreamWithRetry":
-						_, err = m.WriteToStreamWithRetry(&w, 1, 1)
 						wire = w.Bytes()
 					}
 					if err != nil {

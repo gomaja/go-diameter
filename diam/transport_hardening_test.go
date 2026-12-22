@@ -536,23 +536,22 @@ func (w *partialAndShortWriter) Write(p []byte) (int, error) {
 
 func (w *partialAndShortWriter) WriteStream(p []byte, _ uint) (int, error) { return w.Write(p) }
 
-// TestWriteToRetryNoPartialSuffixAndShortWrite verifies P2-11 and Audit 4 §2.6.
-func TestWriteToRetryNoPartialSuffixAndShortWrite(t *testing.T) {
+func TestWriteToStreamSingleAttempt(t *testing.T) {
 	m := NewRequest(DeviceWatchdog, 0, dict.Default)
 
 	wPartial := &partialAndShortWriter{mode: "partial_timeout"}
-	if n, err := m.WriteToStreamWithRetry(wPartial, 0, 3); n != 4 || err == nil || wPartial.calls != 1 {
+	if n, err := m.WriteToStream(wPartial, 0); n != 4 || err == nil || wPartial.calls != 1 {
 		t.Fatalf("partial timeout write = (%d, %v) calls=%d, want (4, timeout) calls=1 (no suffix retry)", n, err, wPartial.calls)
 	}
 
 	wShort := &partialAndShortWriter{mode: "nil_short"}
-	if _, err := m.WriteToStreamWithRetry(wShort, 0, 2); !errors.Is(err, io.ErrShortWrite) || wShort.calls != 1 {
+	if _, err := m.WriteToStream(wShort, 0); !errors.Is(err, io.ErrShortWrite) || wShort.calls != 1 {
 		t.Fatalf("nil-error short write = %v calls=%d, want io.ErrShortWrite calls=1", err, wShort.calls)
 	}
 
 	wWrapped := &partialAndShortWriter{mode: "wrapped_zero_timeout"}
-	if n, err := m.WriteToStreamWithRetry(wWrapped, 0, 1); err != nil || n != m.Len() || wWrapped.calls != 2 {
-		t.Fatalf("wrapped zero-byte timeout retry = (%d, %v) calls=%d, want (%d, nil) calls=2", n, err, wWrapped.calls, m.Len())
+	if n, err := m.WriteToStream(wWrapped, 0); !errors.Is(err, os.ErrDeadlineExceeded) || n != 0 || wWrapped.calls != 1 {
+		t.Fatalf("wrapped zero-byte timeout = (%d, %v) calls=%d, want (0, timeout) calls=1", n, err, wWrapped.calls)
 	}
 }
 

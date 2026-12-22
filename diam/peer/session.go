@@ -96,12 +96,12 @@ type queueCharge struct {
 
 // Protocol holds, overload jobs and channel producers use different locks.
 // Reserve the local balance atomically before charging the shared runtime.
-func (s *session) chargeQueue(size int64) (queueCharge, error) {
+func (s *session) chargeQueue(size int64) (queueCharge, *queueRejection) {
 	limit := s.m.cfg.Limits.MaxQueuedBytes
 	for {
 		used := s.queuedBytes.Load()
 		if size < 0 || limit > 0 && size > limit-used {
-			return queueCharge{}, ErrQueueFull
+			return queueCharge{}, &queueRejection{ErrQueueFull, diam.ResourceQueuedBytes, limit, used}
 		}
 		if s.queuedBytes.CompareAndSwap(used, used+size) {
 			break
@@ -110,7 +110,7 @@ func (s *session) chargeQueue(size int64) (queueCharge, error) {
 	p, err := s.m.cfg.Runtime.ResourceController().Acquire(context.Background(), s.closed, resource.Queued, size, resource.Reject)
 	if err != nil {
 		s.queuedBytes.Add(-size)
-		return queueCharge{}, errors.Join(ErrQueueFull, err)
+		return queueCharge{}, runtimeRejection(err)
 	}
 	return queueCharge{permit: p, size: size}, nil
 }
@@ -187,6 +187,7 @@ type session struct {
 	remoteRelay            bool
 
 	exchange              protocol.ExchangeObservation
+	capabilitiesStart     time.Time
 	security              diam.SecurityState
 	abortScheduled        sync.Once
 	execMu                sync.Mutex
@@ -296,9 +297,10 @@ func (m *Manager) newSession(c diam.Conn, a *actor, gen uint64, inbound bool) *s
 func (s *session) enqueue(msg *diam.Message) error {
 	return s.enqueueIncoming(incoming{msg: msg})
 }
-func (s *session) enqueueIncoming(in incoming) (result error) {
+func (s *session) enqueueIncoming(in incoming) error {
+	var rejected *queueRejection
 	if s.m.cfg.Observer != nil || s.m.cfg.LogMode != 0 {
-		defer s.observeQueue(&result)
+		defer func() { s.observeQueue(rejected) }()
 	}
 	s.ingressMu.Lock()
 	defer s.ingressMu.Unlock()
@@ -311,11 +313,10 @@ func (s *session) enqueueIncoming(in incoming) (result error) {
 		if in.err != nil && in.msg.Header != nil {
 			size = max(size, int(in.msg.Header.MessageLength))
 		}
-		q, err := s.chargeQueue(int64(size))
-		if err != nil {
-			return err
+		in.queued, rejected = s.chargeQueue(int64(size))
+		if rejected != nil {
+			return rejected.err
 		}
-		in.queued = q
 	}
 	in.receivedAt = s.m.now()
 	in.sequence = s.ingressSequence + 1
@@ -325,6 +326,7 @@ func (s *session) enqueueIncoming(in incoming) (result error) {
 		return nil
 	default:
 		s.releaseQueue(in.queued)
+		rejected = fullQueue(cap(s.ingress))
 		return errQueueFull
 	}
 }
@@ -421,9 +423,10 @@ func (s *session) bind(a *actor, gen uint64) bool {
 func (s *session) send(msg *diam.Message, closeAfter bool) error {
 	return s.sendWrite(writeRequest{msg: msg, closeAfter: closeAfter})
 }
-func (s *session) sendWrite(w writeRequest) (result error) {
+func (s *session) sendWrite(w writeRequest) error {
+	var rejected *queueRejection
 	if s.m.cfg.Observer != nil || s.m.cfg.LogMode != 0 {
-		defer s.observeQueue(&result)
+		defer func() { s.observeQueue(rejected) }()
 	}
 	if w.msg == nil {
 		return ErrInvalidRequest
@@ -448,14 +451,15 @@ func (s *session) sendWrite(w writeRequest) (result error) {
 		return net.ErrClosed
 	default:
 	}
-	if w.pending != nil && s.appWriteLimit > 0 && len(s.writes) >= s.appWriteLimit {
+	if used := len(s.writes); w.pending != nil && s.appWriteLimit > 0 && used >= s.appWriteLimit {
+		rejected = fullQueue(s.appWriteLimit)
+		rejected.current = int64(used)
 		return ErrQueueFull
 	}
-	q, err := s.chargeQueue(int64(size))
-	if err != nil {
-		return err
+	w.queued, rejected = s.chargeQueue(int64(size))
+	if rejected != nil {
+		return rejected.err
 	}
-	w.queued = q
 	if w.closeAfter {
 		// A queued terminal answer must veto renewal even while its writer
 		// is stalled (RFC 6733 §§2.5, 5.3, 7.1.3).
@@ -466,6 +470,7 @@ func (s *session) sendWrite(w writeRequest) (result error) {
 		return nil
 	default:
 		s.releaseQueue(w.queued)
+		rejected = fullQueue(cap(s.writes))
 		return ErrQueueFull
 	}
 }

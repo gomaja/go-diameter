@@ -184,6 +184,7 @@ func (sr *liveSwitchReader) startPending() {
 // conn represents the server side of a diameter connection.
 type conn struct {
 	running, queued, buffered atomic.Int64
+	capabilitiesStart         atomic.Pointer[time.Time]
 
 	owner        *physicalConn
 	generation   uint64

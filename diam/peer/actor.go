@@ -245,6 +245,11 @@ func invalidateAuthentication(p *PeerSnapshot, rs *actorRoutingState) {
 	p.IneligibleReason = IneligibleNotOpen
 	p.PolicyExcluded, p.PolicyReason = false, PolicyReasonNone
 	p.EffectiveApplications = nil
+	p.Transport = diam.TransportInvalid
+	p.Security = diam.SecurityState{}
+	p.SecuritySummary = diam.SecuritySummary{}
+	p.SecurityValidUntil = time.Time{}
+	p.ConnectionID = 0
 	if rs != nil {
 		rs.eligible, rs.healthy = false, false
 		rs.policyExcluded, rs.effectiveRelay = false, false

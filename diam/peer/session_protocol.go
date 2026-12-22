@@ -451,16 +451,17 @@ effects:
 				s.beforeHoldInstall()
 			}
 			size := retainedSize(e.Input.Message)
-			rejected := false
-			overflow := false
+			item := heldInput{input: *e.Input, workDone: workDone, fatalReply: fatalReply}
+			var overflow *queueRejection
 			var dropped []heldInput
 			s.coreMu.Lock()
-			if s.heldClosed || s.core == nil || s.core.Phase() >= protocol.Closed || s.isRetired() {
-				rejected = true
-			} else if !s.holdLocked(heldInput{input: *e.Input, workDone: workDone, fatalReply: fatalReply}, size) {
+			rejected := s.heldClosed || s.core == nil || s.core.Phase() >= protocol.Closed || s.isRetired()
+			if !rejected {
+				overflow = s.holdLocked(item, size)
+			}
+			if overflow != nil {
 				dropped = s.takeHeldLocked()
 				s.heldClosed = true
-				overflow = true
 			}
 			s.coreMu.Unlock()
 			if rejected {
@@ -472,7 +473,8 @@ effects:
 				}
 				continue
 			}
-			if overflow {
+			if overflow != nil {
+				s.observeQueue(overflow)
 				s.releaseHeldInputs(dropped)
 				if fatalReply != nil {
 					fatalReply.complete()
@@ -794,18 +796,21 @@ func (s *session) releaseControlHop(hop uint32) {
 
 const maxPeerHeldBytes = 4 << 20
 
-func (s *session) holdLocked(item heldInput, size int64) bool {
-	if len(s.held) >= s.m.ingressQueueCap() || size > maxPeerHeldBytes-s.heldBytes {
-		return false
+func (s *session) holdLocked(item heldInput, size int64) *queueRejection {
+	if capacity := s.m.ingressQueueCap(); len(s.held) >= capacity {
+		return fullQueue(capacity)
 	}
-	q, err := s.chargeQueue(size)
-	if err != nil {
-		return false
+	if size > maxPeerHeldBytes-s.heldBytes {
+		return &queueRejection{ErrQueueFull, diam.ResourceQueuedBytes, maxPeerHeldBytes, s.heldBytes}
+	}
+	q, rejected := s.chargeQueue(size)
+	if rejected != nil {
+		return rejected
 	}
 	item.queued = q
 	s.held = append(s.held, item)
 	s.heldBytes += size
-	return true
+	return nil
 }
 
 func (s *session) takeHeldLocked() []heldInput {

@@ -833,3 +833,93 @@ func TestIPv4NetParseIPCyclicGroupPointerDatatypesAndStringTypedNil(t *testing.T
 		t.Fatalf("NaN custom Float64 SerializeTo failed: %v", err)
 	}
 }
+
+func TestNewRequestPinsCommandAndAVPs(t *testing.T) {
+	_, p := validationFixture(t)
+	first := p.Snapshot()
+	request := NewRequest(999, 0, p)
+	next := strings.NewReplacer("Fixed", "Renamed", `proxiable="true"`, `proxiable="false"`).Replace(validationDictionary)
+	done := make(chan error, 1)
+	go func() {
+		for range 20 {
+			if err := p.Replace(strings.NewReader(next)); err != nil {
+				done <- err
+				return
+			}
+			if err := p.Replace(strings.NewReader(validationDictionary)); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- p.Replace(strings.NewReader(next))
+	}()
+	for range 100 {
+		m := NewRequest(999, 0, p)
+		command, err := m.DictionarySnapshot().FindCommand(0, 999)
+		if err != nil || command.Request.Proxiable == nil || *command.Request.Proxiable != (m.Header.CommandFlags&ProxiableFlag != 0) {
+			t.Fatalf("request flags %#x disagree with pinned command %v: %v", m.Header.CommandFlags, command, err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if request.DictionarySnapshot() != first || request.Header.CommandFlags != RequestFlag|ProxiableFlag {
+		t.Fatal("request lost its initial dictionary or P bit")
+	}
+	if _, err := request.NewAVPByName("Fixed", avp.Mbit, datatype.Unsigned32(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := request.FindAVPByName("Fixed"); err != nil {
+		t.Fatal(err)
+	}
+	fields := struct {
+		Fixed    uint32 `avp:"Fixed"`
+		Required uint32 `avp:"Required"`
+	}{1, 2}
+	if err := request.Marshal(&fields); err != nil {
+		t.Fatal(err)
+	}
+	if err := request.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	clone, err := request.CloneWithSnapshot(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clone.DictionarySnapshot() != first || request.Answer(0).DictionarySnapshot() != first {
+		t.Fatal("clone or answer changed revision")
+	}
+	fresh := NewRequest(999, 0, p)
+	if fresh.DictionarySnapshot() != p.Snapshot() || fresh.Header.CommandFlags != RequestFlag {
+		t.Fatal("new request missed replacement")
+	}
+}
+
+func TestMessageCheckedScalarSerialization(t *testing.T) {
+	badTime := datatype.Time(datatype.MaxTime.Add(time.Second))
+	badIP := datatype.IPv4{192, 0, 2}
+	badAddress := datatype.Address{Family: 65535}
+	for _, value := range []datatype.Type{badTime, &badTime, badIP, &badIP, badAddress, &badAddress} {
+		a := NewAVP(1, 0, 0, value)
+		if _, err := a.Serialize(); err == nil {
+			t.Errorf("AVP.Serialize accepted %T", value)
+		}
+		m := NewRequest(DeviceWatchdog, 0, nil)
+		m.AddAVP(NewAVP(avp.ProxyInfo, avp.Mbit, 0, &GroupedAVP{AVP: []*AVP{a}}))
+		if _, err := m.Answer(Success).Serialize(); err == nil {
+			t.Errorf("Proxy-Info echo silently encoded invalid %T", value)
+		}
+		if _, err := m.Serialize(); err == nil {
+			t.Errorf("Serialize accepted %T", value)
+		}
+		dst := bytes.Repeat([]byte{0xaa}, m.Len())
+		before := bytes.Clone(dst)
+		if err := m.SerializeTo(dst); err == nil || !bytes.Equal(dst, before) {
+			t.Errorf("SerializeTo accepted %T or changed its destination", value)
+		}
+		var w bytes.Buffer
+		if _, err := m.WriteTo(&w); err == nil || w.Len() != 0 {
+			t.Errorf("WriteTo accepted %T or wrote invalid data", value)
+		}
+	}
+}

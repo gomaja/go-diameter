@@ -318,6 +318,7 @@ type PeerEvent struct {
 
 type Manager struct {
 	observer                            observe.Dispatcher[diam.Event]
+	observerKey                         any
 	events                              diam.EventLogger
 	failovers, reconnects               atomic.Uint64
 	retryQueueRejections, callbackDrops atomic.Uint64
@@ -507,8 +508,7 @@ func New(cfg Config) (*Manager, error) {
 		}
 		cfg.SCTPConfig = cloneSCTPConfig(cfg.SCTPConfig)
 	}
-	if cfg.DecodeLimits.MaxMessageBytes < 0 || cfg.DecodeLimits.MaxAVPs < 0 || cfg.DecodeLimits.MaxGroupedDepth < 0 ||
-		cfg.DecodeLimits.MaxBufferedStreamBytes < 0 || cfg.DecodeLimits.MaxBufferedStreams < 0 {
+	if cfg.DecodeLimits.MaxMessageBytes < 0 || cfg.DecodeLimits.MaxAVPs < 0 || cfg.DecodeLimits.MaxGroupedDepth < 0 {
 		return nil, errors.New("peer: DecodeLimits must be non-negative")
 	}
 	if cfg.DecodeLimits.MaxMessageBytes > 0 && cfg.DecodeLimits.MaxMessageBytes < diam.HeaderLength {
@@ -535,6 +535,7 @@ func New(cfg Config) (*Manager, error) {
 	}
 	m := &Manager{handlerMux: diam.NewServeMux(), cfg: cfg, useSystemClock: useSystemClock, dynamicRoutes: make(map[routeKey][]dynamicRoute), peers: make(map[string]*actor), sessions: make(map[diam.Conn]*session), retiredSessions: make(map[diam.Conn]*session), done: make(chan struct{}), closed: make(chan struct{}), callbackQ: make(chan PeerEvent, cfg.Limits.ObserverQueue), pending: make(map[*session]map[uint32]*pendingRequest), controls: make(map[*session]map[uint32]struct{}), localApps: make(map[uint32]struct{})}
 	m.dynamicRoutesByActor = make(map[*actor][]routeKey)
+	m.observerKey = diam.ObserverIdentityKey(cfg.Observer)
 	m.cfg.Peers = nil
 	m.abortPool = resource.NewPool(diam.DefaultServerLimits().MaxAbortWorkers)
 	if cfg.Runtime != nil {
@@ -937,15 +938,18 @@ func (m *Manager) Start(ctx context.Context) error {
 	return nil
 }
 
-// snapshotActors copies membership only. Sampling an actor can invoke the
-// configured clock or query a live transport and must run outside m.mu.
-func (m *Manager) snapshotActors() ([]*actor, int) {
+// snapshotActors copies membership only. Sampling an actor or session can
+// invoke the configured clock or query a live transport and must run outside m.mu.
+func (m *Manager) snapshotActors() ([]*actor, []*session) {
 	m.mu.RLock()
 	actors := make([]*actor, 0, len(m.peers))
 	for _, a := range m.peers {
 		actors = append(actors, a)
 	}
-	sessions := len(m.sessions)
+	sessions := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
 	m.mu.RUnlock()
 	return actors, sessions
 }

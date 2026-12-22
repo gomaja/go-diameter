@@ -1,13 +1,21 @@
 package diam
 
 import (
-	"fmt"
+	"context"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam/dict"
 )
+
+var messageWrites = []struct {
+	name string
+	send func(*Message, Conn) (int64, error)
+}{
+	{"WriteTo", func(m *Message, c Conn) (int64, error) { return m.WriteTo(c) }},
+	{"WriteToContext", func(m *Message, c Conn) (int64, error) { return m.WriteToContext(context.Background(), c) }},
+}
 
 type pendingAdmissionConn struct {
 	Conn
@@ -20,9 +28,14 @@ func (c pendingAdmissionConn) WriteStream(b []byte, stream uint) (int, error) {
 	return c.Conn.WriteStream(b, stream)
 }
 
+func (c pendingAdmissionConn) WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) {
+	close(c.entered)
+	return c.Conn.WriteStreamContext(ctx, b, stream)
+}
+
 func TestPendingRequestHeldWriteGateWire(t *testing.T) {
-	for _, retries := range []uint{0, 1} {
-		t.Run(fmt.Sprintf("retries=%d", retries), func(t *testing.T) {
+	for _, write := range messageWrites {
+		t.Run(write.name, func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -45,14 +58,14 @@ func TestPendingRequestHeldWriteGateWire(t *testing.T) {
 			wrapped := pendingAdmissionConn{c.writer, make(chan struct{})}
 			request := NewRequest(999, 42, dict.Default)
 			result := make(chan error, 1)
-			go func() { _, err := request.WriteToWithRetry(wrapped, retries); result <- err }()
+			go func() { _, err := write.send(request, wrapped); result <- err }()
 			<-wrapped.entered
 			requests.CloseAdmission()
 			if requests.HasPending() {
-				t.Error("unsent retry reservation counted as in flight")
+				t.Error("unsent request reservation counted as in flight")
 			}
 			if requests.MatchAnswer(request.Answer(Success), false) {
-				t.Error("unsent retry answer admitted during Closing")
+				t.Error("unsent request answer admitted during Closing")
 			}
 			c.writer.unlockWrite()
 			if err := <-result; err == nil {

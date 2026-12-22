@@ -247,10 +247,3 @@ func boolToSymbol(flag bool) string {
 	}
 	return "\u2717" // ✗
 }
-
-func max(x, y int) int {
-	if x > y {
-		return x
-	}
-	return y
-}

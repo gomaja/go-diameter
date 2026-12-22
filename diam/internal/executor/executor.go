@@ -67,13 +67,22 @@ func (e *Executor[T]) admitLocked(item T) (T, Status) {
 }
 
 func (e *Executor[T]) Submit(item T) Status {
+	_, status := e.SubmitWithResult(item)
+	return status
+}
+
+// SubmitWithResult returns the item on rejection so callers can inspect
+// details recorded by Admit after the queue lock is released.
+func (e *Executor[T]) SubmitWithResult(item T) (T, Status) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	item, status := e.admitLocked(item)
 	if status == Admitted {
 		e.pushLocked(item)
+		var zero T
+		return zero, status
 	}
-	return status
+	return item, status
 }
 
 // Reserve checks capacity before the caller consumes external ownership.

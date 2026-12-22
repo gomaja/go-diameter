@@ -48,7 +48,6 @@ func TestResultCodeValuesOnWire(t *testing.T) {
 		{"UnableToComply", UnableToComply, 5012},
 		{"InvalidBitInHeader", InvalidBitInHeader, 5013},
 		{"InvalidAVPLength", InvalidAVPLength, 5014},
-		{"InvalidAVPLenght", InvalidAVPLenght, 5014},
 		{"InvalidMessageLength", InvalidMessageLength, 5015},
 		{"InvalidAVPBitCombo", InvalidAVPBitCombo, 5016},
 		{"NoCommonSecurity", NoCommonSecurity, 5017},

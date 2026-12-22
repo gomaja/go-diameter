@@ -2,7 +2,7 @@ package diam
 
 import (
 	"bytes"
-	"fmt"
+	"context"
 	"io"
 	"net"
 	"runtime"
@@ -20,23 +20,27 @@ type framingWriteResult struct {
 }
 
 // Pause outside the native writer after its first return. A competing frame
-// can then expose a write gate released between a prefix and its retry.
+// must not follow a partial write on the same byte stream.
 type framingPausedConn struct {
 	Conn
 	first  chan framingWriteResult
 	resume <-chan struct{}
-	calls  int
 }
 
 func (c *framingPausedConn) Unwrap() Conn { return c.Conn }
 
 func (c *framingPausedConn) WriteStream(b []byte, stream uint) (int, error) {
 	n, err := c.Conn.WriteStream(b, stream)
-	c.calls++
-	if c.calls == 1 {
-		c.first <- framingWriteResult{int64(n), err}
-		<-c.resume
-	}
+	return c.pause(n, err)
+}
+
+func (c *framingPausedConn) WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) {
+	return c.pause(c.Conn.WriteStreamContext(ctx, b, stream))
+}
+
+func (c *framingPausedConn) pause(n int, err error) (int, error) {
+	c.first <- framingWriteResult{int64(n), err}
+	<-c.resume
 	return n, err
 }
 
@@ -112,9 +116,9 @@ func TestNativeTCPPublicationFrameIntegrity(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("cannot stall a TCP write on Windows: its send buffer grows to fit the frame")
 	}
-	for _, retries := range []uint{0, 1} {
+	for _, write := range messageWrites {
 		for _, competitor := range []string{"application", "DPR", "DPA"} {
-			t.Run(fmt.Sprintf("retries=%d/competitor=%s", retries, competitor), func(t *testing.T) {
+			t.Run(write.name+"/"+competitor, func(t *testing.T) {
 				writer, peer, server := framingTCPPair(t)
 				request := NewMessage(999, RequestFlag, 42, 71, 72, dict.Default)
 				request.AddAVP(NewAVP(0xffff, 0, 0, datatype.OctetString(bytes.Repeat([]byte{0x55}, 1<<20))))
@@ -129,7 +133,7 @@ func TestNativeTCPPublicationFrameIntegrity(t *testing.T) {
 				paused := &framingPausedConn{Conn: writer, first: make(chan framingWriteResult, 1), resume: resume}
 				result := make(chan framingWriteResult, 1)
 				go func() {
-					n, err := request.WriteToWithRetry(paused, retries)
+					n, err := write.send(request, paused)
 					result <- framingWriteResult{n, err}
 				}()
 				select {
@@ -168,7 +172,7 @@ func TestNativeTCPPublicationFrameIntegrity(t *testing.T) {
 				select {
 				case completed = <-result:
 				case <-time.After(5 * time.Second):
-					t.Fatal("retried frame did not finish")
+					t.Fatal("stalled frame did not finish")
 				}
 				writer.Close()
 				var wire []byte
@@ -190,7 +194,7 @@ func TestNativeTCPPublicationFrameIntegrity(t *testing.T) {
 					return
 				}
 				if !bytes.Equal(wire[:len(frame)], frame) {
-					t.Fatalf("competing %s interleaved with native TCP retry: initial-prefix=%d frame=%d wire=%d", competitor, len(prefix), len(frame), len(wire))
+					t.Fatalf("competing %s interleaved with native TCP write: initial-prefix=%d frame=%d wire=%d", competitor, len(prefix), len(frame), len(wire))
 				}
 				remaining := wire[len(frame):]
 				if competingErr == nil && !bytes.Equal(remaining, otherFrame) || competingErr != nil && len(remaining) != 0 {

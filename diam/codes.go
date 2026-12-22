@@ -37,7 +37,6 @@ const (
 	UnableToComply         = 5012
 	InvalidBitInHeader     = 5013
 	InvalidAVPLength       = 5014
-	InvalidAVPLenght       = InvalidAVPLength // Deprecated: use InvalidAVPLength.
 	InvalidMessageLength   = 5015
 	InvalidAVPBitCombo     = 5016
 	NoCommonSecurity       = 5017

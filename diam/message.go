@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
-	"net"
 	"strings"
 	"sync"
 	"time"
@@ -34,11 +33,9 @@ const unknownCommandAVPCap = 32
 // additional limit beyond the protocol's 24-bit Message Length
 // (MaxMessageLength) and the dictionary's MaxGroupedDepth.
 type DecodeLimits struct {
-	MaxMessageBytes        int // Maximum allowed message length in bytes (must be >= HeaderLength when > 0)
-	MaxAVPs                int // Maximum total AVPs (including nested Grouped members) decoded per message
-	MaxGroupedDepth        int // Overrides dict.Parser.MaxGroupedDepth when > 0 and reports ErrDecodeLimit
-	MaxBufferedStreamBytes int // Deprecated: native SCTP does not buffer other streams.
-	MaxBufferedStreams     int // Deprecated: native SCTP does not buffer other streams.
+	MaxMessageBytes int // Maximum allowed message length in bytes (must be >= HeaderLength when > 0)
+	MaxAVPs         int // Maximum total AVPs (including nested Grouped members) decoded per message
+	MaxGroupedDepth int // Overrides dict.Parser.MaxGroupedDepth when > 0 and reports ErrDecodeLimit
 }
 
 // ErrDecodeLimit reports that an incoming message exceeded a configured DecodeLimits bound.
@@ -73,7 +70,7 @@ type Message struct {
 	DecodeErr            error // Possible decoding error on one or more AVPs (does not halt parsing)
 	unknownMandatoryAVPs []*AVP
 	dictionary           *dict.Parser   // dictionary parser object used to encode and decode AVPs.
-	snapshot             *dict.Snapshot // immutable dictionary snapshot pinned at decode time, if any
+	snapshot             *dict.Snapshot // pinned dictionary revision, if any
 	transport            MessageInfo
 	local                bool // locally constructed messages have no inbound stream
 	ctx                  context.Context
@@ -582,12 +579,14 @@ func NewMessage(cmd uint32, flags uint8, appid, hopbyhop, endtoend uint32, dicti
 // one Message.Validate checks the request against, so the flags pass its
 // check. A command that dictionary does not define, or whose definition
 // does not state the P bit, gets R alone. A nil dictionary means
-// the shared, initially base-only dict.Default.
+// the shared, initially base-only dict.Default. The request keeps this
+// dictionary revision until RebindDictionary is called.
 //
 // Use NewMessage to choose every flag.
 func NewRequest(cmd uint32, appid uint32, dictionary *dict.Parser) *Message {
 	m := NewMessage(cmd, RequestFlag, appid, 0, 0, dictionary)
-	if command, err := m.Dictionary().Snapshot().FindCommand(appid, cmd); err == nil {
+	m.snapshot = m.Dictionary().Snapshot()
+	if command, err := m.snapshot.FindCommand(appid, cmd); err == nil {
 		if proxiable := command.Request.Proxiable; proxiable != nil && *proxiable {
 			m.Header.CommandFlags |= ProxiableFlag
 		}
@@ -606,9 +605,8 @@ func (m *Message) Dictionary() *dict.Parser {
 	return m.dictionary
 }
 
-// DictionarySnapshot returns the immutable dictionary snapshot pinned when m
-// was decoded or rebound via RebindDictionary, or the current snapshot of
-// m.Dictionary() for locally constructed messages.
+// DictionarySnapshot returns the revision pinned by NewRequest, decoding,
+// or RebindDictionary. An unbound NewMessage uses the current revision.
 func (m *Message) DictionarySnapshot() *dict.Snapshot {
 	if m != nil && m.snapshot != nil {
 		return m.snapshot
@@ -740,7 +738,7 @@ func (m *Message) WriteToStreamContext(ctx context.Context, c Conn, stream uint)
 	if c == nil {
 		return 0, errors.New("diam: nil Conn")
 	}
-	return m.writeWithOptions(ctx, c, stream, 0, true)
+	return m.writeWithOptions(ctx, c, stream, true)
 }
 
 // WriteWithOptions writes one message through the outermost Conn, keeping
@@ -792,34 +790,14 @@ func outboundStreamsFor(writer io.Writer) uint16 {
 	return 0
 }
 
-// WriteToWithRetry serializes the Message and writes into the writer, retrying
-// whole-message timeout failures when zero bytes were delivered.
-//
-// Deprecated: Prefer WriteToContext on Conn and handle protocol-level
-// retransmission (with RFC 6733 §3 T-bit semantics) at the caller.
-func (m *Message) WriteToWithRetry(writer io.Writer, retries uint) (int64, error) {
-	stream := m.resolvedWriteStream(writer)
-	n, err := m.WriteToStreamWithRetry(writer, stream, retries)
-	return int64(n), err
-}
-
 // WriteToStream serializes the Message and writes into the writer.
 // If writer implements MultistreamWriter, writes the message into specified stream.
 // A Conn is written with its own WriteStream, so a wrapper sees the message.
-func (m *Message) WriteToStream(writer io.Writer, stream uint) (n int, err error) {
-	return m.WriteToStreamWithRetry(writer, stream, 0)
+func (m *Message) WriteToStream(writer io.Writer, stream uint) (int, error) {
+	return m.writeWithOptions(context.Background(), writer, stream, false)
 }
 
-// WriteToStreamWithRetry serializes the Message and writes into the writer with
-// specified whole-message timeout retries when zero delivery is established.
-//
-// Deprecated: Prefer WriteToStreamContext on Conn and handle protocol-level
-// retransmission at the caller.
-func (m *Message) WriteToStreamWithRetry(writer io.Writer, stream, retries uint) (n int, err error) {
-	return m.writeWithOptions(context.Background(), writer, stream, retries, false)
-}
-
-func (m *Message) writeWithOptions(ctx context.Context, writer io.Writer, stream, retries uint, contextual bool) (int, error) {
+func (m *Message) writeWithOptions(ctx context.Context, writer io.Writer, stream uint, contextual bool) (int, error) {
 	l, err := m.serializedLength()
 	if err != nil {
 		return 0, err
@@ -848,72 +826,19 @@ func (m *Message) writeWithOptions(ctx context.Context, writer io.Writer, stream
 	if err := m.serializeTo(b, l); err != nil {
 		return 0, err
 	}
+	var n int
 	if contextual {
-		n, err := writer.(Conn).WriteStreamContext(ctx, b, stream)
-		if err == nil && n != len(b) {
-			err = io.ErrShortWrite
-		}
-		return n, err
+		n, err = writer.(Conn).WriteStreamContext(ctx, b, stream)
+	} else if w, ok := writer.(MultistreamWriter); ok {
+		// Conn also implements MultistreamWriter. Keep the outer wrapper in the path.
+		n, err = w.WriteStream(b, stream)
+	} else {
+		n, err = writer.Write(b)
 	}
-	switch w := writer.(type) {
-	case Conn:
-		// Every Conn has WriteStream; calling the outermost one keeps a
-		// wrapper's own Write/WriteStream in the path.
-		return writeStreamRetry(w, b, stream, retries)
-	case MultistreamWriter:
-		return writeStreamRetry(w, b, stream, retries)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
 	}
-	return writeRetry(writer, b, retries)
-}
-
-func canRetryWholeWrite(wn int, err error) bool {
-	if wn != 0 || err == nil {
-		return false
-	}
-	var we *WriteError
-	if errors.As(err, &we) && we.Delivery != NotSent {
-		return false
-	}
-	var nerr net.Error
-	return errors.As(err, &nerr) && nerr.Timeout()
-}
-
-func writeRetry(w io.Writer, b []byte, retries uint) (n int, err error) {
-	var wn int
-	for {
-		wn, err = w.Write(b)
-		n += wn
-		if err == nil {
-			if wn < len(b) {
-				return n, io.ErrShortWrite
-			}
-			return n, nil
-		}
-		if retries == 0 || !canRetryWholeWrite(wn, err) {
-			return n, err
-		}
-		retries--
-	}
-}
-
-func writeStreamRetry(w interface {
-	WriteStream([]byte, uint) (int, error)
-}, b []byte, stream, retries uint) (n int, err error) {
-	var wn int
-	for {
-		wn, err = w.WriteStream(b, stream)
-		n += wn
-		if err == nil {
-			if wn < len(b) {
-				return n, io.ErrShortWrite
-			}
-			return n, nil
-		}
-		if retries == 0 || !canRetryWholeWrite(wn, err) {
-			return n, err
-		}
-		retries--
-	}
+	return n, err
 }
 
 // Serialize returns the serialized bytes of the Message.

@@ -20,12 +20,10 @@ import (
 )
 
 var (
-	ErrInvalidEndpoint = errors.New("diam: invalid endpoint")
-	// Deprecated: use ErrUnsupportedPlatform.
-	ErrDTLSSCTPUnsupported = ErrUnsupportedPlatform
-	ErrCertificateMissing  = errors.New("diam: missing certificate")
-	ErrMutualAuthRequired  = errors.New("diam: mutual X.509 authentication required")
-	ErrUnauthorizedPeer    = errors.New("diam: unauthorized peer")
+	ErrInvalidEndpoint    = errors.New("diam: invalid endpoint")
+	ErrCertificateMissing = errors.New("diam: missing certificate")
+	ErrMutualAuthRequired = errors.New("diam: mutual X.509 authentication required")
+	ErrUnauthorizedPeer   = errors.New("diam: unauthorized peer")
 )
 
 type Transport uint8

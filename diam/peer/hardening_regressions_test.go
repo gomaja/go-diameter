@@ -1172,11 +1172,8 @@ func TestSCTPWriteTimeoutPolicyConsistentAcrossQueueDelay(t *testing.T) {
 					}
 				}
 
-				if gotClosed := dconnA.Closed() || rawA.closed.Load(); gotClosed != tc.expectClosed {
-					t.Fatalf("connA closed = %v (aborted=%v), want %v", gotClosed, rawA.aborted.Load(), tc.expectClosed)
-				}
-				// Allow writer goroutine to run its defer releaseControl after
-				// Send returned on caller ctx.Done().
+				// Failover can finish before the first writer runs its deferred
+				// transport close. It releases the control ID after that close.
 				dl := time.Now().Add(time.Second)
 				for time.Now().Before(dl) {
 					m.pendingMu.Lock()
@@ -1186,6 +1183,9 @@ func TestSCTPWriteTimeoutPolicyConsistentAcrossQueueDelay(t *testing.T) {
 						break
 					}
 					time.Sleep(time.Millisecond)
+				}
+				if gotClosed := dconnA.Closed() || rawA.closed.Load(); gotClosed != tc.expectClosed {
+					t.Fatalf("connA closed = %v (aborted=%v), want %v", gotClosed, rawA.aborted.Load(), tc.expectClosed)
 				}
 				assertCleanAccounting(t, m)
 			})
