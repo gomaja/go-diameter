@@ -281,7 +281,7 @@ func TestRemovePeerBeforeStartAndRoutePruning(t *testing.T) {
 		t.Fatalf("add while removing=%v", err)
 	}
 	next := m.routes.Load()
-	if len(next.entries) != 1 || !slices.Equal(next.entries[key], []string{"a.example.net", "b.example.net"}) || len(original.entries[key]) != 3 || len(m.dynamicRoutes[key]) != 1 {
+	if len(next.entries) != 2 || !m.HasExactRoute("only.net", 4) || !slices.Equal(next.entries[key], []string{"a.example.net", "b.example.net"}) || len(original.entries[key]) != 3 || len(m.dynamicRoutes[key]) != 1 {
 		t.Fatalf("invalid pruning: %v", next.entries)
 	}
 	if err := m.SetRoutes(routes); !errors.Is(err, ErrPeerRemoving) || m.routes.Load() != next {

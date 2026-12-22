@@ -404,6 +404,9 @@ func TestDiscoveryActualWriterChecksDeadline(t *testing.T) {
 	if s == nil {
 		t.Fatal("session failed")
 	}
+	a.active = s
+	fixtureAuthenticated(a)
+	a.publish(nil)
 	first := outboundRequest("", "example.net")
 	if err := s.send(first, false); err != nil {
 		t.Fatal(err)
@@ -1027,8 +1030,8 @@ func TestDiscoveryRawIdentityGuardsRemainIndependent(t *testing.T) {
 	spec.Realm = "banK.example.net"
 	a.discovery.Store(&discoveryState{spec: spec, expires: spec.ExpiresAt})
 	a.publish(nil)
-	if err := m.SetRoutes([]Route{{Realm: spec.Realm, ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{a.cfg.Host}}}); err != nil {
-		t.Fatal(err)
+	if err := m.SetRoutes([]Route{{Realm: spec.Realm, ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{a.cfg.Host}}}); err == nil {
+		t.Fatal("non-ASCII static realm accepted")
 	}
 	for _, host := range []string{"", string(a.cfg.Host)} {
 		if _, _, err := m.selectPeer(outboundRequest(host, string(spec.Realm)), nil); err == nil {
@@ -1040,12 +1043,6 @@ func TestDiscoveryRawIdentityGuardsRemainIndependent(t *testing.T) {
 	}
 	if sessions[0].leaseAllowsWrite(writeRequest{msg: outboundRequest("", string(spec.Realm))}) {
 		t.Fatal("raw non-ASCII actual writer admitted")
-	}
-	if err := m.SetRoutes([]Route{{Realm: spec.Realm, ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{actors[1].cfg.Host}}}); err != nil {
-		t.Fatal(err)
-	}
-	if !m.HasRoute(spec.Realm, 4) {
-		t.Fatal("static HasRoute behavior changed")
 	}
 	spec.Realm = "example.net"
 	spec.AllowRealm = func(_, _ datatype.DiameterIdentity) bool { return true }

@@ -241,6 +241,9 @@ func runExpiredCapabilities(t *testing.T, inbound bool) {
 
 // Fixtures that start directly in Open skip the capabilities exchange.
 func fixtureAuthenticated(a *actor) {
+	if a.meta != nil {
+		fixtureOffer(a, a.meta.Applications...)
+	}
 	a.authenticatedGen = a.active.gen
 	a.lastAuthenticatedAt = a.m.now()
 }
@@ -370,8 +373,9 @@ func TestAuthenticatedSnapshotClearsOnTransportClose(t *testing.T) {
 		if !before.Authenticated || before.AuthenticatedAt.IsZero() || !before.Eligible {
 			t.Fatalf("expected open authenticated peer: %+v", before)
 		}
-		actors, _ := h.m.snapshotActors()
-		a := actors[0]
+		h.m.mu.RLock()
+		a := h.m.peers[identity(before.Host)]
+		h.m.mu.RUnlock()
 		s := a.activeSession.Load()
 		if s == nil {
 			t.Fatal("missing active session")
@@ -387,7 +391,7 @@ func TestAuthenticatedSnapshotClearsOnTransportClose(t *testing.T) {
 		// Close transport while the actor loop is stalled before connGone runs.
 		s.c.Close()
 		after := h.m.Peers()[0]
-		if after.Authenticated || !after.AuthenticatedAt.IsZero() || after.Eligible || !after.LastAuthenticatedAt.Equal(before.AuthenticatedAt) {
+		if after.IneligibleReason != IneligibleNotOpen || after.Authenticated || !after.AuthenticatedAt.IsZero() || after.Eligible || !after.LastAuthenticatedAt.Equal(before.AuthenticatedAt) {
 			t.Fatalf("stale snapshot after physical transport close: before=%+v after=%+v", before, after)
 		}
 	})

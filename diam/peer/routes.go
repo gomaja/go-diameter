@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/gomaja/go-diameter/diam/datatype"
 )
@@ -16,7 +15,8 @@ import (
 const DefaultRealm datatype.DiameterIdentity = "*"
 
 // Route maps a Destination-Realm or DefaultRealm and an exact header
-// Application-Id to ordered peers.
+// Application-Id to ordered peers. An exact route with no peers reserves
+// that key against default fallback until SetRoutes omits the entry.
 type Route struct {
 	Realm         datatype.DiameterIdentity
 	ApplicationID uint32
@@ -43,18 +43,18 @@ func (m *Manager) SetRoutes(routes []Route) error {
 		realm := identity(r.Realm)
 		if r.Realm == DefaultRealm {
 			realm = ""
-		} else if realm == "" || strings.ContainsAny(realm, "* ") {
+		} else if !r.Realm.Valid() {
 			return fmt.Errorf("peer: invalid route realm %q", r.Realm)
 		}
 		key := routeKey{realm: realm, app: r.ApplicationID}
 		if _, exists := next.entries[key]; exists {
 			return fmt.Errorf("peer: duplicate route for %s/%d", r.Realm, r.ApplicationID)
 		}
-		if len(r.PeerHosts) == 0 {
+		if realm == "" && len(r.PeerHosts) == 0 {
 			return fmt.Errorf("peer: route %s/%d has no peers", r.Realm, r.ApplicationID)
 		}
 		seen := make(map[string]bool, len(r.PeerHosts))
-		peers := make([]string, 0, len(r.PeerHosts))
+		var peers []string
 		for _, host := range r.PeerHosts {
 			name := identity(host)
 			if name == "" || seen[name] {
@@ -84,7 +84,23 @@ func (t *routeTable) without(host string) *routeTable {
 		}
 		if len(peers) > 0 {
 			next.entries[key] = peers
+		} else if key.realm != "" {
+			next.entries[key] = nil
 		}
 	}
 	return next
+}
+
+// HasExactRoute reports a static reservation or tracked discovery entry,
+// regardless of current peer eligibility. Expired entries shadow the default
+// until withdrawn by the discovery actor.
+func (m *Manager) HasExactRoute(realm datatype.DiameterIdentity, appID uint32) bool {
+	if realm == "" || realm == DefaultRealm {
+		return false
+	}
+	key := routeKey{identity(realm), appID}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.routes.Load().entries[key]
+	return ok || len(m.dynamicRoutes[key]) != 0
 }

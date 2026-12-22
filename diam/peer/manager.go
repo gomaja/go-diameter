@@ -149,6 +149,15 @@ type Endpoint struct {
 }
 type PeerConfig struct {
 	Host datatype.DiameterIdentity
+	// AllowedRealms restricts the authenticated Origin-Realm. Matching folds
+	// ASCII case and preserves a terminal dot. Nil permits any realm.
+	AllowedRealms []datatype.DiameterIdentity
+	// AllowedApplications limits application requests in both directions.
+	// Nil adds no restriction. Both lists reject non-nil empty values.
+	AllowedApplications []uint32
+	// Admission may further restrict routing after CER/CEA. Exclusion keeps
+	// the authenticated connection and its watchdog running.
+	Admission AdmissionPredicate
 	// The strongest authentication requirement applies to every candidate,
 	// including retries and competing inbound connections.
 	Endpoints []Endpoint
@@ -166,6 +175,8 @@ type PeerConfig struct {
 	ClosingTimeout time.Duration
 }
 type Config struct {
+	// Peers registers initial static peers with the same checks as AddPeer.
+	Peers    []PeerConfig
 	Observer diam.Observer
 	LogMode  diam.LogMode
 	Runtime  *diam.Runtime
@@ -273,13 +284,20 @@ type PeerSnapshot struct {
 	ReconnectAttempts   uint64
 	LastFailureReason   diam.Reason
 
-	Host, Realm  datatype.DiameterIdentity
-	Applications []uint32
-	State        PeerState
-	Generation   uint64
-	Watchdog     WatchdogState
-	Eligible     bool
-	Dynamic      bool
+	Host, Realm            datatype.DiameterIdentity
+	Applications           []uint32 // Compatibility copy of NegotiatedApplications.
+	AdvertisedApplications []uint32 // Concrete IDs from the complete remote offer.
+	NegotiatedApplications []uint32 // Common IDs from CER/CEA.
+	EffectiveApplications  []uint32 // Concrete IDs permitted by routing policy.
+	RemoteRelay            bool
+	PolicyExcluded         bool
+	PolicyReason           PolicyReason
+	IneligibleReason       IneligibleReason
+	State                  PeerState
+	Generation             uint64
+	Watchdog               WatchdogState
+	Eligible               bool
+	Dynamic                bool
 	// ExpiresAt bounds the active session by its lease and credentials.
 	ExpiresAt          time.Time
 	Security           diam.SecurityState
@@ -298,17 +316,21 @@ type Manager struct {
 	retries               *executor.Executor[retryTask]
 	transport.ProtocolControlMarker
 	transport.DictionarySnapshot
-	handlerMux       *diam.ServeMux
-	duplicates       *duplicateSuppressor
-	closingCh        chan struct{}
-	hasHandlers      atomic.Bool
-	cfg              Config
-	dictSnapshot     *dict.Snapshot
-	localBaseApps    []base.LocalApplication
-	mu               sync.RWMutex
-	peers            map[string]*actor
-	retiredActors    []*actor
-	dynamicRoutes    map[routeKey][]dynamicRoute
+	handlerMux    *diam.ServeMux
+	duplicates    *duplicateSuppressor
+	closingCh     chan struct{}
+	hasHandlers   atomic.Bool
+	cfg            Config
+	useSystemClock bool
+	dictSnapshot   *dict.Snapshot
+	localBaseApps []base.LocalApplication
+	mu            sync.RWMutex
+	peers         map[string]*actor
+	retiredActors []*actor
+
+	dynamicRoutes        map[routeKey][]dynamicRoute
+	dynamicRoutesByActor map[*actor][]routeKey
+
 	sessions         map[diam.Conn]*session
 	retiredSessions  map[diam.Conn]*session
 	server           *diam.Server
@@ -386,6 +408,7 @@ func New(cfg Config) (*Manager, error) {
 	cfg.Settings.AuthApplicationID = base.CloneAVPs(cfg.Settings.AuthApplicationID)
 	cfg.Settings.AcctApplicationID = base.CloneAVPs(cfg.Settings.AcctApplicationID)
 	cfg.Settings.VendorSpecificApplicationID = base.CloneAVPs(cfg.Settings.VendorSpecificApplicationID)
+	useSystemClock := cfg.Now == nil && cfg.Clock == nil
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 		if clock, ok := cfg.Clock.(interface{ Now() time.Time }); ok {
@@ -485,7 +508,9 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Limits.PendingPerPeer <= 0 {
 		cfg.Limits.PendingPerPeer = 1024
 	}
-	m := &Manager{handlerMux: diam.NewServeMux(), cfg: cfg, dynamicRoutes: make(map[routeKey][]dynamicRoute), peers: make(map[string]*actor), sessions: make(map[diam.Conn]*session), retiredSessions: make(map[diam.Conn]*session), done: make(chan struct{}), closed: make(chan struct{}), callbackQ: make(chan PeerEvent, cfg.Limits.ObserverQueue), pending: make(map[*session]map[uint32]*pendingRequest), controls: make(map[*session]map[uint32]struct{}), localApps: make(map[uint32]struct{})}
+	m := &Manager{handlerMux: diam.NewServeMux(), cfg: cfg, useSystemClock: useSystemClock, dynamicRoutes: make(map[routeKey][]dynamicRoute), peers: make(map[string]*actor), sessions: make(map[diam.Conn]*session), retiredSessions: make(map[diam.Conn]*session), done: make(chan struct{}), closed: make(chan struct{}), callbackQ: make(chan PeerEvent, cfg.Limits.ObserverQueue), pending: make(map[*session]map[uint32]*pendingRequest), controls: make(map[*session]map[uint32]struct{}), localApps: make(map[uint32]struct{})}
+	m.dynamicRoutesByActor = make(map[*actor][]routeKey)
+	m.cfg.Peers = nil
 	m.abortPool = resource.NewPool(diam.DefaultServerLimits().MaxAbortWorkers)
 	if cfg.Runtime != nil {
 		m.abortPool = cfg.Runtime.AbortPool()
@@ -533,7 +558,20 @@ func New(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 	m.routes.Store(&routeTable{entries: make(map[routeKey][]string)})
+	for _, peer := range cfg.Peers {
+		a, err := m.staticActor(peer)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := m.registerStatic(a); err != nil {
+			return nil, err
+		}
+	}
 	go m.deliverEvents()
+	for _, a := range m.peers {
+		a.notify(nil)
+		go a.run()
+	}
 	return m, nil
 }
 
@@ -682,7 +720,7 @@ func (m *Manager) callEndToEnd(ctx context.Context, timeout time.Duration, stopC
 	}
 }
 
-func (m *Manager) validatePeerOverrides(cfg PeerConfig) (PeerConfig, error) {
+func (m *Manager) copyPeerConfig(cfg PeerConfig) (PeerConfig, error) {
 	if cfg.ConnectTimeout < 0 {
 		return PeerConfig{}, errors.New("peer: ConnectTimeout must be non-negative")
 	}
@@ -708,6 +746,18 @@ func (m *Manager) validatePeerOverrides(cfg PeerConfig) (PeerConfig, error) {
 		}
 		cfg.Watchdog = &wd
 	}
+	if err := cfg.normalizePolicy(); err != nil {
+		return PeerConfig{}, err
+	}
+	endpoints := make([]Endpoint, len(cfg.Endpoints))
+	for i, e := range cfg.Endpoints {
+		cloned, err := cloneEndpoint(e)
+		if err != nil {
+			return PeerConfig{}, err
+		}
+		endpoints[i] = cloned
+	}
+	cfg.Endpoints = endpoints
 	return cfg, nil
 }
 
@@ -724,32 +774,24 @@ func compareIdentity(a, b datatype.DiameterIdentity) int {
 	return strings.Compare(identity(a), identity(b))
 }
 
+func (m *Manager) staticActor(cfg PeerConfig) (*actor, error) {
+	if err := validateStaticHost(cfg.Host); err != nil {
+		return nil, err
+	}
+	copyCfg, err := m.copyPeerConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &actor{m: m, cfg: copyCfg, removalWake: make(chan struct{}, 1), events: make(chan event, m.cfg.Limits.Events), done: make(chan struct{}), state: Closed}, nil
+}
+
 // AddPeer registers a static peer before or after Start. A running manager
 // immediately schedules the initial dial for peers with endpoints.
 func (m *Manager) AddPeer(cfg PeerConfig) error {
-	if err := validateStaticHost(cfg.Host); err != nil {
-		return err
-	}
-	validated, err := m.validatePeerOverrides(cfg)
+	a, err := m.staticActor(cfg)
 	if err != nil {
 		return err
 	}
-	copyCfg := PeerConfig{
-		Host:            validated.Host,
-		Endpoints:       make([]Endpoint, len(validated.Endpoints)),
-		NoAutoReconnect: validated.NoAutoReconnect,
-		Watchdog:        validated.Watchdog,
-		ConnectTimeout:  validated.ConnectTimeout,
-		CERTimeout:      validated.CERTimeout,
-		ClosingTimeout:  validated.ClosingTimeout,
-	}
-	for i, e := range validated.Endpoints {
-		copyCfg.Endpoints[i], err = cloneEndpoint(e)
-		if err != nil {
-			return err
-		}
-	}
-	a := &actor{m: m, cfg: copyCfg, removalWake: make(chan struct{}, 1), events: make(chan event, m.cfg.Limits.Events), done: make(chan struct{}), state: Closed}
 	running, err := m.registerStatic(a)
 	if err != nil {
 		return err
@@ -788,7 +830,7 @@ func (m *Manager) registerStatic(a *actor) (bool, error) {
 		}
 		return false, fmt.Errorf("peer: duplicate Host %s", a.cfg.Host)
 	}
-	a.snapshotValue.Store(PeerSnapshot{Host: a.cfg.Host, State: Closed, Watchdog: WatchdogInitial})
+	a.snapshotValue.Store(PeerSnapshot{Host: a.cfg.Host, State: Closed, Watchdog: WatchdogInitial, IneligibleReason: IneligibleNotOpen})
 	m.peers[key] = a
 	m.wg.Add(1)
 	// Start takes its snapshot under the same lock. Exactly one caller

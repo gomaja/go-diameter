@@ -96,6 +96,29 @@ func outboundRequest(host, realm string) *diam.Message {
 	return r
 }
 
+// fixtureOffer replaces the session capabilities for synthetic route changes.
+func fixtureOffer(a *actor, apps ...uint32) {
+	s := a.active
+	s.advertisedApplications, s.negotiatedApplications, s.remoteRelay = nil, nil, false
+	for _, id := range apps {
+		if id == relayApplication {
+			s.remoteRelay = true
+			continue
+		}
+		s.advertisedApplications = append(s.advertisedApplications, id)
+		if a.m.supportsApplication(id) {
+			s.negotiatedApplications = append(s.negotiatedApplications, id)
+		}
+	}
+	if s.remoteRelay {
+		s.negotiatedApplications = nil
+		for id := range a.m.localApps {
+			s.negotiatedApplications = append(s.negotiatedApplications, id)
+		}
+		s.negotiatedApplications = sortedApplications(s.negotiatedApplications)
+	}
+}
+
 func TestOutboundSelection(t *testing.T) {
 	m, actors, sessions := outboundTestManager(t)
 	if err := m.SetRoutes([]Route{{Realm: "EXAMPLE.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"a.example.net", "b.example.net"}}}); err != nil {
@@ -118,15 +141,15 @@ func TestOutboundSelection(t *testing.T) {
 	selectHost(outboundRequest("", "example.net"), "b.example.net", nil)
 	selectHost(outboundRequest("a.example.net", "example.net"), "", ErrUnableToDeliver)
 	selectHost(outboundRequest("a.example.net", "other.net"), "", ErrUnableToDeliver)
-	actors[1].meta.Applications = []uint32{0xffffffff}
+	fixtureOffer(actors[1], 0xffffffff)
 	actors[1].publish(nil)
 	selectHost(outboundRequest("", "example.net"), "b.example.net", nil)
-	actors[1].meta.Applications = []uint32{5}
+	fixtureOffer(actors[1], 5)
 	actors[1].publish(nil)
 	selectHost(outboundRequest("", "example.net"), "", ErrUnableToDeliver)
 	selectHost(outboundRequest("", "missing.net"), "", ErrNoRoute)
 	selectHost(outboundRequest("", ""), "", ErrNoRoute)
-	actors[1].meta.Applications = []uint32{4}
+	fixtureOffer(actors[1], 4)
 	actors[1].publish(nil)
 	if err := m.SetRoutes(nil); err != nil {
 		t.Fatal(err)
@@ -142,12 +165,12 @@ func TestConfiguredDestinationNeverFallsThroughToRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := outboundRequest("a.example.net", "example.net")
-	actors[0].meta.Applications = []uint32{5}
+	fixtureOffer(actors[0], 5)
 	actors[0].publish(nil)
 	if a, _, err := m.selectPeer(request, nil); a != nil || !errors.Is(err, ErrUnableToDeliver) {
 		t.Fatalf("unnegotiated final destination selected %v: %v", a, err)
 	}
-	actors[0].meta.Applications = []uint32{4}
+	fixtureOffer(actors[0], 4)
 	actors[0].publish(nil)
 	if a, _, err := m.selectPeer(request, map[string]bool{identity(actors[0].cfg.Host): true}); a != nil || !errors.Is(err, ErrUnableToDeliver) {
 		t.Fatalf("failed final destination rerouted to %v: %v", a, err)

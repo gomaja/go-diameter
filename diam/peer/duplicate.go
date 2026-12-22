@@ -455,7 +455,7 @@ func duplicateLive(s *session, a *actor, gen uint64, req *diam.Message) bool {
 		return false
 	default:
 	}
-	if a.discovery.Load() != nil && req.Header.ApplicationID != 0 && !a.discoveryAllows(req.Header.ApplicationID) {
+	if !a.inboundAllowed(s, req.Header.ApplicationID) {
 		return false
 	}
 	if active := a.activeSession.Load(); active != nil && active != s {

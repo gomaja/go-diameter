@@ -102,7 +102,7 @@ func TestDiscoveryRouteOrderPerApplicationAndExpiry(t *testing.T) {
 		spec.RouteOrder = map[uint32]uint64{1: uint64(i), 4: uint64(1 - i)}
 		spec.ExpiresAt = now.Add(time.Duration(i+1) * time.Minute)
 		a.discovery.Store(&discoveryState{spec: spec, expires: spec.ExpiresAt})
-		a.meta.Applications = []uint32{1, 4}
+		fixtureOffer(a, 1, 4)
 		a.publish(nil)
 	}
 	for _, app := range []uint32{1, 4} {

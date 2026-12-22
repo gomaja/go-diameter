@@ -135,9 +135,11 @@ func renewalScriptNew(t *testing.T, mode int, enabled, wrapped bool, change func
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, host := range []datatype.DiameterIdentity{"known.example.net", "second.example.net"} {
-		if err = h.m.AddPeer(PeerConfig{Host: host}); err != nil {
-			t.Fatal(err)
+	if cfg.Peers == nil {
+		for _, host := range []datatype.DiameterIdentity{"known.example.net", "second.example.net"} {
+			if err = h.m.AddPeer(PeerConfig{Host: host}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	h.transport = &renewalScriptTransport{reads: make(chan restartEvent, 32), writes: make(chan []byte, 64), closed: make(chan struct{})}
@@ -1081,7 +1083,14 @@ func TestManagerRenewalScriptDiscardsQueuedOldWrites(t *testing.T) {
 			t.Fatal("discarding queued writes affected replacement")
 		}
 		fresh := h.m.getSession(pair.next)
-		sentinel := outboundRequest("known.example.net", "fresh.example.net")
+		// REOPEN permits watchdog traffic while application writes are fenced.
+		if err := fresh.send(outboundRequest("known.example.net", "fresh.example.net"), false); err == nil {
+			t.Fatal("replacement admitted an unnegotiated application during recovery")
+		}
+		sentinel, err := base.BuildDWA(watchdogRequest(t), h.m.baseSettings(fresh.c))
+		if err != nil {
+			t.Fatal(err)
+		}
 		sentinel.Header.HopByHopID = 201
 		if err := fresh.send(sentinel, false); err != nil {
 			t.Fatal(err)

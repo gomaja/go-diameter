@@ -54,11 +54,14 @@ const (
 	reconnectTimeout psmEvent = "reconnect-timeout"
 )
 
+// A single publication binds application authorization to its connection.
 type actorRoutingState struct {
-	eligible    bool
-	gen         uint64
-	remoteRelay bool
-	remoteApps  map[uint32]struct{}
+	session                         *session
+	gen, policyRev                  uint64
+	eligible, healthy               bool
+	policyExcluded                  bool
+	effectiveRelay, restrictInbound bool
+	effectiveApps                   map[uint32]struct{}
 }
 
 type actor struct {
@@ -99,7 +102,7 @@ type actor struct {
 	active            *session
 	closeCause        sm.DisconnectCause
 	snapshotValue     atomic.Value
-	publishedSession  atomic.Pointer[session]
+	predicate         *predicateResult
 	activeSession     atomic.Pointer[session]
 	handlersInFlight  atomic.Int64
 	routing           atomic.Pointer[actorRoutingState]
@@ -236,33 +239,112 @@ func (a *actor) advanceFailedDialEndpoint() {
 	a.hasActiveDialIndex = false
 }
 
+func invalidateAuthentication(p *PeerSnapshot, rs *actorRoutingState) {
+	p.Authenticated, p.Eligible = false, false
+	p.AuthenticatedAt = time.Time{}
+	p.IneligibleReason = IneligibleNotOpen
+	p.PolicyExcluded, p.PolicyReason = false, PolicyReasonNone
+	p.EffectiveApplications = nil
+	if rs != nil {
+		rs.eligible, rs.healthy = false, false
+		rs.policyExcluded, rs.effectiveRelay = false, false
+		rs.effectiveApps = nil
+	}
+}
+
 func (a *actor) publishedSnapshot() PeerSnapshot {
 	v := a.snapshotValue.Load().(PeerSnapshot)
 	if v.Authenticated {
-		s := a.publishedSession.Load()
-		if s == nil {
-			v.Authenticated = false
-			v.AuthenticatedAt = time.Time{}
-			v.Eligible = false
-		} else if _, gen := s.binding(); gen != v.Generation || s.terminal.Load() || s.isRetired() || s.c.Closed() {
-			v.Authenticated = false
-			v.AuthenticatedAt = time.Time{}
-			v.Eligible = false
+		rs := a.routing.Load()
+		if rs == nil || rs.gen != v.Generation || !liveSession(rs.session) {
+			invalidateAuthentication(&v, nil)
 		}
 	}
-	v.Eligible = v.Eligible && !a.retiring.Load() && (v.SecurityValidUntil.IsZero() || a.m.cfg.Now().Before(v.SecurityValidUntil))
 	if d := a.discovery.Load(); d != nil {
-		v.Dynamic = true
-		v.ExpiresAt = d.expires
-		v.Eligible = v.Eligible && a.leaseLive()
+		v.Dynamic, v.ExpiresAt = true, d.expires
 	}
+	a.checkLifetime(&v)
 	return v
 }
 
-func (a *actor) snapshot() PeerSnapshot {
-	v := a.publishedSnapshot()
-	v.Applications = append([]uint32(nil), v.Applications...)
-	return v
+func liveSession(s *session) bool {
+	return s != nil && !s.terminal.Load() && !s.isRetired() && !s.c.Closed()
+}
+
+func (a *actor) checkLifetime(p *PeerSnapshot) bool {
+	switch {
+	case a.retiring.Load():
+		p.IneligibleReason = IneligibleRetiring
+	case !p.SecurityValidUntil.IsZero() && !a.m.clockNow().Before(p.SecurityValidUntil):
+		p.IneligibleReason = IneligibleSecurityExpired
+	case !a.leaseLive():
+		p.IneligibleReason = IneligibleLeaseExpired
+	default:
+		return true
+	}
+	p.Eligible = false
+	return false
+}
+
+func (a *actor) snapshot() PeerSnapshot { return a.publishedSnapshot().clone() }
+
+func (a *actor) prepareRouting(p *PeerSnapshot, d *discoveryState) *actorRoutingState {
+	s := a.active
+	if s != nil {
+		p.ConnectionID = diam.ConnectionID(s.c)
+		if tc, ok := diam.ConnAs[diam.TransportConn](s.c); ok {
+			p.Transport = tc.Transport()
+		}
+		p.Security = s.security
+		p.SecuritySummary = p.Security.Summary()
+		p.SecurityValidUntil = p.Security.ValidUntil
+		p.ExpiresAt = p.SecurityValidUntil
+	}
+	if d != nil {
+		p.Dynamic, p.ExpiresAt = true, d.expires
+	}
+	if a.meta != nil && (a.state == IOpen || a.state == ROpen || a.state == Closing) {
+		p.Realm = a.meta.OriginRealm
+		if s != nil {
+			p.AdvertisedApplications, p.RemoteRelay = s.advertisedApplications, s.remoteRelay
+			p.NegotiatedApplications = s.negotiatedApplications
+			p.Applications = p.NegotiatedApplications
+		}
+	}
+	// RFC 6733 §§5.3, 5.6. Recovery and local policy never undo a
+	// successful capabilities commit.
+	p.Authenticated = (a.state == IOpen || a.state == ROpen) && a.authenticatedGen == p.Generation &&
+		!a.lastAuthenticatedAt.IsZero() && liveSession(s)
+	if p.Authenticated {
+		p.AuthenticatedAt = a.lastAuthenticatedAt
+	}
+	rs := a.evaluatePolicy(p, d)
+	// The transport can close while user policy runs.
+	if p.Authenticated && !liveSession(s) {
+		invalidateAuthentication(p, rs)
+	}
+	healthy := false
+	switch {
+	case a.ownStop:
+		p.IneligibleReason = IneligibleStopping
+	case !p.Authenticated || s.inbound && (!s.ceaWritten.Load() || a.deferRoutingPublish):
+		p.IneligibleReason = IneligibleNotOpen
+	case p.PolicyExcluded:
+		// Retain the specific exclusion even during watchdog recovery.
+		healthy = p.Watchdog == WatchdogOkay
+	case p.Watchdog == WatchdogReopen:
+		// RFC 3539 §3.4.1 item 5. Wait for three successful probes.
+		p.IneligibleReason = IneligibleRecovering
+	case p.Watchdog != WatchdogOkay:
+		p.IneligibleReason = IneligibleWatchdog
+	default:
+		healthy = true
+		p.Eligible = true
+	}
+	lifetimeOK := a.checkLifetime(p)
+	rs.eligible = p.Eligible
+	rs.healthy = healthy && lifetimeOK
+	return rs
 }
 
 // publishedWatchdog is the last health published for peer observers. The core
@@ -294,51 +376,8 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 		p.LastFailureReason = peerReason(err)
 	}
 	publishedActive := a.active != nil && (!a.active.inbound || (a.active.ceaWritten.Load() && !a.deferRoutingPublish))
-	if a.active != nil {
-		p.ConnectionID = diam.ConnectionID(a.active.c)
-		if tc, ok := diam.ConnAs[diam.TransportConn](a.active.c); ok {
-			p.Transport = tc.Transport()
-		}
-		p.Security = a.active.security
-		p.SecuritySummary = p.Security.Summary()
-		p.SecurityValidUntil = p.Security.ValidUntil
-		p.ExpiresAt = p.SecurityValidUntil
-	}
-	// RFC 6733 §§5.3, 5.6 and RFC 3539 §3.4.1 item 5. A recovered
-	// connection has exchanged capabilities before it can carry traffic.
-	p.Authenticated = (a.state == IOpen || a.state == ROpen) && a.active != nil &&
-		a.authenticatedGen == gen && !a.lastAuthenticatedAt.IsZero() &&
-		!a.active.terminal.Load() && !a.active.isRetired() && !a.active.c.Closed()
-	if p.Authenticated {
-		p.AuthenticatedAt = a.lastAuthenticatedAt
-	}
-	p.Eligible = p.Authenticated && publishedActive && a.active.securityLive() &&
-		health == WatchdogOkay && !a.retiring.Load() && a.leaseLive() && !a.ownStop
-	if d := a.discovery.Load(); d != nil {
-		p.Dynamic = true
-		p.ExpiresAt = d.expires
-	}
-	if a.meta != nil && (a.state == IOpen || a.state == ROpen || a.state == Closing) {
-		p.Realm = a.meta.OriginRealm
-		p.Applications = append([]uint32(nil), a.meta.Applications...)
-	}
-	rs := &actorRoutingState{eligible: p.Eligible, gen: gen}
-	if p.Eligible && len(p.Applications) > 0 {
-		apps := make(map[uint32]struct{}, len(p.Applications))
-		for _, id := range p.Applications {
-			if id == 0xffffffff {
-				rs.remoteRelay = true
-			}
-			apps[id] = struct{}{}
-		}
-		rs.remoteApps = apps
-	}
+	rs := a.prepareRouting(&p, a.discovery.Load())
 	a.routing.Store(rs)
-	if p.Authenticated {
-		a.publishedSession.Store(a.active)
-	} else {
-		a.publishedSession.Store(nil)
-	}
 	a.snapshotValue.Store(p)
 	a.transitions(prev, p, err)
 	if publishedActive {
@@ -346,16 +385,14 @@ func (a *actor) publishHealth(health WatchdogState, err error) {
 	} else {
 		a.activeSession.Store(nil)
 	}
-	if p.Eligible && p.Dynamic {
+	if p.Dynamic && publishedActive && p.Authenticated && health == WatchdogOkay && (p.Eligible || p.PolicyExcluded) {
 		a.publishDiscoveryRoutes()
 		a.signalReady(nil)
 	} else if err != nil {
 		a.signalReady(err)
 	}
 	if err != nil || !hasPrev || prev.State != a.state || a.state == IOpen || a.state == ROpen || a.state == Closed {
-		eventPeer := p
-		eventPeer.Applications = append([]uint32(nil), p.Applications...)
-		a.m.notify(PeerEvent{Peer: eventPeer, Reason: err})
+		a.m.notify(PeerEvent{Peer: p.clone(), Reason: err})
 	}
 }
 func (a *actor) notify(err error) { a.m.notify(PeerEvent{Peer: a.snapshot(), Reason: err}) }

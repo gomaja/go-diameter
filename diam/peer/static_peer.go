@@ -47,7 +47,8 @@ func validateStaticHost(host datatype.DiameterIdentity) error {
 // error does not restore the registration. Direct requests and requests
 // without an alternate may finish for up to the shorter of the request and
 // closing timeouts, followed by a bounded DPR/DPA exchange. Routes must be
-// reconfigured if the host is added again.
+// reconfigured if the host is added again. Empty exact routes continue to
+// shadow the default until withdrawn by SetRoutes.
 // Handlers should call RemovePeer
 // asynchronously, as removal gives admitted handlers time to finish.
 func (m *Manager) RemovePeer(ctx context.Context, host datatype.DiameterIdentity, opts ...RemovePeerOptions) error {
