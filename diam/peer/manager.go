@@ -76,15 +76,17 @@ type Timers struct {
 	// outbound queue wait for Manager.Send). Zero defaults to Closing so writes
 	// remain bounded by disconnect teardown; negative values are rejected by New.
 	Write time.Duration
+	// ReconnectMax caps the reconnect delay including jitter. Zero uses five minutes.
+	ReconnectMax time.Duration
 }
 
 type Limits struct {
 	// Events sizes each peer actor's event mailbox and serves as the fallback
 	// default for IngressQueue, WriteQueue, and ObserverQueue when unset.
-	// Values <= 0 default to 64.
+	// Zero selects 64 events and 1024 pending requests per peer.
 	Events, PendingPerPeer int
 	// HandlersPerConnection bounds the request handlers running concurrently on
-	// one connection, whatever Server.MaxConcurrentHandlers is. Values <= 0 use 64.
+	// one connection, whatever Server.MaxConcurrentHandlers is. Zero uses 64.
 	// Admitted requests beyond HandlersPerConnection are queued up to
 	// ApplicationQueue without stalling protocol reads (DWR/DWA, DPR/DPA, and
 	// matched Send answers keep progressing). Requests arriving when both
@@ -106,7 +108,8 @@ type Limits struct {
 	// Zero defaults to Events; negative values are rejected by New.
 	WriteQueue int
 	// MaxQueuedBytes bounds the combined wire bytes waiting in a session's
-	// ingress and write queues. Zero uses DefaultServerLimits().MaxQueuedBytes.
+	// ingress, write, pre-handshake and overload queues (including the active
+	// overload reply). Zero uses DefaultServerLimits().MaxQueuedBytes.
 	// A shared Runtime also enforces its aggregate limit across sessions.
 	MaxQueuedBytes int64
 	// ApplicationQueue sizes each session's bounded waiting queue for inbound
@@ -117,6 +120,11 @@ type Limits struct {
 	// ObserverQueue sizes the asynchronous OnPeerEvent notification queue.
 	// Zero defaults to Events; negative values are rejected by New.
 	ObserverQueue int
+	// RetryWorkers bounds concurrent failover jobs. Zero uses GOMAXPROCS, up to 16.
+	RetryWorkers int
+	// RetryQueue bounds waiting jobs. Zero accommodates the larger of
+	// PendingPerPeer and the default runtime pending window.
+	RetryQueue int
 }
 
 // PeerWatchdogConfig overrides Manager's default watchdog timing or SCTP
@@ -212,9 +220,9 @@ type Config struct {
 	// EndToEnd MUST be non-blocking and non-reentrant: it must return promptly
 	// without calling Manager.Send, Drain, Close, or other blocking Manager
 	// operations.
-	// The default uses process-start seconds in the high 12 bits and a random
-	// low 20-bit counter. It assumes fewer than 2^20 requests per four minutes:
-	// sustained higher rates can collide across a restart (RFC 6733 §3).
+	// The default shares diam.NextEndToEndID across the process (RFC 6733 §3).
+	// Supply a durable generator for deterministic uniqueness across restarts
+	// or multiple processes using the same Origin-Host.
 	EndToEnd func() (uint32, error)
 	// OnPeerEvent is observational. It receives initial peer registration, every
 	// RFC 6733 §5.6 PeerState transition (including connecting states
@@ -309,24 +317,25 @@ type PeerEvent struct {
 }
 
 type Manager struct {
-	observer              observe.Dispatcher[diam.Event]
-	events                diam.EventLogger
-	failovers, reconnects atomic.Uint64
-	abortPool             *resource.Pool
-	retries               *executor.Executor[retryTask]
+	observer                            observe.Dispatcher[diam.Event]
+	events                              diam.EventLogger
+	failovers, reconnects               atomic.Uint64
+	retryQueueRejections, callbackDrops atomic.Uint64
+	abortPool                           *resource.Pool
+	retries                             *executor.Executor[retryTask]
 	transport.ProtocolControlMarker
 	transport.DictionarySnapshot
-	handlerMux    *diam.ServeMux
-	duplicates    *duplicateSuppressor
-	closingCh     chan struct{}
-	hasHandlers   atomic.Bool
+	handlerMux     *diam.ServeMux
+	duplicates     *duplicateSuppressor
+	closingCh      chan struct{}
+	hasHandlers    atomic.Bool
 	cfg            Config
 	useSystemClock bool
 	dictSnapshot   *dict.Snapshot
-	localBaseApps []base.LocalApplication
-	mu            sync.RWMutex
-	peers         map[string]*actor
-	retiredActors []*actor
+	localBaseApps  []base.LocalApplication
+	mu             sync.RWMutex
+	peers          map[string]*actor
+	retiredActors  []*actor
 
 	dynamicRoutes        map[routeKey][]dynamicRoute
 	dynamicRoutesByActor map[*actor][]routeKey
@@ -348,9 +357,10 @@ type Manager struct {
 	wg               sync.WaitGroup
 	callbackQ        chan PeerEvent
 	routes           atomic.Pointer[routeTable]
-	endToEnd         endToEndAllocator
 	endToEndSem      chan struct{}
 	pendingMu        sync.Mutex
+	logicalPending   map[*pendingRequest]struct{} // includes detached retries, guarded by pendingMu
+	pendingAttempts  int
 	pending          map[*session]map[uint32]*pendingRequest
 	controls         map[*session]map[uint32]struct{}
 	nextHop          uint32
@@ -418,6 +428,12 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Clock == nil {
 		cfg.Clock = realClock{}
 	}
+	if cfg.Timers.Connect < 0 || cfg.Timers.CER < 0 || cfg.Timers.Closing < 0 || cfg.Timers.Request < 0 || cfg.Timers.ReconnectMax < 0 {
+		return nil, errors.New("peer: Connect, CER, Closing, Request and ReconnectMax must be non-negative")
+	}
+	if cfg.Timers.ReconnectMax == 0 {
+		cfg.Timers.ReconnectMax = 5 * time.Minute
+	}
 	if cfg.Timers.TwInit == 0 {
 		cfg.Timers.TwInit = watchdog.DefaultTw
 	}
@@ -434,13 +450,13 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Timers.Tc < 0 {
 		return nil, errors.New("peer: Tc must be positive")
 	}
-	if cfg.Timers.Connect <= 0 {
+	if cfg.Timers.Connect == 0 {
 		cfg.Timers.Connect = 5 * time.Second
 	}
-	if cfg.Timers.CER <= 0 {
+	if cfg.Timers.CER == 0 {
 		cfg.Timers.CER = 5 * time.Second
 	}
-	if cfg.Timers.Closing <= 0 {
+	if cfg.Timers.Closing == 0 {
 		cfg.Timers.Closing = 5 * time.Second
 	}
 	if cfg.Timers.Write < 0 {
@@ -449,10 +465,13 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.Timers.Write == 0 {
 		cfg.Timers.Write = cfg.Timers.Closing
 	}
-	if cfg.Limits.HandlersPerConnection <= 0 {
+	if cfg.Limits.Events < 0 || cfg.Limits.HandlersPerConnection < 0 || cfg.Limits.PendingPerPeer < 0 || cfg.Limits.RetryWorkers < 0 || cfg.Limits.RetryQueue < 0 {
+		return nil, errors.New("peer: Events, HandlersPerConnection, PendingPerPeer, RetryWorkers and RetryQueue must be non-negative")
+	}
+	if cfg.Limits.HandlersPerConnection == 0 {
 		cfg.Limits.HandlersPerConnection = 64
 	}
-	if cfg.Limits.Events <= 0 {
+	if cfg.Limits.Events == 0 {
 		cfg.Limits.Events = 64
 	}
 	if cfg.Limits.MaxQueuedBytes < 0 || cfg.Limits.IngressQueue < 0 || cfg.Limits.WriteQueue < 0 || cfg.Limits.ApplicationQueue < 0 || cfg.Limits.ObserverQueue < 0 {
@@ -495,7 +514,7 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.DecodeLimits.MaxMessageBytes > 0 && cfg.DecodeLimits.MaxMessageBytes < diam.HeaderLength {
 		return nil, fmt.Errorf("peer: DecodeLimits.MaxMessageBytes %d below header length %d", cfg.DecodeLimits.MaxMessageBytes, diam.HeaderLength)
 	}
-	if cfg.Timers.Request <= 0 {
+	if cfg.Timers.Request == 0 {
 		cfg.Timers.Request = 30 * time.Second
 	}
 	if cfg.DuplicateSuppression != nil {
@@ -505,8 +524,14 @@ func New(cfg Config) (*Manager, error) {
 		}
 		cfg.DuplicateSuppression = &opts
 	}
-	if cfg.Limits.PendingPerPeer <= 0 {
+	if cfg.Limits.PendingPerPeer == 0 {
 		cfg.Limits.PendingPerPeer = 1024
+	}
+	if cfg.Limits.RetryWorkers == 0 {
+		cfg.Limits.RetryWorkers = min(runtime.GOMAXPROCS(0), 16)
+	}
+	if cfg.Limits.RetryQueue == 0 {
+		cfg.Limits.RetryQueue = max(cfg.Limits.PendingPerPeer, diam.DefaultServerLimits().MaxPendingRequests)
 	}
 	m := &Manager{handlerMux: diam.NewServeMux(), cfg: cfg, useSystemClock: useSystemClock, dynamicRoutes: make(map[routeKey][]dynamicRoute), peers: make(map[string]*actor), sessions: make(map[diam.Conn]*session), retiredSessions: make(map[diam.Conn]*session), done: make(chan struct{}), closed: make(chan struct{}), callbackQ: make(chan PeerEvent, cfg.Limits.ObserverQueue), pending: make(map[*session]map[uint32]*pendingRequest), controls: make(map[*session]map[uint32]struct{}), localApps: make(map[uint32]struct{})}
 	m.dynamicRoutesByActor = make(map[*actor][]routeKey)
@@ -516,11 +541,9 @@ func New(cfg Config) (*Manager, error) {
 		m.abortPool = cfg.Runtime.AbortPool()
 	}
 	m.closingCh = make(chan struct{})
-	// One full peer or the default aggregate pending window can transfer
-	// at once. The ring grows on demand and idle workers exit.
-	m.retries = executor.New(min(runtime.GOMAXPROCS(0), 16),
-		max(cfg.Limits.PendingPerPeer, diam.DefaultServerLimits().MaxPendingRequests),
-		m.runRetry, executor.Hooks[retryTask]{})
+	m.logicalPending = make(map[*pendingRequest]struct{})
+	m.retries = executor.New(cfg.Limits.RetryWorkers, cfg.Limits.RetryQueue,
+		m.runRetry, executor.Hooks[retryTask]{Release: m.releaseRetryTask})
 	if opts := cfg.DuplicateSuppression; opts != nil {
 		m.duplicates = &duplicateSuppressor{owner: m, cfg: *opts, entries: make(map[duplicateKey]*duplicateEntry)}
 	}
@@ -553,9 +576,6 @@ func New(cfg Config) (*Manager, error) {
 	localCapabilities := m.baseSettings(nil)
 	for _, id := range base.AdvertisedApplicationIDs(localCapabilities) {
 		m.localApps[id] = struct{}{}
-	}
-	if err := m.endToEnd.init(); err != nil {
-		return nil, err
 	}
 	m.routes.Store(&routeTable{entries: make(map[routeKey][]string)})
 	for _, peer := range cfg.Peers {
@@ -646,7 +666,7 @@ func (m *Manager) handlersPerConnection() int {
 
 func (m *Manager) nextEndToEndID(ctx context.Context, timeout time.Duration, stopCh, actorStop <-chan struct{}) (uint32, error) {
 	if m.cfg.EndToEnd == nil {
-		return m.endToEnd.allocate(), nil
+		return diam.NextEndToEndID(), nil
 	}
 	return m.callEndToEnd(ctx, timeout, stopCh, actorStop, m.cfg.EndToEnd)
 }
@@ -838,6 +858,9 @@ func (m *Manager) registerStatic(a *actor) (bool, error) {
 	return m.started, nil
 }
 
+// DiameterRuntime returns the admission domain required by this handler.
+func (m *Manager) DiameterRuntime() *diam.Runtime { return m.cfg.Runtime }
+
 // BindServer installs the manager before Serve and preserves existing hooks.
 // Register request handlers with HandleIdx before Serve; Limits.HandlersPerConnection
 // describes how they interact with Server.MaxConcurrentHandlers.
@@ -868,7 +891,7 @@ func (m *Manager) BindServer(s *diam.Server) error {
 	if managerDict != serverDict { // RFC 6733 §5.3: validate CER and advertise CEA applications from one dictionary.
 		return errors.New("peer: Server dictionary differs from manager dictionary")
 	}
-	if m.cfg.Runtime != nil && (s.Runtime != nil && s.Runtime != m.cfg.Runtime || s.Limits != (diam.ServerLimits{})) {
+	if s.Runtime != nil && s.Runtime != m.cfg.Runtime || s.Limits != (diam.ServerLimits{}) {
 		return errors.New("peer: conflicting server runtime")
 	}
 	if err := s.ConfigureHandlerBeforeServe(m, nil, m.shutdownConnection); err != nil {
@@ -1060,8 +1083,7 @@ func (m *Manager) Close(ctx context.Context, cause sm.DisconnectCause) error {
 		actors = append(actors, a)
 	}
 	m.mu.Unlock()
-	// Detached unsent requests are absent from failoverAllPending. Settle
-	// them before waiting for actors, even if a running retry is stalled.
+	// Settle queued retries before waiting for actors, even if a worker is stalled.
 	for _, task := range m.retries.Stop() {
 		m.complete(task.request, nil, ErrFailover)
 		m.wg.Done()
@@ -1285,6 +1307,7 @@ func (m *Manager) queueEvent(e PeerEvent) bool {
 	case m.callbackQ <- e:
 		return true
 	default:
+		m.callbackDrops.Add(1)
 		return false
 	}
 }

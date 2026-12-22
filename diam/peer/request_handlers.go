@@ -99,7 +99,13 @@ type peerAppItem struct {
 }
 
 type peerAppExecutor = executor.Executor[peerAppItem]
-type peerOverloadExecutor = peerAppExecutor
+type overloadItem struct {
+	msg      *diam.Message
+	workDone func()
+	queued   queueCharge
+}
+
+type peerOverloadExecutor = executor.Executor[overloadItem]
 
 func trackConnectionWork(c diam.Conn) (func(), bool) {
 	for cur := c; cur != nil; {
@@ -158,7 +164,20 @@ func (s *session) overloadExecutor() *peerOverloadExecutor {
 	defer s.execMu.Unlock()
 	if s.overloadExec == nil {
 		capSize := max(s.m.applicationQueueCap()*2, 64)
-		s.overloadExec = executor.New(1, capSize, s.runOverloadRejection, executor.Hooks[peerAppItem]{})
+		s.overloadExec = executor.New(1, capSize, s.runOverloadRejection, executor.Hooks[overloadItem]{
+			Admit: func(item overloadItem, _ bool) (overloadItem, bool) {
+				q, err := s.chargeQueue(item.queued.size)
+				item.queued = q
+				return item, err == nil
+			},
+			Release: func(item overloadItem) {
+				defer s.m.wg.Done()
+				s.releaseQueue(item.queued)
+				if item.workDone != nil {
+					item.workDone()
+				}
+			},
+		})
 		if s.execClosed {
 			s.overloadExec.Stop()
 		}
@@ -177,12 +196,7 @@ func (s *session) closeExecutors() []peerAppItem {
 		droppedApp = appExec.Stop()
 	}
 	if overloadExec != nil {
-		for _, item := range overloadExec.Stop() {
-			if item.workDone != nil {
-				item.workDone()
-			}
-			s.m.wg.Done()
-		}
+		overloadExec.Stop()
 	}
 	return droppedApp
 }
@@ -299,7 +313,7 @@ func (s *session) enqueueOverloadRejectionWithWork(msg *diam.Message, workDone f
 	if workDone == nil {
 		workDone, _ = trackConnectionWork(s.c)
 	}
-	switch s.overloadExecutor().Submit(peerAppItem{msg: msg, workDone: workDone}) {
+	switch s.overloadExecutor().Submit(overloadItem{msg: msg, workDone: workDone, queued: queueCharge{size: retainedSize(msg)}}) {
 	case executor.Admitted:
 		return
 	case executor.Closed:
@@ -312,11 +326,7 @@ func (s *session) enqueueOverloadRejectionWithWork(msg *diam.Message, workDone f
 	}
 }
 
-func (s *session) runOverloadRejection(item peerAppItem) {
-	defer s.m.wg.Done()
-	if item.workDone != nil {
-		defer item.workDone()
-	}
+func (s *session) runOverloadRejection(item overloadItem) {
 	if s.c == nil || s.c.Closed() || s.isRetired() || s.closing.Load() {
 		return
 	}
@@ -352,6 +362,7 @@ func (s *session) rejectOverloadedRequest(m *diam.Message) {
 		code = diam.TooBusy
 		protocolError = true
 	}
+	// RFC 6733 §6.2, Verified Erratum 4887. Include both local origin AVPs.
 	answer, err := s.requestErrorAnswer(m, code, nil, protocolError)
 	if err != nil {
 		s.m.logFailure(s, m, "", slog.LevelWarn, "peer: overloaded request error answer failed", err)

@@ -35,9 +35,16 @@ func (d *duplicateSuppressor) stats() DuplicateStats {
 type ManagerStats struct {
 	PolicyExcludedPeers, RecoveringPeers                                             int
 	TotalPeers, EligiblePeers, OpenPeers, ConnectingPeers, ClosedPeers, ClosingPeers int
-	ActiveSessions, PendingRequests                                                  int
-	Failovers, ReconnectsScheduled, ObserverDrops, ObserverFailures                  uint64
-	Duplicates                                                                       DuplicateStats
+	ActiveSessions                                                                   int
+	// PendingRequests includes detached retries. PendingAttempts counts
+	// all attached wire legs, including those still eligible for late answers.
+	PendingRequests, PendingAttempts int
+	// RetryQueueDepth excludes running workers. RetryQueueRejections and
+	// CallbackDrops count full retry and OnPeerEvent queues respectively.
+	RetryQueueDepth                                                 int
+	RetryQueueRejections, CallbackDrops                             uint64
+	Failovers, ReconnectsScheduled, ObserverDrops, ObserverFailures uint64
+	Duplicates                                                      DuplicateStats
 }
 
 // Stats samples each accounting domain separately. A request retransmitted
@@ -70,16 +77,13 @@ func (m *Manager) Stats() ManagerStats {
 		}
 	}
 	m.pendingMu.Lock()
-	seen := make(map[*pendingRequest]struct{})
-	for _, requests := range m.pending {
-		for _, p := range requests {
-			if p != nil && !p.done {
-				seen[p] = struct{}{}
-			}
-		}
-	}
-	v.PendingRequests = len(seen)
+	v.PendingRequests, v.PendingAttempts = len(m.logicalPending), m.pendingAttempts
 	m.pendingMu.Unlock()
+	if m.retries != nil {
+		_, v.RetryQueueDepth = m.retries.Stats()
+	}
+	v.RetryQueueRejections = m.retryQueueRejections.Load()
+	v.CallbackDrops = m.callbackDrops.Load()
 	if d := m.duplicates; d != nil {
 		v.Duplicates = d.stats()
 	}

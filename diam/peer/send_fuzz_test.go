@@ -2,6 +2,8 @@ package peer
 
 import (
 	"testing"
+
+	"github.com/gomaja/go-diameter/diam"
 )
 
 func FuzzManagedAnswerMatching(f *testing.F) {
@@ -27,10 +29,9 @@ func FuzzEndToEndAllocator(f *testing.F) {
 	f.Add(uint32(0xabcfffff), uint16(3))
 	f.Add(uint32(0xffffffff), uint16(2))
 	f.Fuzz(func(t *testing.T, start uint32, count uint16) {
-		a := endToEndAllocator{}
-		a.next.Store(start)
+		a := diam.NewEndToEndAllocatorFromState(start - 1)
 		for i := uint32(0); i < uint32(count%1024); i++ {
-			if got, want := a.allocate(), start+i; got != want {
+			if got, want := a.Next(), start+i; got != want {
 				t.Fatalf("got %08x want %08x", got, want)
 			}
 		}

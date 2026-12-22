@@ -127,6 +127,7 @@ func ensureSessionProtocol(s *session) {
 }
 
 func fixtureCompleteWrite(s *session, w writeRequest) {
+	s.releaseQueue(w.queued)
 	if s.actor != nil {
 		select {
 		case <-s.actor.done:

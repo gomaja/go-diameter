@@ -50,24 +50,17 @@ func (a *actor) stopReconnect() {
 	}
 }
 func (a *actor) reconnectInterval() time.Duration {
-	base := a.m.cfg.Timers.Tc
-	for i := 0; i < a.failures && base < 5*time.Minute; i++ {
-		if base > 5*time.Minute/2 {
-			base = 5 * time.Minute
-			break
-		}
-		base *= 2
-	}
-	if base > 5*time.Minute {
-		base = 5 * time.Minute
+	base, limit := a.m.cfg.Timers.Tc, a.m.cfg.Timers.ReconnectMax
+	base = min(base, limit)
+	for i := 0; i < a.failures && base < limit; i++ {
+		base += min(base, limit-base)
 	}
 	// RFC 6733 §12 recommends 30s Tc. The backoff and ±20% jitter are local policy.
-	factor := 0.8 + rand.Float64()*0.4
-	d := time.Duration(float64(base) * factor)
-	if d > 5*time.Minute {
-		d = 5 * time.Minute
+	jittered := float64(base) * (0.8 + rand.Float64()*0.4)
+	if jittered >= float64(limit) {
+		return limit
 	}
-	return d
+	return max(time.Nanosecond, time.Duration(jittered))
 }
 func (a *actor) scheduleReconnect() {
 	if a.retiring.Load() || !a.leaseLive() || a.m.isClosing() || a.ownStop || a.suppressReconnect || a.cfg.NoAutoReconnect || len(a.cfg.Endpoints) == 0 || !a.m.hasStarted() {

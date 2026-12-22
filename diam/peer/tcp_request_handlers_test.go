@@ -377,7 +377,7 @@ func TestManagerRequestHandlersTCPBelowLimit(t *testing.T) {
 }
 
 func TestManagerRequestHandlersTCPDefaultLimit(t *testing.T) {
-	for _, configured := range []int{0, -1} {
+	for _, configured := range []int{0, 64} {
 		t.Run(fmt.Sprintf("configured=%d", configured), func(t *testing.T) {
 			const limit = 64
 			started := make(chan struct{}, limit+1)

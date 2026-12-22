@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"reflect"
 	"sync"
 	"time"
 
@@ -143,11 +144,46 @@ func CommitCapabilities(c Conn) error {
 // MarkAuthenticated completes admission without reporting an expired generation.
 func MarkAuthenticated(c Conn) { _ = CommitCapabilities(c) }
 
-func (s *Server) initRuntime() error {
-	if s.Runtime == nil && s.Limits == (ServerLimits{}) {
-		return nil
+// Protocol handlers admit work independently of the transport. Both layers
+// must charge the same runtime, even through nested middleware.
+func (s *Server) checkHandlerRuntime() (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("diam: handler panicked during runtime discovery")
+		}
+	}()
+	type runtimeOwner interface{ DiameterRuntime() *Runtime }
+	seen := make(map[any]struct{})
+	const maxHandlerChain = 1024
+	for cur, depth := s.Handler, 0; cur != nil && depth < maxHandlerChain; depth++ {
+		if v := reflect.ValueOf(cur); v.IsValid() && v.Comparable() {
+			if _, dup := seen[cur]; dup {
+				break
+			}
+			seen[cur] = struct{}{}
+		}
+		if owner, ok := cur.(runtimeOwner); ok {
+			if owner.DiameterRuntime() != s.Runtime || s.Limits != (ServerLimits{}) {
+				return errors.New("diam: conflicting handler and server runtimes")
+			}
+		}
+		u, ok := cur.(interface{ Unwrap() Handler })
+		if !ok {
+			break
+		}
+		cur = u.Unwrap()
 	}
+	return nil
+}
+
+func (s *Server) initRuntime() error {
 	s.runtimeOnce.Do(func() {
+		s.mu.Lock()
+		s.runtimeInit = true
+		s.mu.Unlock()
+		if s.runtimeErr = s.checkHandlerRuntime(); s.runtimeErr != nil {
+			return
+		}
 		s.runtime = s.Runtime
 		if s.Limits != (ServerLimits{}) {
 			if s.runtime != nil {
@@ -160,7 +196,13 @@ func (s *Server) initRuntime() error {
 			s.runtimeErr = ErrInvalidLimits
 		}
 	})
-	return s.runtimeErr
+	if s.runtimeErr != nil {
+		return s.runtimeErr
+	}
+	if s.Limits == (ServerLimits{}) && s.Runtime != s.runtime {
+		return errors.New("diam: server runtime changed after initialization")
+	}
+	return s.checkHandlerRuntime()
 }
 
 func (s *Server) handlerLimits() (int, int) {

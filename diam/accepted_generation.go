@@ -71,11 +71,13 @@ func (srv *Server) handler() Handler {
 }
 
 func (srv *Server) retirementTimeout() time.Duration {
+	if srv != nil && srv.runtime != nil {
+		if limit := srv.runtime.timeouts.Retirement; limit > 0 && (srv.RetirementTimeout <= 0 || srv.RetirementTimeout > limit) {
+			return limit
+		}
+	}
 	if srv != nil && srv.RetirementTimeout > 0 {
 		return srv.RetirementTimeout
-	}
-	if srv != nil && srv.runtime != nil {
-		return srv.runtime.timeouts.Retirement
 	}
 	return defaultRetirementTimeout
 }

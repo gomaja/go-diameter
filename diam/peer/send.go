@@ -45,7 +45,8 @@ type pendingAttempt struct {
 type pendingRequest struct {
 	exactRoute                  bool // An exact first match forbids default fallback on every retry.
 	floor                       securityLevel
-	permit                      *resource.Permit
+	permit, clonePermit         *resource.Permit
+	cloneRefs                   int // logical lifetime plus queued/running retry references; guarded by pendingMu
 	msg                         *diam.Message
 	ctx                         context.Context
 	directHost                  string // configured final destination selected on any leg (RFC 6733 §5.5.4)
@@ -142,18 +143,18 @@ func (m *Manager) sessionHealthyForTransmitted(a *actor, s *session) bool {
 // A configured Destination-Host is the final destination and cannot fail over.
 // An unconfigured Destination-Host can be carried through a routed agent.
 func (m *Manager) selectPeer(msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
-	a, s, _, err := m.initialPeer(msg, excluded)
+	a, s, _, err := m.initialPeer(msg, excluded, 0)
 	return a, s, err
 }
 
-func (m *Manager) initialPeer(msg *diam.Message, excluded map[string]bool) (*actor, *session, bool, error) {
+func (m *Manager) initialPeer(msg *diam.Message, excluded map[string]bool, size int) (*actor, *session, bool, error) {
 	now := m.clockNow()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.selectPeerLocked(now, msg, excluded, plainTransport, false)
+	return m.selectPeerLocked(now, msg, excluded, plainTransport, false, size)
 }
 
-func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded map[string]bool, floor securityLevel, noDefaultFallback bool) (*actor, *session, bool, error) {
+func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded map[string]bool, floor securityLevel, noDefaultFallback bool, size int) (*actor, *session, bool, error) {
 	if msg == nil || msg.Header == nil {
 		return nil, nil, false, ErrInvalidRequest
 	}
@@ -171,12 +172,15 @@ func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded ma
 	if m.closing {
 		return nil, nil, false, ErrFailover
 	}
+	if size == 0 {
+		size = msg.Len()
+	}
 	if a := m.peers[host]; a != nil {
 		// RFC 6733 §5.5.4: no alternate peer can deliver to an unavailable
 		// configured final destination.
 		if !excluded[host] && a.discoveryRealm(realm) && a.discoveryMessageIdentities(msg) {
 			if s := m.usableAt(a, msg.Header.ApplicationID, now); s != nil && floor.allows(s.security) {
-				if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
+				if err := diam.CheckMessageSize(s.c, size); err != nil {
 					return nil, nil, false, err
 				}
 				return a, s, false, nil
@@ -184,7 +188,7 @@ func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded ma
 		}
 		return nil, nil, false, ErrUnableToDeliver
 	}
-	a, s, exact, err := m.selectRouteLocked(now, realm, msg.Header.ApplicationID, msg, excluded, floor, noDefaultFallback)
+	a, s, exact, err := m.selectRouteLocked(now, realm, msg.Header.ApplicationID, msg, excluded, floor, noDefaultFallback, size)
 	if host != "" && errors.Is(err, ErrNoRoute) {
 		return nil, nil, false, ErrUnableToDeliver
 	}
@@ -193,7 +197,7 @@ func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded ma
 
 // selectRouteLocked requires m.mu.RLock and the normalized destination realm.
 // A nil message queries realm and application eligibility only.
-func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg *diam.Message, excluded map[string]bool, floor securityLevel, noDefaultFallback bool) (*actor, *session, bool, error) {
+func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg *diam.Message, excluded map[string]bool, floor securityLevel, noDefaultFallback bool, size int) (*actor, *session, bool, error) {
 	if realm == "" {
 		return nil, nil, false, ErrNoRoute
 	}
@@ -235,7 +239,7 @@ func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg
 		}
 		if msg != nil {
 			floor = max(floor, sessionFloor(s.security))
-			if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
+			if err := diam.CheckMessageSize(s.c, size); err != nil {
 				sizeErr = err
 				return nil
 			}
@@ -273,7 +277,7 @@ func (m *Manager) selectAlternate(p *pendingRequest, excluded map[string]bool) (
 	}
 	// Route lookup uses the pre-captured timestamp to avoid invoking the
 	// application clock under m.mu. The destination pin and security floor share pendingMu.
-	a, s, _, err := m.selectPeerLocked(now, p.msg, excluded, floor, p.exactRoute)
+	a, s, _, err := m.selectPeerLocked(now, p.msg, excluded, floor, p.exactRoute, int(p.msg.Header.MessageLength))
 	if err == nil {
 		// RFC 6733 §5.5.4. A final destination can be added after the
 		// first send. Pin it before removal can race this reservation.
@@ -296,21 +300,48 @@ func (m *Manager) cloneRequest(msg *diam.Message) (*diam.Message, error) {
 	return msg.CloneWithSnapshot(snap)
 }
 
-func ensureOrigin(msg *diam.Message, code uint32, local datatype.DiameterIdentity, name string) error {
-	value, err := destination(msg, code)
-	if err != nil {
-		return fmt.Errorf("%w: %s: %w", ErrInvalidRequest, name, err)
-	}
-	if value == "" {
-		if _, err := msg.NewAVP(code, avp.Mbit, 0, local); err != nil {
-			return fmt.Errorf("%w: %s: %w", ErrInvalidRequest, name, err)
+// RFC 6733 §6.1.1. Validate local identities without modifying the caller's
+// message or copying its AVP tree before pending admission.
+func (m *Manager) requestSize(msg *diam.Message) (int, []*diam.AVP, error) {
+	// RFC 6733 §4.1: Vendor-ID must not be set when the V flag is clear;
+	// cloning normalizes that field to zero, which could alter identity checks.
+	for _, field := range msg.AVP {
+		if field == nil {
+			return 0, nil, fmt.Errorf("%w: nil AVP", ErrInvalidRequest)
 		}
-		return nil
+		if field.VendorID != 0 && field.Flags&avp.Vbit == 0 {
+			return 0, nil, fmt.Errorf("%w: AVP %d has Vendor-ID without V flag", ErrInvalidRequest, field.Code)
+		}
 	}
-	if value != identity(local) {
-		return fmt.Errorf("%w: %s does not match local identity", ErrInvalidRequest, name)
+	size, err := msg.SerializedLength()
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
-	return nil
+	var missing []*diam.AVP
+	for _, origin := range []struct {
+		code  uint32
+		local datatype.DiameterIdentity
+		name  string
+	}{
+		{avp.OriginHost, m.cfg.Settings.OriginHost, "Origin-Host"},
+		{avp.OriginRealm, m.cfg.Settings.OriginRealm, "Origin-Realm"},
+	} {
+		value, err := destination(msg, origin.code)
+		if err != nil {
+			return 0, nil, fmt.Errorf("%w: %s: %w", ErrInvalidRequest, origin.name, err)
+		}
+		if value == "" {
+			field := diam.NewAVP(origin.code, avp.Mbit, 0, origin.local)
+			size += field.Len()
+			missing = append(missing, field)
+		} else if value != identity(origin.local) {
+			return 0, nil, fmt.Errorf("%w: %s does not match local identity", ErrInvalidRequest, origin.name)
+		}
+	}
+	if size > diam.MaxMessageLength {
+		return 0, nil, ErrInvalidRequest
+	}
+	return size, missing, nil
 }
 
 // Send copies and sends a locally originated request. Cancellation after the
@@ -323,7 +354,14 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if msg == nil || msg.Header == nil || msg.Header.CommandFlags&diam.RequestFlag == 0 || msg.Header.CommandFlags&diam.ErrorFlag != 0 || msg.Header.ApplicationID == 0 || msg.Header.CommandCode == diam.CapabilitiesExchange || msg.Header.CommandCode == diam.DeviceWatchdog || msg.Header.CommandCode == diam.DisconnectPeer {
+	// RFC 6733 §3 forbids the E bit on requests. Base exchanges belong to
+	// the session state machine.
+	if msg == nil || msg.Header == nil || msg.Header.Version != 1 || msg.Header.ApplicationID == 0 ||
+		msg.Header.CommandFlags&(diam.RequestFlag|diam.ErrorFlag) != diam.RequestFlag {
+		return nil, ErrInvalidRequest
+	}
+	switch msg.Header.CommandCode {
+	case diam.CapabilitiesExchange, diam.DeviceWatchdog, diam.DisconnectPeer:
 		return nil, ErrInvalidRequest
 	}
 	if !m.tryAdmitAppWork(&m.activeSends, nil) {
@@ -333,65 +371,51 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		return nil, ErrDraining
 	}
 	defer m.finishAppWork(&m.activeSends)
-	copy, err := m.cloneAdmitted(ctx, msg)
+	size, missing, err := m.requestSize(msg)
 	if err != nil {
-		if errors.Is(err, diam.ErrLimitReached) || errors.Is(err, diam.ErrRuntimeClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
-	}
-	copy.SetContext(ctx)
-	// RFC 6733 §6.1.1 requires the local Origin-Host and Origin-Realm on
-	// every locally created request; §3 forbids the E bit on requests.
-	if err := ensureOrigin(copy, avp.OriginHost, m.cfg.Settings.OriginHost, "Origin-Host"); err != nil {
 		return nil, err
 	}
-	if err := ensureOrigin(copy, avp.OriginRealm, m.cfg.Settings.OriginRealm, "Origin-Realm"); err != nil {
-		return nil, err
-	}
-	// RFC 6733 §3: this is a first transmission regardless of the caller's
-	// header; only retransmission after failover carries T.
-	copy.Header.CommandFlags &^= diam.RetransmittedFlag
 	// RFC 6733 §6.1.4: a request addressed to this node is for local consumption.
 	// Send does not loop a request back to this node's handlers.
-	host, err := destination(copy, avp.DestinationHost)
+	host, err := destination(msg, avp.DestinationHost)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	if host == identity(m.cfg.Settings.OriginHost) {
 		return nil, fmt.Errorf("%w: local Destination-Host requires local dispatch", ErrInvalidRequest)
 	}
-	a, s, exact, err := m.initialPeer(copy, nil)
+	a, s, exact, err := m.initialPeer(msg, nil, size)
 	if err != nil {
 		// Preserve reject-immediately admission precedence for unroutable
 		// traffic without consuming a pending slot on an impossible route.
-		if !errors.Is(err, diam.ErrMessageTooLarge) {
+		if !errors.Is(err, diam.ErrMessageTooLarge) && !errors.Is(err, ErrInvalidRequest) {
 			if full := m.cfg.Runtime.ResourceController().RejectIfFull(resource.Pending); full != nil {
 				return nil, full
 			}
 		}
 		return nil, err
 	}
-	permit, err := m.cfg.Runtime.ResourceController().Acquire(ctx, m.closingCh, resource.Pending, 1, resource.Policy)
-	if err != nil {
-		return nil, err
-	}
-	defer permit.Release()
-	id, err := m.nextEndToEndID(ctx, m.cfg.Timers.Request, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	copy.Header.EndToEndID = id
-	p := &pendingRequest{exactRoute: exact, floor: sessionFloor(s.security), permit: permit, msg: copy, ctx: ctx, attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
-	// The selected actor is immutable. A match proves that the locked lookup
-	// selected a configured final destination, even if it has since disappeared.
+	p := &pendingRequest{exactRoute: exact, floor: sessionFloor(s.security), ctx: ctx, result: make(chan sendResult, 1)}
 	if host == identity(a.cfg.Host) {
 		p.directHost = host
 	}
-	// Arm the logical deadline before any reservation: a closing session can
-	// hand the request to another peer before queue admission returns.
-	timer := m.cfg.Clock.AfterFunc(m.cfg.Timers.Request, func() { m.complete(p, nil, ErrRequestTimeout) })
+	// One timer covers admission, ID generation, queueing and all retry legs.
+	// Settle the request before waking any blocked permit or generator call.
+	wait, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := m.cfg.Clock.AfterFunc(m.cfg.Timers.Request, func() {
+		m.complete(p, nil, ErrRequestTimeout)
+		cancel()
+	})
 	defer timer.Stop()
+	// Settle p idempotently on any abnormal exit (for example a panicking custom
+	// dictionary decoder during cloning) so pending and clone permits cannot leak.
+	defer m.complete(p, nil, ErrFailover)
+	if err = m.admitRequest(wait, p, msg, size, missing); err != nil {
+		m.complete(p, nil, err)
+		out := <-p.result
+		return out.answer, out.err
+	}
 	var lastUnsentErr error
 	excluded := make(map[string]bool)
 	for {
@@ -409,7 +433,7 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		if err == nil {
 			break
 		}
-		if errors.Is(err, ErrQueueFull) || errors.Is(err, diam.ErrMessageTooLarge) {
+		if errors.Is(err, ErrPendingFull) || errors.Is(err, ErrQueueFull) || errors.Is(err, diam.ErrMessageTooLarge) {
 			lastUnsentErr = err
 		} else if !errors.Is(err, ErrFailover) {
 			m.complete(p, nil, err)
@@ -487,6 +511,7 @@ func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retran
 	}
 	attempt.Header = &header
 	entries[hop] = p
+	m.pendingAttempts++
 	p.entries[s] = pendingAttempt{hop: hop, generation: s.gen, actor: a}
 	a.pendingCount++
 	p.lastHop = hop
@@ -602,8 +627,9 @@ func (m *Manager) scheduleRetries(requests []*pendingRequest) {
 }
 
 type retryTask struct {
-	request *pendingRequest
-	cause   error
+	request     *pendingRequest
+	cause       error
+	hasCloneRef bool
 }
 
 // The caller has claimed p.failovering and released pendingMu. Never park
@@ -613,12 +639,23 @@ func (m *Manager) scheduleRetry(p *pendingRequest, cause error) {
 		m.complete(p, nil, ErrFailover)
 		return
 	}
-	status := m.retries.Submit(retryTask{p, cause})
+	m.pendingMu.Lock()
+	hasCloneRef := false
+	if p.clonePermit != nil {
+		p.cloneRefs++
+		hasCloneRef = true
+	}
+	m.pendingMu.Unlock()
+	status := m.retries.Submit(retryTask{request: p, cause: cause, hasCloneRef: hasCloneRef})
 	if status == executor.Admitted {
 		return
 	}
+	if hasCloneRef {
+		m.releaseRetryCloneRef(p)
+	}
 	defer m.wg.Done()
 	if status == executor.Full {
+		m.retryQueueRejections.Add(1)
 		// Preserve answer grace when an administrative transfer cannot start.
 		m.pendingMu.Lock()
 		p.failovering = false
@@ -636,6 +673,30 @@ func (m *Manager) scheduleRetry(p *pendingRequest, cause error) {
 func (m *Manager) runRetry(task retryTask) {
 	defer m.wg.Done()
 	m.retryWithCause(task.request, task.cause)
+}
+
+func (m *Manager) releaseRetryTask(task retryTask) {
+	if task.hasCloneRef {
+		m.releaseRetryCloneRef(task.request)
+	}
+}
+
+func (m *Manager) releaseRetryCloneRef(p *pendingRequest) {
+	m.pendingMu.Lock()
+	releaseCloneRefLocked(p)
+	m.pendingMu.Unlock()
+}
+
+func releaseCloneRefLocked(p *pendingRequest) {
+	if p.clonePermit == nil {
+		return
+	}
+	p.cloneRefs--
+	if p.cloneRefs <= 0 {
+		p.clonePermit.Release()
+		p.clonePermit = nil
+		p.cloneRefs = 0
+	}
 }
 
 func (m *Manager) nextHopIDLocked(s *session, avoid uint32, skipAvoid bool) uint32 {
@@ -664,7 +725,8 @@ func (m *Manager) releasePendingLocked(s *session, p *pendingRequest, attempt pe
 	} else if s.requests != nil {
 		s.requests.MatchAnswer(requestAnswerHeader(p, attempt), true)
 	}
-	if _, existed := m.pending[s][attempt.hop]; existed {
+	if m.pending[s][attempt.hop] == p {
+		m.pendingAttempts--
 		delete(m.pending[s], attempt.hop)
 		if attempt.actor != nil {
 			attempt.actor.pendingCount--
@@ -680,16 +742,27 @@ func (m *Manager) releasePendingLocked(s *session, p *pendingRequest, attempt pe
 
 func (m *Manager) complete(p *pendingRequest, answer *diam.Message, err error) {
 	m.pendingMu.Lock()
+	m.completeLocked(p, answer, err)
+	m.pendingMu.Unlock()
+}
+
+// completeLocked settles one logical request, including every leg still
+// eligible to answer (RFC 6733 §§5.5.4, 6.2.1). Only the winner publishes to
+// the single-slot result channel. The caller holds pendingMu.
+func (m *Manager) completeLocked(p *pendingRequest, answer *diam.Message, err error) bool {
 	if p.done {
-		m.pendingMu.Unlock()
-		return
+		return false
 	}
 	p.done = true
 	for s, attempt := range p.entries {
 		m.releasePendingLocked(s, p, attempt)
 	}
-	m.pendingMu.Unlock()
+	p.entries = nil
+	delete(m.logicalPending, p)
+	releaseCloneRefLocked(p)
+	p.permit.Release()
 	p.result <- sendResult{answer: answer, err: err}
+	return true
 }
 
 func (m *Manager) receiveAnswer(s *session, answer *diam.Message, delivery ...*protocolDelivery) {
@@ -716,12 +789,8 @@ func (m *Manager) receiveAnswer(s *session, answer *diam.Message, delivery ...*p
 		m.protocolError(s.c, answer, diam.ProtocolUnexpectedMessage, 0, false, diam.ProtocolReplyNone, 0, delivery...)
 		return
 	}
-	p.done = true
-	for leg, attempt := range p.entries {
-		m.releasePendingLocked(leg, p, attempt)
-	}
+	m.completeLocked(p, answer, nil)
 	m.pendingMu.Unlock()
-	p.result <- sendResult{answer: answer}
 }
 
 // pendingAnswerLocked applies receiveAnswer's connection/generation/header
@@ -759,12 +828,8 @@ func (m *Manager) receiveClosingAnswer(s *session, answer *diam.Message) {
 		m.pendingMu.Unlock()
 		return
 	}
-	p.done = true
-	for leg, attempt := range p.entries {
-		m.releasePendingLocked(leg, p, attempt)
-	}
+	m.completeLocked(p, answer, nil)
 	m.pendingMu.Unlock()
-	p.result <- sendResult{answer: answer}
 }
 
 // closeAdmission freezes the drain set before disconnect effects. An unsent
@@ -837,6 +902,7 @@ func (m *Manager) failoverSession(s *session) {
 		attempt, ok := p.entries[s]
 		if !ok {
 			delete(m.pending[s], hop)
+			m.pendingAttempts--
 			continue
 		}
 		if attempt.actor != nil && attempt.actor.removal.Load() != nil && isSessionClosed(s) {
@@ -899,24 +965,10 @@ func (m *Manager) failoverSession(s *session) {
 // shuts down so no Send caller can remain stranded past Manager.Close.
 func (m *Manager) failoverAllPending() {
 	m.pendingMu.Lock()
-	seen := make(map[*pendingRequest]struct{})
-	var pending []*pendingRequest
-	for _, entries := range m.pending {
-		for _, p := range entries {
-			if p == nil || p.done {
-				continue
-			}
-			if _, ok := seen[p]; ok {
-				continue
-			}
-			seen[p] = struct{}{}
-			pending = append(pending, p)
-		}
+	for p := range m.logicalPending {
+		m.completeLocked(p, nil, ErrFailover)
 	}
 	m.pendingMu.Unlock()
-	for _, p := range pending {
-		m.complete(p, nil, ErrFailover)
-	}
 }
 
 func isSessionClosed(s *session) bool {
@@ -1065,17 +1117,79 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 	}
 }
 
-func (m *Manager) cloneAdmitted(ctx context.Context, msg *diam.Message) (*diam.Message, error) {
-	if r := m.cfg.Runtime; r != nil {
-		size, err := msg.SerializedLength()
-		if err != nil {
-			return nil, err
-		}
-		buffer, err := r.ResourceController().Acquire(ctx, m.closingCh, resource.Buffered, int64(size), resource.Policy)
-		if err != nil {
-			return nil, err
-		}
-		defer buffer.Release()
+// admitRequest charges the retained copy separately from the transient
+// clone buffer and from each session's write queue. Size includes any local
+// origin AVPs and padding (RFC 6733 §3, Verified Erratum 3805).
+func (m *Manager) admitRequest(ctx context.Context, p *pendingRequest, msg *diam.Message, size int, missing []*diam.AVP) error {
+	c := m.cfg.Runtime.ResourceController()
+	permit, err := c.Acquire(ctx, m.closingCh, resource.Pending, 1, resource.Policy)
+	if err != nil {
+		return err
 	}
-	return m.cloneRequest(msg)
+	m.pendingMu.Lock()
+	select {
+	case <-m.closingCh:
+		m.completeLocked(p, nil, ErrFailover)
+	default:
+	}
+	if p.done {
+		m.pendingMu.Unlock()
+		permit.Release()
+		return ErrFailover
+	}
+	p.permit = permit
+	m.logicalPending[p] = struct{}{}
+	m.pendingMu.Unlock()
+
+	clonePermit, err := c.Acquire(ctx, m.closingCh, resource.Queued, int64(size), resource.Policy)
+	if err != nil {
+		return err
+	}
+	m.pendingMu.Lock()
+	if p.done {
+		m.pendingMu.Unlock()
+		clonePermit.Release()
+		return ErrFailover
+	}
+	p.clonePermit = clonePermit
+	p.cloneRefs = 1
+	m.pendingMu.Unlock()
+
+	copy, err := m.cloneAdmitted(ctx, msg, size)
+	if err != nil {
+		return err
+	}
+	for _, field := range missing {
+		copy.AddAVP(field)
+	}
+	copy.SetContext(p.ctx)
+	// RFC 6733 §3. Only a retransmission after failover carries T.
+	copy.Header.CommandFlags &^= diam.RetransmittedFlag
+	id, err := m.nextEndToEndID(ctx, 0, m.closingCh, nil)
+	if err != nil {
+		return err
+	}
+	copy.Header.EndToEndID = id
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if p.done {
+		return ErrFailover
+	}
+	p.msg = copy
+	p.entries = make(map[*session]pendingAttempt)
+	p.attemptedHosts = make(map[string]bool)
+	return nil
+}
+
+func (m *Manager) cloneAdmitted(ctx context.Context, msg *diam.Message, size int) (*diam.Message, error) {
+	buffer, err := m.cfg.Runtime.ResourceController().Acquire(ctx, m.closingCh, resource.Buffered, int64(size), resource.Policy)
+	if err != nil {
+		return nil, err
+	}
+	defer buffer.Release()
+	copy, err := m.cloneRequest(msg)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	return copy, nil
 }

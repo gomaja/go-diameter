@@ -686,7 +686,8 @@ func TestManagerRenewalRetirementStateTable(t *testing.T) {
 			m.peers[identity(a.cfg.Host)] = a
 			m.sessions[r.c] = r
 			m.nextHop = 88
-			oldEnd := m.endToEnd.next.Load()
+			ids := diam.NewEndToEndAllocatorFromState(88)
+			m.cfg.EndToEnd = func() (uint32, error) { return ids.Next(), nil }
 			a.events <- event{kind: wireEvent, s: r, msg: capabilitiesExchangeRequest(t)}
 			retired := make(chan error, 1)
 			go func() { retired <- m.HandleRetire(r.c, diam.SCTPAssociationRestart) }()
@@ -714,7 +715,7 @@ func TestManagerRenewalRetirementStateTable(t *testing.T) {
 			if a.r == r || m.getSession(r.c) != nil || !r.c.Closed() {
 				t.Error("retired R retained ownership")
 			}
-			if a.nextGen != 17 || a.pendingGen != 11 || m.nextHop != 88 || m.endToEnd.next.Load() != oldEnd {
+			if a.nextGen != 17 || a.pendingGen != 11 || m.nextHop != 88 || ids.State() != 88 {
 				t.Error("retirement reset peer or request identifiers")
 			}
 			if retired := r.protocolSnapshot(); tc.activeR && (retired.Phase() != protocol.Retired || retired.Watchdog().Pending || fixtureSessionControl(r, diam.DeviceWatchdog).Logical || fixtureSessionControl(r, diam.DisconnectPeer).Logical) {

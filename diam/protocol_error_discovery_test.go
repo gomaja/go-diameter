@@ -99,6 +99,11 @@ func TestProtocolErrorDiscoveryPanicPreservesNonfatalHandling(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			events := make(chan ProtocolErrorEvent, 2)
 			handler, owner := protocolPanickingDiscovery(kind, events)
+			// Arm the observer failure after the server's runtime ownership check.
+			wrapper, _ := handler.(*protocolUnwrapPanic)
+			if wrapper != nil {
+				wrapper.panics.Store(false)
+			}
 			dictionary := newTestDictionary(dict.Base())
 			dictionary.SetStrict(true)
 			records := logtest.New()
@@ -106,6 +111,9 @@ func TestProtocolErrorDiscoveryPanicPreservesNonfatalHandling(t *testing.T) {
 			addr := reportingTCPServer(t, &Server{Handler: handler, Dict: dictionary, Logger: records.Logger(), OnNewConnection: func(c Conn) { accepted <- c }})
 			remote := reportingDial(t, addr)
 			original := <-accepted
+			if wrapper != nil {
+				wrapper.panics.Store(true)
+			}
 			wire := testFramedMessage(t, RequestFlag, rawAVP(avp.InbandSecurityID, []byte{1, 2}))
 			if _, err := remote.Write(wire); err != nil {
 				t.Fatal(err)
