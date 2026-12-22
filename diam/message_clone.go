@@ -26,10 +26,7 @@ func (m *Message) CloneWithSnapshot(snapshot *dict.Snapshot) (*Message, error) {
 	// RFC 6733 §3, Verified Erratum 3805. Lengths can be stale after AVP edits.
 	h.MessageLength = uint32(size)
 	out := &Message{Header: &h, dictionary: m.Dictionary(), snapshot: snapshot}
-	if h.Version != 1 {
-		return out, &MessageError{ResultCode: UnsupportedVersion, Fatal: true, Err: fmt.Errorf("unsupported Diameter version: %d", h.Version)}
-	}
-	cmd, _ := snapshot.FindCommand(h.ApplicationID, h.CommandCode)
+	cmd, _ := snapshot.Command(h.ApplicationID, h.CommandCode)
 	if m.maxAVPsFor(cmd) == 0 {
 		return out, fmt.Errorf("command %s (%d) has no AVPs defined in the dictionary", cmd.Name, cmd.Code)
 	}

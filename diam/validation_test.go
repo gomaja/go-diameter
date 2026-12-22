@@ -356,3 +356,31 @@ func TestValidateNestedGrouped(t *testing.T) {
 		t.Fatalf("excess child: %v", got)
 	}
 }
+
+func TestApplicationIDsMatchHeader(t *testing.T) {
+	for _, code := range []uint32{avp.AuthApplicationID, avp.AcctApplicationID} {
+		for _, form := range []string{"direct", "grouped", "raw"} {
+			m := NewMessage(0xfedc, ErrorFlag, 3, 1, 2, nil)
+			m.AddAVP(NewAVP(avp.ResultCode, avp.Mbit, 0, datatype.Unsigned32(CommandUnsupported)))
+			m.AddAVP(NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("peer.example")))
+			m.AddAVP(NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example")))
+			for _, id := range []uint32{3, 42} {
+				field := NewAVP(code, avp.Mbit, 0, datatype.Unsigned32(id))
+				if form != "direct" {
+					g := &GroupedAVP{AVP: []*AVP{NewAVP(avp.VendorID, avp.Mbit, 0, datatype.Unsigned32(10415)), field}}
+					field = NewAVP(avp.VendorSpecificApplicationID, avp.Mbit, 0, g)
+					if form == "raw" {
+						field.Data = datatype.Grouped(g.Serialize())
+					}
+				}
+				m.AddAVP(field)
+				for _, err := range []*ValidationError{m.Validate(), m.ValidateOutgoing()} {
+					if id == 3 && err != nil || id != 3 && (err == nil || err.ResultCode != InvalidAVPValue || err.FailedAVP.Code != field.Code) {
+						t.Fatalf("AVP %d %s ID %d: %v", code, form, id, err)
+					}
+				}
+				m.DeleteAVP(field.Code, 0)
+			}
+		}
+	}
+}

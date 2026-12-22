@@ -55,30 +55,6 @@ func abortConnection(c diam.Conn) {
 	c.Close()
 }
 
-// transportDeadlineConn reuses a single per-session wrapper on session.writer()
-// so Message.WriteToContext uses the pooled serializer while passing the
-// manager-owned write deadline explicitly into native connections without
-// allocating a derived deadline context or altering SCTPWriteTimeoutPolicy.
-type transportDeadlineConn struct {
-	diam.Conn
-	deadline time.Time
-}
-
-func (dc *transportDeadlineConn) Unwrap() diam.Conn { return dc.Conn }
-
-func (dc *transportDeadlineConn) WriteStreamContext(ctx context.Context, b []byte, stream uint) (int, error) {
-	if !dc.deadline.IsZero() {
-		if n, err, ok := transport.WriteWithTransportDeadline(dc.Conn, ctx, b, stream, true, dc.deadline); ok {
-			return n, err
-		}
-		writeCtx, cancel := context.WithDeadline(ctx, dc.deadline)
-		n, err := dc.Conn.WriteStreamContext(writeCtx, b, stream)
-		cancel()
-		return n, err
-	}
-	return dc.Conn.WriteStreamContext(ctx, b, stream)
-}
-
 // ErrQueueFull reports that a session's outbound application write queue is
 // saturated. Manager fails over unsent application requests to another eligible
 // peer without closing the healthy connection, and returns ErrQueueFull when no
@@ -154,6 +130,11 @@ type protocolWrite struct {
 func retainedSize(msg *diam.Message) int64 {
 	if msg == nil {
 		return 0
+	}
+	// RFC 6733 §3. Version errors retain only the received header for
+	// a 5011 reply. Charge the declared frame without trying to send it.
+	if msg.Header != nil && msg.Header.Version != 1 && len(msg.AVP) == 0 {
+		return max(diam.HeaderLength, int64(msg.Header.MessageLength))
 	}
 	size, err := msg.SerializedLength()
 	if err != nil {
@@ -248,7 +229,6 @@ type session struct {
 	sealOnce              sync.Once
 	transportCloseOnce    sync.Once
 	transportAbortOnce    sync.Once
-	deadlineConn          transportDeadlineConn // owned exclusively by session.writer()
 	cerRequest            *diam.Message
 }
 
@@ -738,12 +718,13 @@ func (s *session) writeOne(w writeRequest) bool {
 			writeCtx = context.Background()
 		}
 		if !w.deadline.IsZero() {
-			s.deadlineConn.Conn = s.c
-			s.deadlineConn.deadline = w.deadline
-			n, err = w.msg.WriteToContext(writeCtx, &s.deadlineConn)
-			s.deadlineConn.deadline = time.Time{}
-		} else if w.ctx != nil && w.ctx.Done() != nil {
-			n, err = w.msg.WriteToContext(w.ctx, s.c)
+			writeCtx = transport.WithWriteDeadline(writeCtx, w.deadline)
+		}
+		if w.pending.wait != nil {
+			writeCtx = transport.WriteAdmission{Context: writeCtx, Wait: w.pending.wait}
+		}
+		if w.pending.wait != nil || !w.deadline.IsZero() || writeCtx.Done() != nil {
+			n, err = w.msg.WriteToContext(writeCtx, s.c)
 		} else {
 			n, err = w.msg.WriteTo(s.c)
 		}

@@ -8,6 +8,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/dict"
+	"github.com/gomaja/go-diameter/diam/internal/validation"
 )
 
 // rebuildAnswerAVP preserves a received value while applying RFC 6733 §4.1's
@@ -24,7 +25,7 @@ func rebuildAnswerAVP(received *diam.AVP, appID uint32, definitions *dict.Snapsh
 			// Undecoded known values cannot be reused as ordinary answer fields.
 			return nil
 		}
-		if definition.Data.Type != datatype.GroupedType && !reusableKnownValue(received.Data, definition.Data.Type) {
+		if definition.Data.Type != datatype.GroupedType && !reusableKnownValue(received.Data, definition) {
 			return nil
 		}
 		flags = 0
@@ -76,11 +77,11 @@ func rebuildAnswerAVP(received *diam.AVP, appID uint32, definitions *dict.Snapsh
 	return diam.NewAVP(received.Code, flags, received.VendorID, data)
 }
 
-func reusableKnownValue(data datatype.Type, expected datatype.TypeID) bool {
-	if data == nil || data.Type() != expected {
+func reusableKnownValue(data datatype.Type, def *dict.AVP) bool {
+	if data == nil || def == nil || data.Type() != def.Data.Type {
 		return false
 	}
-	switch expected {
+	switch def.Data.Type {
 	case datatype.Integer32Type, datatype.Unsigned32Type, datatype.EnumeratedType, datatype.Float32Type, datatype.TimeType, datatype.IPv4Type:
 		if data.Len() != 4 {
 			return false
@@ -95,6 +96,14 @@ func reusableKnownValue(data datatype.Type, expected datatype.TypeID) bool {
 		}
 	}
 	switch v := data.(type) {
+	case datatype.Enumerated:
+		if v == 0 && validation.NeedsRequestValue(def) {
+			return false
+		}
+	case *datatype.Enumerated:
+		if v == nil || (*v == 0 && validation.NeedsRequestValue(def)) {
+			return false
+		}
 	case datatype.UTF8String:
 		return utf8.ValidString(string(v))
 	case *datatype.UTF8String:

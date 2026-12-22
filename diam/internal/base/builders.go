@@ -13,6 +13,7 @@ import (
 // Settings is the wire data needed by base command builders. Callers resolve
 // local transport addresses before building capabilities, or supply a resolver.
 type Settings struct {
+	DictionarySnapshot          *dict.Snapshot
 	OriginHost                  datatype.DiameterIdentity
 	OriginRealm                 datatype.DiameterIdentity
 	VendorID                    datatype.Unsigned32
@@ -37,6 +38,14 @@ type LocalApplication struct {
 	SupportedVendors []uint32
 }
 
+// RFC 6733 §§5.3.1, 5.4.1, 5.5.1 and Erratum 4803. Initial base
+// requests set R alone, regardless of a custom dictionary's PXY setting.
+func controlRequest(command uint32, dictionary *dict.Parser, cfg Settings) *diam.Message {
+	m := diam.NewRequestWithSnapshot(command, 0, dictionary, cfg.DictionarySnapshot)
+	m.Header.CommandFlags = diam.RequestFlag
+	return m
+}
+
 // BuildCER constructs the RFC 6733 §5.3.1 request.
 func BuildCER(dictionary *dict.Parser, cfg Settings) (*diam.Message, error) {
 	addresses, err := capabilityAddresses(cfg)
@@ -44,7 +53,7 @@ func BuildCER(dictionary *dict.Parser, cfg Settings) (*diam.Message, error) {
 		return nil, fmt.Errorf("find local addresses for CER: %w", err)
 	}
 	apps := advertisedApplications(cfg)
-	m := diam.NewRequest(diam.CapabilitiesExchange, 0, dictionary)
+	m := controlRequest(diam.CapabilitiesExchange, dictionary, cfg)
 	if _, err := m.NewAVP(avp.OriginHost, avp.Mbit, 0, cfg.OriginHost); err != nil {
 		return nil, err
 	}
@@ -132,7 +141,7 @@ func BuildCEA(request *diam.Message, cfg Settings, resultCode uint32) (*diam.Mes
 
 // BuildDWR constructs the RFC 6733 §5.5.1 request.
 func BuildDWR(dictionary *dict.Parser, cfg Settings) (*diam.Message, error) {
-	m := diam.NewRequest(diam.DeviceWatchdog, 0, dictionary)
+	m := controlRequest(diam.DeviceWatchdog, dictionary, cfg)
 	if _, err := m.NewAVP(avp.OriginHost, avp.Mbit, 0, cfg.OriginHost); err != nil {
 		return nil, err
 	}
@@ -168,7 +177,7 @@ func BuildDWA(request *diam.Message, cfg Settings) (*diam.Message, error) {
 
 // BuildDPR constructs the RFC 6733 §5.4.1 request.
 func BuildDPR(dictionary *dict.Parser, cfg Settings, cause uint32) (*diam.Message, error) {
-	m := diam.NewRequest(diam.DisconnectPeer, 0, dictionary)
+	m := controlRequest(diam.DisconnectPeer, dictionary, cfg)
 	for _, field := range []struct {
 		code uint32
 		data datatype.Type

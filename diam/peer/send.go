@@ -49,6 +49,8 @@ type pendingRequest struct {
 	cloneRefs                   int // logical lifetime plus queued/running retry references; guarded by pendingMu
 	msg                         *diam.Message
 	ctx                         context.Context
+	wait                        context.Context
+	cancelWait                  context.CancelFunc
 	directHost                  string // configured final destination selected on any leg (RFC 6733 §5.5.4)
 	attemptedHosts              map[string]bool
 	entries                     map[*session]pendingAttempt
@@ -403,9 +405,9 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 	// Settle the request before waking any blocked permit or generator call.
 	wait, cancel := context.WithCancel(ctx)
 	defer cancel()
+	p.wait, p.cancelWait = wait, cancel
 	timer := m.cfg.Clock.AfterFunc(m.cfg.Timers.Request, func() {
 		m.complete(p, nil, ErrRequestTimeout)
-		cancel()
 	})
 	defer timer.Stop()
 	// Settle p idempotently on any abnormal exit (for example a panicking custom
@@ -763,6 +765,9 @@ func (m *Manager) completeLocked(p *pendingRequest, answer *diam.Message, err er
 	delete(m.logicalPending, p)
 	releaseCloneRefLocked(p)
 	p.permit.Release()
+	if p.cancelWait != nil {
+		p.cancelWait()
+	}
 	p.result <- sendResult{answer: answer, err: err}
 	return true
 }
@@ -1119,6 +1124,16 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 	}
 }
 
+type admissionObserverKey struct{}
+
+// WithRequestAdmission returns a context whose observer receives the assigned
+// End-to-End Identifier once per admitted Send, before the first attempt.
+// Admission does not guarantee delivery. The observer runs synchronously
+// outside manager locks and should return promptly.
+func WithRequestAdmission(ctx context.Context, observe func(uint32)) context.Context {
+	return context.WithValue(ctx, admissionObserverKey{}, observe)
+}
+
 // admitRequest charges the retained copy separately from the transient
 // clone buffer and from each session's write queue. Size includes any local
 // origin AVPs and padding (RFC 6733 §3, Verified Erratum 3805).
@@ -1173,13 +1188,17 @@ func (m *Manager) admitRequest(ctx context.Context, p *pendingRequest, msg *diam
 	}
 	copy.Header.EndToEndID = id
 	m.pendingMu.Lock()
-	defer m.pendingMu.Unlock()
 	if p.done {
+		m.pendingMu.Unlock()
 		return ErrFailover
 	}
 	p.msg = copy
 	p.entries = make(map[*session]pendingAttempt)
 	p.attemptedHosts = make(map[string]bool)
+	m.pendingMu.Unlock()
+	if observe, _ := ctx.Value(admissionObserverKey{}).(func(uint32)); observe != nil {
+		observe(id)
+	}
 	return nil
 }
 

@@ -923,3 +923,100 @@ func TestMessageCheckedScalarSerialization(t *testing.T) {
 		}
 	}
 }
+
+func TestOutgoingVersion(t *testing.T) {
+	m := NewRequest(DeviceWatchdog, 0, nil)
+	m.AddAVP(NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("peer.example")))
+	m.AddAVP(NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example")))
+	if err := m.ValidateOutgoing(); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []uint8{0, 2, 255} {
+		m.Header.Version = v
+		if err := m.ValidateOutgoing(); err == nil || err.ResultCode != UnsupportedVersion {
+			t.Fatalf("version %d: %v", v, err)
+		}
+		dst := bytes.Repeat([]byte{0xaa}, m.Len())
+		before := bytes.Clone(dst)
+		_, serialize := m.Serialize()
+		_, appendErr := m.AppendTo(dst[:0])
+		_, writeErr := m.WriteTo(io.Discard)
+		for _, err := range []error{m.Header.SerializeToChecked(dst), m.SerializeTo(dst), serialize, appendErr, writeErr} {
+			var protocolErr *MessageError
+			if !errors.As(err, &protocolErr) || protocolErr.ResultCode != UnsupportedVersion {
+				t.Fatalf("version %d: %v", v, err)
+			}
+		}
+		if !bytes.Equal(dst, before) || m.Header.Serialize()[0] != v {
+			t.Fatal("checked write mutated destination or raw header lost version")
+		}
+	}
+}
+
+func TestDeleteMutatedAVPRecomputesLength(t *testing.T) {
+	m := NewRequest(DeviceWatchdog, 0, nil)
+	drop := NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("a"))
+	keep := NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("b"))
+	m.AddAVP(drop)
+	m.AddAVP(keep)
+	drop.Data = datatype.DiameterIdentity(strings.Repeat("x", 1024))
+	keep.Data = datatype.DiameterIdentity("example.net")
+	if n := m.DeleteAVP(avp.OriginHost, 0); n != 1 || m.Header.MessageLength != uint32(HeaderLength+keep.Len()) {
+		t.Fatalf("deleted %d, cached length %d, want %d", n, m.Header.MessageLength, m.Len())
+	}
+}
+
+func TestStringDecodersOwnInput(t *testing.T) {
+	const text = "aaa://peer.example.net"
+	for _, id := range []datatype.TypeID{datatype.OctetStringType, datatype.UTF8StringType, datatype.DiameterIdentityType, datatype.DiameterURIType} {
+		input := []byte(text)
+		value, err := datatype.Decode(id, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(input)
+		if string(value.Serialize()) != text {
+			t.Errorf("%s retained the pooled input", datatype.TypeName(id))
+		}
+	}
+}
+
+func nestedSerializationMessage(depth int) (*Message, *GroupedAVP) {
+	m := NewRequest(DeviceWatchdog, 0, nil)
+	leaf := &GroupedAVP{}
+	group := leaf
+	for range depth - 1 {
+		group = &GroupedAVP{AVP: []*AVP{{Code: avp.ProxyInfo, Data: group}}}
+	}
+	m.AddAVP(NewAVP(avp.ProxyInfo, avp.Mbit, 0, group))
+	return m, leaf
+}
+
+func TestDeepGroupedSerialization(t *testing.T) {
+	const depth = 1000
+	m, leaf := nestedSerializationMessage(depth)
+	root := m.AVP[0]
+	// Revisit the same subtree after unwinding the entire first path.
+	m.AddAVP(root)
+	want := HeaderLength + 2*depth*8
+	if n, err := m.SerializedLength(); err != nil || n != want {
+		t.Fatalf("shared length = %d, %v, want %d", n, err, want)
+	}
+	dst := make([]byte, want)
+	if err := m.SerializeTo(dst); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := m.Serialize()
+	if err != nil || !bytes.Equal(dst, wire) {
+		t.Fatalf("shared serialization mismatch: %v", err)
+	}
+	for _, back := range []*AVP{root, {Code: avp.ProxyInfo, Data: leaf}} {
+		leaf.AVP = []*AVP{back}
+		if _, err := m.SerializedLength(); err == nil || !strings.Contains(err.Error(), "cyclic") {
+			t.Fatalf("length accepted cycle: %v", err)
+		}
+		if err := m.SerializeTo(dst); err == nil || !strings.Contains(err.Error(), "cyclic") || !bytes.Equal(dst, wire) {
+			t.Fatalf("checked serialization failed to reject cycle before writing: %v", err)
+		}
+	}
+}

@@ -201,7 +201,15 @@ func (m *lifecycleMetrics) observe(ctx context.Context, e diam.Event) {
 	case diam.EventAssociationAborted:
 		add(AssociationAbortsMetric, reason)
 	case diam.EventAssociationEstablished, diam.EventStreamCountChanged:
-		if e.Current > 0 {
+		// An asynchronous observer may run after the old generation has retired.
+		if n := e.Streams.Inbound; n > 0 {
+			m.streams.Record(ctx, int64(n), metric.WithAttributeSet(attribute.NewSet(DirectionKey.String("inbound"), security)))
+		}
+		if n := e.Streams.Outbound; n > 0 {
+			m.streams.Record(ctx, int64(n), metric.WithAttributeSet(attribute.NewSet(DirectionKey.String("outbound"), security)))
+		}
+		if e.Streams == (diam.StreamInfo{}) && e.Current > 0 {
+			// Preserve single-direction events from custom sources.
 			m.streams.Record(ctx, e.Current, metric.WithAttributeSet(attribute.NewSet(direction, security)))
 		}
 	case diam.EventRecordLimitReached:

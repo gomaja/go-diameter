@@ -401,6 +401,9 @@ func TestManagerHandlerDiscoveryScopeTCP(t *testing.T) {
 						p.a.discovery.Store(&discoveryState{spec: Discovery{Realm: "example.net", ApplicationIDs: []uint32{4}}, expires: expires})
 						req := handlerApplicationRequest(t)
 						req.Header.ApplicationID = tc.app
+						for _, field := range req.FindAVPsWithPath(diam.AVPRef{Code: avp.AuthApplicationID}) {
+							field.Data = datatype.Unsigned32(tc.app)
+						}
 						req.Header.CommandFlags = diam.RequestFlag | diam.RetransmittedFlag
 						if proxiable {
 							req.Header.CommandFlags |= diam.ProxiableFlag

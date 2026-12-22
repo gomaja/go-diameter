@@ -92,6 +92,11 @@ func (m *Message) validate(outgoing bool, options ...errorAnswerOption) *Validat
 	}
 	dictionary := m.DictionarySnapshot()
 	h := m.Header
+	if outgoing {
+		if err := h.checkVersion(); err != nil {
+			return &ValidationError{ResultCode: UnsupportedVersion, Reason: err.Error()}
+		}
+	}
 	// RFC 6733 §3: reserved command bits are zero on send and ignored on
 	// receipt. The defined R/E and R/T combinations remain constrained.
 	if outgoing && h.CommandFlags&0x0f != 0 || h.CommandFlags&RequestFlag != 0 && h.CommandFlags&ErrorFlag != 0 || h.CommandFlags&RequestFlag == 0 && h.CommandFlags&RetransmittedFlag != 0 {
@@ -116,32 +121,32 @@ func (m *Message) validate(outgoing bool, options ...errorAnswerOption) *Validat
 		}
 	}
 	// RFC 6733 §7.2: E-bit answers use the generic error grammar, not the
-	// application-specific answer CCF. Section 7.1.5 also permits permanent
-	// errors on receipt; our sending policy continues to use E only for 3xxx.
+	// application-specific answer CCF. RFC 6733 §7.1.5 also permits a generic
+	// permanent error when the command answer cannot be constructed.
 	if h.CommandFlags&ErrorFlag != 0 {
 		var code uint32
 		for _, a := range m.AVP {
 			if a != nil && a.Code == avp.ResultCode && a.VendorID == 0 {
-				if v, ok := resultCodeValue(a.Data); ok {
+				if v, ok := unsigned32Value(a.Data); ok {
 					code = v
 				}
 				break
 			}
 		}
 		validResult := code >= 3000 && code < 4000
-		if !outgoing && code >= 5000 && code < 6000 {
+		if code >= 5000 && code < 6000 && (!outgoing || m.missingRequestValue(dictionary)) {
 			validResult = true
 		}
 		if !validResult {
-			return &ValidationError{ResultCode: InvalidHDRBits, Reason: "E bit requires a 3xxx result code, or 5xxx on receipt"}
+			return &ValidationError{ResultCode: InvalidHDRBits, Reason: "E bit requires a protocol error or a permitted permanent error"}
 		}
-		return validateAVPs(m.AVP, genericErrorRules, h.ApplicationID, dictionary, echoes)
+		return m.validateCommandAVPs(genericErrorRules, dictionary, echoes)
 	}
 	// RFC 6733 §7.1.3: protocol error answers (3xxx) require the E bit.
 	if h.CommandFlags&RequestFlag == 0 {
 		for _, a := range m.AVP {
 			if a != nil && a.Code == avp.ResultCode && a.VendorID == 0 {
-				if v, ok := resultCodeValue(a.Data); ok && v >= 3000 && v < 4000 {
+				if v, ok := unsigned32Value(a.Data); ok && v >= 3000 && v < 4000 {
 					return &ValidationError{ResultCode: InvalidHDRBits, Reason: "3xxx result requires E bit (RFC 6733 §7.1.3)"}
 				}
 				break
@@ -183,10 +188,78 @@ func (m *Message) validate(outgoing bool, options ...errorAnswerOption) *Validat
 			}
 		}
 	}
-	return validateAVPs(m.AVP, rules, h.ApplicationID, dictionary, echoes)
+	return m.validateCommandAVPs(rules, dictionary, echoes)
 }
 
-func resultCodeValue(data datatype.Type) (uint32, bool) {
+// Keep the outgoing E-bit exception limited to a required command field
+// that cannot be reconstructed (RFC 6733 §§7.1.5, 7.2).
+func (m *Message) missingRequestValue(dictionary *dict.Snapshot) bool {
+	h := m.Header
+	command, err := dictionary.FindCommand(h.ApplicationID, h.CommandCode)
+	if err != nil {
+		return false
+	}
+	for _, rule := range command.Answer.Rule {
+		if minimumCount(rule) == 0 {
+			continue
+		}
+		def, err := dictionary.FindAVPByName(h.ApplicationID, rule.AVP)
+		if err != nil || !validation.NeedsRequestValue(def) {
+			continue
+		}
+		if len(m.FindAVPsWithPath(AVPRef{Code: def.Code, VendorID: def.VendorID})) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Message) validateCommandAVPs(rules []*dict.Rule, dictionary *dict.Snapshot, echoes map[*AVP][]byte) *ValidationError {
+	h := m.Header
+	if err := validateAVPs(m.AVP, rules, h.ApplicationID, dictionary, echoes); err != nil {
+		return err
+	}
+	// RFC 6733 §§3, 6.8, 6.9, 6.11. CER/CEA advertise capabilities.
+	// Only inspect command identifiers, never Failed-AVP evidence (§7.5).
+	if h.CommandCode == CapabilitiesExchange {
+		return nil
+	}
+	for _, a := range m.AVP {
+		if a == nil || a.VendorID != 0 {
+			continue
+		}
+		if a.Code == avp.VendorSpecificApplicationID {
+			children := members(a)
+			value, _ := unwrapBuiltinDatatype(a.Data)
+			if raw, ok := value.(datatype.Grouped); ok {
+				g, err := DecodeGroupedWithSnapshot(raw, h.ApplicationID, dictionary)
+				if err != nil {
+					return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: err.Error()}
+				}
+				children = g.AVP
+			}
+			for _, child := range children {
+				if err := validateApplicationID(child, h.ApplicationID); err != nil {
+					return wrapGroupedValidationError(a, err)
+				}
+			}
+		} else if err := validateApplicationID(a, h.ApplicationID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateApplicationID(a *AVP, appID uint32) *ValidationError {
+	if a != nil && a.VendorID == 0 && (a.Code == avp.AuthApplicationID || a.Code == avp.AcctApplicationID) {
+		if id, ok := unsigned32Value(a.Data); !ok || id != appID {
+			return &ValidationError{ResultCode: InvalidAVPValue, FailedAVP: a, Reason: "Application-Id AVP disagrees with Diameter header"}
+		}
+	}
+	return nil
+}
+
+func unsigned32Value(data datatype.Type) (uint32, bool) {
 	if isNilDatatype(data) {
 		return 0, false
 	}
@@ -200,7 +273,7 @@ func resultCodeValue(data datatype.Type) (uint32, bool) {
 func errorAnswer(items []*AVP) bool {
 	for _, a := range items {
 		if a != nil && a.Code == avp.ResultCode && a.VendorID == 0 {
-			if result, ok := resultCodeValue(a.Data); ok {
+			if result, ok := unsigned32Value(a.Data); ok {
 				return result >= 3000 && result < 6000
 			}
 			return false

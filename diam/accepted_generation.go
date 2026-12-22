@@ -59,6 +59,9 @@ type physicalConn struct {
 	monitorOnce        sync.Once
 	dtlsRestartOnce    sync.Once
 	done, shutdownDone chan struct{}
+	closeStarted       atomic.Bool
+	closeDone          chan struct{}
+	closeErr           error // published by closeDone
 	shutdownOnce       sync.Once
 	shutdownErr        error
 }
@@ -113,7 +116,6 @@ func (p *physicalConn) newGeneration(old *conn) *conn {
 		WriteCloseDefer:  transport.NewWriteCloseDefer(c.enterDeferWriteClose, c.exitDeferWriteClose),
 		Aborter:          transport.Aborter(c.abort),
 	}
-	c.writer.TransportDeadlineWriter = transport.TransportDeadlineWriter(c.writer.writeContextWithTimeoutDeadline)
 	if !isMessageTransport(p.rwc) {
 		if p.reader == nil {
 			p.sr = &c.sr
@@ -315,7 +317,29 @@ func (p *physicalConn) abort() error {
 }
 
 func (p *physicalConn) closeTransport(ctx context.Context) error {
+	return p.finishTransport(ctx, false)
+}
+
+func (p *physicalConn) abortTransport() error {
+	return p.finishTransport(context.Background(), true)
+}
+
+// An abort must be able to overtake a blocked graceful close. Only the first
+// transport operation publishes its outcome, regardless of which finishes first.
+func (p *physicalConn) finishTransport(ctx context.Context, abort bool) (err error) {
+	if p.closeStarted.CompareAndSwap(false, true) {
+		defer func() {
+			p.closeErr = err
+			close(p.closeDone)
+		}()
+	}
 	defer p.releaseAdmission()
+	if abort {
+		if secure, ok := p.rwc.(*tls.Conn); ok {
+			return abortUnderlying(secure.NetConn())
+		}
+		return abortUnderlying(p.rwc)
+	}
 	if d, ok := p.rwc.(*dtlsSCTPConn); ok {
 		return d.CloseContext(ctx)
 	}
@@ -325,14 +349,6 @@ func (p *physicalConn) closeTransport(ctx context.Context) error {
 		return abortUnderlying(secure.NetConn())
 	}
 	return p.rwc.Close()
-}
-
-func (p *physicalConn) abortTransport() error {
-	defer p.releaseAdmission()
-	if secure, ok := p.rwc.(*tls.Conn); ok {
-		return abortUnderlying(secure.NetConn())
-	}
-	return abortUnderlying(p.rwc)
 }
 
 func abortUnderlying(c net.Conn) error {

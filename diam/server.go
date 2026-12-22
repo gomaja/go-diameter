@@ -344,7 +344,7 @@ func (c *conn) notifyClientGone() {
 // newConn wraps rwc in a connection served by srv.
 func (srv *Server) newConn(rwc net.Conn) *conn {
 	_ = srv.initRuntime()
-	p := &physicalConn{connID: nextConnectionID.Add(1), server: srv, rwc: rwc, original: rwc, done: make(chan struct{}), shutdownDone: make(chan struct{})}
+	p := &physicalConn{connID: nextConnectionID.Add(1), server: srv, rwc: rwc, original: rwc, done: make(chan struct{}), closeDone: make(chan struct{}), shutdownDone: make(chan struct{})}
 	p.writeGate.stats = &srv.counters
 	p.kind = kindOf(rwc)
 	c := p.newGeneration(nil)
@@ -496,7 +496,7 @@ func (c *conn) serveContext(ctx context.Context) {
 				c.server.counters.restarts.Add(1)
 				c.emit(Event{Kind: EventAssociationRestarted, Layer: LayerSCTP, Reason: ReasonAssociationRestart})
 				if next := (StreamInfo{Inbound: restart.InboundStreams, Outbound: restart.OutboundStreams}); next != streams && next != (StreamInfo{}) {
-					c.emit(Event{Kind: EventStreamCountChanged, Layer: LayerSCTP, Reason: ReasonAssociationRestart})
+					c.emit(Event{Kind: EventStreamCountChanged, Layer: LayerSCTP, Reason: ReasonAssociationRestart, Streams: next})
 					streams = next
 				}
 				if c.accepted {
@@ -1169,7 +1169,6 @@ type response struct {
 	transport.DispatchLimits
 	transport.WriteCloseDefer
 	transport.Aborter
-	transport.TransportDeadlineWriter
 	conn     *conn           // socket, reader and writer
 	xmu      sync.Mutex      // guards ctx
 	ctx      context.Context // context for this Conn
@@ -1210,14 +1209,30 @@ func (w *response) OutboundStreams() uint16 {
 }
 
 func (w *response) writeContext(ctx context.Context, b []byte, stream uint, explicitStream bool) (int, error) {
-	return w.writeContextWithTimeoutDeadline(ctx, b, stream, explicitStream, time.Time{})
+	return w.writeContextWithTimeoutDeadline(ctx, b, stream, explicitStream, transport.WriteDeadline(ctx))
 }
 
-// writeContextWithTimeoutDeadline enforces caller ctx alongside both
-// Server.WriteTimeout and an optional manager-owned absolute write deadline
-// (managerDeadline). When a manager-owned or Server.WriteTimeout deadline is
-// tighter than ctx.Deadline(), fromTimeout remains true so SCTPWriteTimeoutPolicy
-// applies consistently regardless of outbound queue residence time.
+// writeDeadline bounds the entire write, including admission and encoding.
+// Keep timeout ownership separate from caller cancellation for SCTP.
+func writeDeadline(ctx context.Context, w *response, timeout time.Time) (time.Time, bool) {
+	var wt time.Duration
+	if w != nil {
+		wt = w.conn.server.WriteTimeout
+		if r := w.Runtime(); r != nil && (wt <= 0 || wt > r.timeouts.Write) {
+			wt = r.timeouts.Write
+		}
+	}
+	if wt > 0 {
+		if d := time.Now().Add(wt); timeout.IsZero() || d.Before(timeout) {
+			timeout = d
+		}
+	}
+	if caller, ok := ctx.Deadline(); ok && (timeout.IsZero() || !timeout.Before(caller)) {
+		return caller, false
+	}
+	return timeout, !timeout.IsZero()
+}
+
 func (w *response) writeContextWithTimeoutDeadline(ctx context.Context, b []byte, stream uint, explicitStream bool, managerDeadline time.Time) (int, error) {
 	if err := CheckMessageSize(w, len(b)); err != nil {
 		obsStream := stream
@@ -1230,26 +1245,7 @@ func (w *response) writeContextWithTimeoutDeadline(ctx context.Context, b []byte
 	if ctx == nil {
 		return 0, &WriteError{Stage: WriteGate, Delivery: NotSent, Err: errors.New("diam: nil write context")}
 	}
-	var deadline time.Time
-	var fromTimeout bool
-	if d, ok := ctx.Deadline(); ok {
-		deadline = d
-	}
-	var wtDeadline time.Time
-	wt := w.conn.server.WriteTimeout
-	if r := w.conn.server.runtime; r != nil && (wt <= 0 || wt > r.timeouts.Write) {
-		wt = r.timeouts.Write
-	}
-	if wt > 0 {
-		wtDeadline = time.Now().Add(wt)
-	}
-	if !managerDeadline.IsZero() && (wtDeadline.IsZero() || managerDeadline.Before(wtDeadline)) {
-		wtDeadline = managerDeadline
-	}
-	if !wtDeadline.IsZero() && (deadline.IsZero() || wtDeadline.Before(deadline)) {
-		deadline = wtDeadline
-		fromTimeout = true
-	}
+	deadline, fromTimeout := writeDeadline(ctx, w, managerDeadline)
 	ticket, err := w.lockWriteRequestContext(ctx, deadline, fromTimeout, b)
 	if err != nil {
 		w.conn.server.limit(err)
@@ -1790,20 +1786,25 @@ var DefaultServeMux = NewServeMux()
 // dictionary short-name registration, then ALL. It returns nil, false if none
 // matches. Index routes work even when the dictionary does not know the command.
 func (mux *ServeMux) Handler(m *Message) (Handler, bool) {
+	var idx CommandIndex
+	var cmd *dict.Command
+	if m != nil && m.Header != nil {
+		h := m.Header
+		idx = CommandIndex{h.ApplicationID, h.CommandCode, h.CommandFlags&RequestFlag != 0}
+		cmd, _ = m.DictionarySnapshot().Command(h.ApplicationID, h.CommandCode)
+	}
 	mux.mu.RLock()
 	defer mux.mu.RUnlock()
 	if m != nil && m.Header != nil {
-		h := m.Header
-		idx := CommandIndex{h.ApplicationID, h.CommandCode, h.CommandFlags&RequestFlag != 0}
 		if e, ok := mux.idxMap[idx]; ok {
 			return e.h, true
 		}
-		if cmd, err := m.DictionarySnapshot().FindCommand(h.ApplicationID, h.CommandCode); err == nil {
-			name := cmd.Short + "A"
+		if cmd != nil {
+			suffix := "A"
 			if idx.Request {
-				name = cmd.Short + "R"
+				suffix = "R"
 			}
-			if e, ok := mux.m[name]; ok {
+			if e, ok := mux.m[cmd.Short+suffix]; ok {
 				return e.h, true
 			}
 		}
@@ -2438,6 +2439,25 @@ func abortConnections(conns []*physicalConn, async bool) {
 	}
 }
 
+// A close may join a failed graceful shutdown with an already closed socket.
+// Ignore it only if every cause reports an already closed transport.
+func onlyClosed(err error) bool {
+	if !errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	if joined, ok := errors.AsType[interface {
+		error
+		Unwrap() []error
+	}](err); ok {
+		for _, cause := range joined.Unwrap() {
+			if !onlyClosed(cause) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (srv *Server) shutdownConn(ctx context.Context, p *physicalConn) {
 	defer close(p.shutdownDone)
 	defer func() {
@@ -2449,7 +2469,16 @@ func (srv *Server) shutdownConn(ctx context.Context, p *physicalConn) {
 			}
 			return
 		}
+		// The callback or another participant may already own the close.
+		// Join its actual result, even if closePhysical reports net.ErrClosed.
 		_ = p.closePhysical(ctx, true)
+		select {
+		case <-p.closeDone:
+			if err := p.closeErr; err != nil && !onlyClosed(err) {
+				p.shutdownErr = errors.Join(p.shutdownErr, err)
+			}
+		case <-ctx.Done():
+		}
 	}()
 	p.mu.Lock()
 	c, retired := p.current, p.retired

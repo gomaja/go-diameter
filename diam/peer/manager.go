@@ -72,8 +72,8 @@ func (m *Manager) now() time.Time {
 
 type Timers struct {
 	Tc, TwInit, Connect, CER, Closing, Request time.Duration
-	// Write bounds physical write gate acquisition and transport I/O (including
-	// outbound queue wait for Manager.Send). Zero defaults to Closing so writes
+	// Write bounds buffer admission, serialization, gate acquisition and I/O,
+	// including queue wait for Manager.Send. Zero defaults to Closing so writes
 	// remain bounded by disconnect teardown; negative values are rejected by New.
 	Write time.Duration
 	// ReconnectMax caps the reconnect delay including jitter. Zero uses five minutes.
@@ -1418,7 +1418,7 @@ func (m *Manager) processDIAMAt(s *session, msg *diam.Message, receivedAt time.T
 }
 
 func (m *Manager) baseSettings(c diam.Conn) base.Settings {
-	cfg := base.Settings{OriginHost: m.cfg.Settings.OriginHost, OriginRealm: m.cfg.Settings.OriginRealm, VendorID: m.cfg.Settings.VendorID, ProductName: m.cfg.Settings.ProductName, OriginStateID: m.cfg.Settings.OriginStateID, FirmwareRevision: m.cfg.Settings.FirmwareRevision, HostIPAddresses: base.CloneAddresses(m.cfg.Settings.HostIPAddresses), SupportedVendorID: base.CloneAVPs(m.cfg.Settings.SupportedVendorID), AuthApplicationID: base.CloneAVPs(m.cfg.Settings.AuthApplicationID), AcctApplicationID: base.CloneAVPs(m.cfg.Settings.AcctApplicationID), VendorSpecificApplicationID: base.CloneAVPs(m.cfg.Settings.VendorSpecificApplicationID)}
+	cfg := base.Settings{DictionarySnapshot: m.dictSnapshot, OriginHost: m.cfg.Settings.OriginHost, OriginRealm: m.cfg.Settings.OriginRealm, VendorID: m.cfg.Settings.VendorID, ProductName: m.cfg.Settings.ProductName, OriginStateID: m.cfg.Settings.OriginStateID, FirmwareRevision: m.cfg.Settings.FirmwareRevision, HostIPAddresses: base.CloneAddresses(m.cfg.Settings.HostIPAddresses), SupportedVendorID: base.CloneAVPs(m.cfg.Settings.SupportedVendorID), AuthApplicationID: base.CloneAVPs(m.cfg.Settings.AuthApplicationID), AcctApplicationID: base.CloneAVPs(m.cfg.Settings.AcctApplicationID), VendorSpecificApplicationID: base.CloneAVPs(m.cfg.Settings.VendorSpecificApplicationID)}
 	// RFC 6733 §5.3.5: only advertise actual possible source addresses.
 	// Custom transports can supply their addresses through Settings instead.
 	if len(cfg.HostIPAddresses) == 0 && c != nil {

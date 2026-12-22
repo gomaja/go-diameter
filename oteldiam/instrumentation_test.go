@@ -996,3 +996,27 @@ func TestInstrumentationCloseSkipsMerge(t *testing.T) {
 		t.Fatalf("closed snapshot published points: %+v", s.points)
 	}
 }
+
+func TestNegotiatedStreamCountsWithoutLiveGeneration(t *testing.T) {
+	i, reader, _ := newScope(t)
+	obs := i.Observer()
+	for _, kind := range []diam.EventKind{diam.EventAssociationEstablished, diam.EventStreamCountChanged} {
+		obs.Observe(diam.Event{Kind: kind, Transport: diam.SCTP, ConnectionID: 123, Generation: 1, Streams: diam.StreamInfo{Inbound: 8, Outbound: 2}})
+	}
+	metrics := collectMetrics(t, reader)
+	data, ok := metrics["diameter.sctp.streams.negotiated"].Data.(metricdata.Histogram[int64])
+	if !ok || len(data.DataPoints) != 2 {
+		t.Fatalf("stream histogram: %v", data)
+	}
+	want := map[string]int64{"inbound": 16, "outbound": 4}
+	for _, dp := range data.DataPoints {
+		d, _ := dp.Attributes.Value(DirectionKey)
+		if dp.Count != 2 || dp.Sum != want[d.AsString()] {
+			t.Fatalf("stream counts: %v", dp)
+		}
+		delete(want, d.AsString())
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing directions %v", want)
+	}
+}

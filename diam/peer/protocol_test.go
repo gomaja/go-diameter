@@ -1232,3 +1232,38 @@ func TestBindServerChainsHooks(t *testing.T) {
 	c.Close()
 	closeManager(t, m, nil)
 }
+
+func TestControlRequestsPinManagerDictionary(t *testing.T) {
+	m, _, _ := outboundTestManager(t)
+	d := m.dictionary()
+	pinned := m.dictSnapshot
+	const replacement = `<diameter><application id="0" name="Base">
+ <command code="257" short="CE" name="Capabilities-Exchange"><request proxiable="true"/></command>
+ <command code="280" short="DW" name="Device-Watchdog"><request proxiable="true"/></command>
+ <command code="282" short="DP" name="Disconnect-Peer"><request proxiable="true"/></command>
+ </application></diameter>`
+	if err := d.Replace(strings.NewReader(replacement)); err != nil {
+		t.Fatal(err)
+	}
+	for _, snap := range []*dict.Snapshot{pinned, d.Snapshot()} {
+		cfg := m.baseSettings(nil)
+		if snap != pinned {
+			// Also enforce the wire flags when the pinned definition itself says PXY.
+			cfg.DictionarySnapshot = snap
+		}
+		for _, build := range []func(*dict.Parser, base.Settings) (*diam.Message, error){
+			base.BuildCER, base.BuildDWR, func(d *dict.Parser, cfg base.Settings) (*diam.Message, error) { return base.BuildDPR(d, cfg, 0) },
+		} {
+			req, err := build(d, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.DictionarySnapshot() != snap || req.Header.CommandFlags != diam.RequestFlag || req.Header.ApplicationID != 0 {
+				t.Fatalf("control request on wrong revision or with wrong flags: %v", req.Header)
+			}
+			if diam.NewRequest(req.Header.CommandCode, 0, d).Header.CommandFlags&diam.ProxiableFlag == 0 {
+				t.Fatal("replacement did not change PXY")
+			}
+		}
+	}
+}

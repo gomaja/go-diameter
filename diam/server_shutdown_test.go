@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -248,4 +249,65 @@ func TestServerShutdownWaitsForActionAfterPeerClose(t *testing.T) {
 		t.Fatal("Shutdown did not finish after action")
 	}
 	waitShutdownConns(t, srv)
+}
+
+func TestShutdownTransportCloseOutcome(t *testing.T) {
+	failure := errors.New("transport close failed")
+	for _, tc := range []struct {
+		name      string
+		err       error
+		panicHook bool
+		closeHook bool
+		want      Outcome
+	}{
+		{"transport", failure, false, false, OutcomeFailure},
+		{"callback closes first", failure, false, true, OutcomeFailure},
+		{"callback closes then panics", failure, true, true, OutcomeFailure},
+		{"callback and transport", failure, true, false, OutcomeFailure},
+		{"already closed", net.ErrClosed, false, false, OutcomeSuccess},
+		{"mixed causes", errors.Join(net.ErrClosed, failure), false, false, OutcomeFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote := net.Pipe()
+			defer func() { _ = remote.Close() }()
+			observed := make(chan Event, 1)
+			srv := &Server{Observer: ObserverFunc(func(e Event) {
+				if e.Kind == EventShutdownCompleted {
+					observed <- e
+				}
+			})}
+			srv.OnShutdownConnection = func(_ context.Context, conn Conn) {
+				if tc.closeHook {
+					conn.Close()
+				}
+				if tc.panicHook {
+					panic("callback failure")
+				}
+			}
+			c := srv.newConn(&closeErrConn{Conn: local, err: tc.err})
+			c.accepted = true
+			if !srv.trackConn(c) {
+				t.Fatal("track connection")
+			}
+			go c.serve()
+			<-c.initDone
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			err := srv.Shutdown(ctx)
+			if tc.want == OutcomeSuccess && err != nil || tc.want == OutcomeFailure && !errors.Is(err, failure) {
+				t.Fatalf("shutdown: %v", err)
+			}
+			if tc.panicHook && !strings.Contains(err.Error(), "callback failure") {
+				t.Fatalf("callback lost: %v", err)
+			}
+			select {
+			case event := <-observed:
+				if event.Outcome != tc.want || event.Reason != ClassifyReason(err) {
+					t.Fatalf("shutdown event: %+v", event)
+				}
+			case <-ctx.Done():
+				t.Fatal("missing shutdown event")
+			}
+		})
+	}
 }

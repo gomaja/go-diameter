@@ -295,6 +295,7 @@ func swxCommandMessage(t *testing.T, spec swxWireCommandSpec, parsers ...*dict.P
 			m.AddAVP(NewAVP(a.Code, swxWireFlags(t, a.Must)&^swxWireFlags(t, rule.MustNot), a.VendorID, swxSampleData(t, a, 0)))
 		}
 	}
+	setCommandApplicationIDs(m)
 	return m
 }
 

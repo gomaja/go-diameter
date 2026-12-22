@@ -172,6 +172,7 @@ func baseCommandMessage(t *testing.T, app uint32, spec rxWireCommandSpec, parser
 			m.AddAVP(NewAVP(a.Code, rxWireFlags(t, a.Must), a.VendorID, baseSampleData(t, a, 0)))
 		}
 	}
+	setCommandApplicationIDs(m)
 	return m
 }
 
@@ -320,6 +321,23 @@ func TestBaseCommandExtensions(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
+		}
+	}
+}
+
+// RFC 6733 §§6.8, 6.9, 6.11. Replace the generic Unsigned32 sample in
+// command fixtures with the application's actual identifier.
+func setCommandApplicationIDs(m *Message) {
+	if m.Header.CommandCode == CapabilitiesExchange {
+		return
+	}
+	for _, code := range []uint32{avp.AuthApplicationID, avp.AcctApplicationID} {
+		id := AVPRef{Code: code}
+		for _, field := range m.FindAVPsWithPath(id) {
+			field.Data = datatype.Unsigned32(m.Header.ApplicationID)
+		}
+		for _, field := range m.FindAVPsWithPath(AVPRef{Code: avp.VendorSpecificApplicationID}, id) {
+			field.Data = datatype.Unsigned32(m.Header.ApplicationID)
 		}
 	}
 }

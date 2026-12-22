@@ -26,6 +26,7 @@ func TestSCTPConfigAsymmetricStreamsAndAnswerFallback(t *testing.T) {
 	// so Answer.WriteTo automatically remaps it onto stream 5%2=1 (RFC 6733 §2.1.1),
 	// while an explicit WriteStream(..., 5) returns ErrInvalidStream without closing!
 	serverSawInvalid := make(chan error, 1)
+	established := make(chan StreamInfo, 1)
 	mux := NewServeMux()
 	mux.HandleFunc("DWR", func(c Conn, m *Message) {
 		_, invErr := c.WriteStream([]byte("invalid-stream"), 5)
@@ -36,6 +37,11 @@ func TestSCTPConfigAsymmetricStreamsAndAnswerFallback(t *testing.T) {
 	})
 
 	srv := &Server{
+		Observer: ObserverFunc(func(e Event) {
+			if e.Kind == EventAssociationEstablished {
+				established <- e.Streams
+			}
+		}),
 		Network: "sctp4",
 		Addr:    "127.0.0.1:0",
 		Handler: mux,
@@ -76,6 +82,14 @@ func TestSCTPConfigAsymmetricStreamsAndAnswerFallback(t *testing.T) {
 		t.Fatalf("client WriteToStream(5) failed: %v", err)
 	}
 
+	select {
+	case counts := <-established:
+		if counts != (StreamInfo{Inbound: 8, Outbound: 2}) {
+			t.Fatalf("negotiated %+v", counts)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing association event")
+	}
 	select {
 	case invErr := <-serverSawInvalid:
 		if !errors.Is(invErr, ErrInvalidStream) {
