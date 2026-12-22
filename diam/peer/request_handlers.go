@@ -32,7 +32,11 @@ import (
 // request reaches a handler only after protocol validation: one with an error
 // gets its error answer, and one received while Closing or in the watchdog's
 // REOPEN state is dropped. On a discovered peer, a request outside its live
-// lease has no route. Manager does not check Destination-Host or Destination-Realm
+// lease has no route. Without explicit peer policy, local application support
+// suffices. AllowedRealms, AllowedApplications or Admission also require the
+// request to pass peer policy and match the effective applications, including
+// on duplicate replay. Correlated answers and base messages are unaffected.
+// Manager does not check Destination-Host or Destination-Realm
 // or forward requests. By default the handler sees every retry, including its
 // T bit. With Config.DuplicateSuppression it must answer synchronously through
 // c and may write only one matching answer. Unwrapped writes bypass capture.
@@ -76,13 +80,16 @@ func (s *session) hasRequestHandler(msg *diam.Message) bool {
 	if msg == nil || msg.Header == nil || msg.Header.CommandFlags&diam.RequestFlag == 0 || !s.m.supportsApplication(msg.Header.ApplicationID) {
 		return false
 	}
-	if a, _ := s.binding(); a != nil && a.discovery.Load() != nil {
-		if !a.leaseLive() || msg.Header.ApplicationID != 0 && !a.discoveryAllows(msg.Header.ApplicationID) {
-			return false
-		}
+	if !s.allowsRequest(msg) {
+		return false
 	}
 	_, found := s.m.handlerMux.Handler(msg)
 	return found
+}
+
+func (s *session) allowsRequest(msg *diam.Message) bool {
+	a, _ := s.binding()
+	return a == nil || a.leaseLive() && a.inboundAllowed(s, msg.Header.ApplicationID)
 }
 
 type peerAppItem struct {
@@ -244,6 +251,11 @@ func (s *session) logRequestPanic(item peerAppItem, value any) {
 
 func (s *session) runRequestHandler(item peerAppItem) {
 	if item.work.Start(s.closed) != nil {
+		return
+	}
+	// A lease refresh can narrow authorization while the handler is queued.
+	if !s.allowsRequest(item.msg) {
+		s.rejectDuplicate(item.msg, diam.UnableToDeliver, nil)
 		return
 	}
 	if handler, found := s.m.handlerMux.Handler(item.msg); found {

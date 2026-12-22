@@ -8,6 +8,7 @@ import (
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/datatype"
+	"github.com/gomaja/go-diameter/diam/sm"
 )
 
 func TestDefaultRouteValidation(t *testing.T) {
@@ -175,5 +176,103 @@ func TestDefaultRouteConcurrentReplacement(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExactRouteShadowLifetime(t *testing.T) {
+	m, actors, sessions := outboundTestManager(t)
+	def := Route{Realm: DefaultRealm, ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{actors[1].cfg.Host}}
+	exact := Route{Realm: "example.net", ApplicationID: 4}
+	for _, hosts := range [][]datatype.DiameterIdentity{nil, {}, {actors[0].cfg.Host}} {
+		exact.PeerHosts = hosts
+		if len(hosts) > 0 {
+			actors[0].cfg.AllowedApplications = []uint32{5}
+			actors[0].publish(nil)
+			if !actors[0].snapshot().PolicyExcluded {
+				t.Fatal("expected excluded peer")
+			}
+		}
+		if err := m.SetRoutes([]Route{def, exact}); err != nil {
+			t.Fatal(err)
+		}
+		if !m.HasExactRoute("EXAMPLE.NET", 4) || m.HasExactRoute("example.net.", 4) || m.HasExactRoute("example.net", 5) || m.HasExactRoute(DefaultRealm, 4) {
+			t.Fatal("incorrect exact route presence")
+		}
+		checkHostlessRoute(t, m, "example.net", 4, nil, ErrUnableToDeliver)
+		if len(sessions[1].writes) != 0 {
+			t.Fatal("used default despite exact match")
+		}
+	}
+	if err := m.SetRoutes([]Route{def}); err != nil {
+		t.Fatal(err)
+	}
+	if m.HasExactRoute("example.net", 4) {
+		t.Fatal("withdrawn reservation survived")
+	}
+	checkHostlessRoute(t, m, "example.net", 4, sessions[1], nil)
+}
+
+func TestExactRouteLastPeerRemoval(t *testing.T) {
+	m, c, _ := staticPair(t, &fakeClock{})
+	def := Route{Realm: DefaultRealm, ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"other.example.net"}}
+	exact := Route{Realm: "example.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{staticHost}}
+	if err := m.SetRoutes([]Route{def, exact}); err != nil {
+		t.Fatal(err)
+	}
+	done := removeAsync(m, t.Context())
+	staticDPA(t, c, staticDPR(t, c, sm.DisconnectDoNotWantToTalkToYou))
+	if err := staticResult(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if !m.HasExactRoute(exact.Realm, 4) || !m.HasRoute("other.net", 4) {
+		t.Fatal("lost reservation or default")
+	}
+	checkHostlessRoute(t, m, exact.Realm, 4, nil, ErrUnableToDeliver)
+}
+
+func TestExactRouteFailoverAfterWithdrawal(t *testing.T) {
+	for _, dynamic := range []bool{false, true} {
+		t.Run(map[bool]string{false: "static", true: "discovered"}[dynamic], func(t *testing.T) {
+			m, actors, sessions := outboundTestManager(t)
+			a := actors[0]
+			def := Route{Realm: DefaultRealm, ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{actors[1].cfg.Host}}
+			routes := []Route{def}
+			if dynamic {
+				spec := discoverySpec()
+				spec.Peer = a.cfg
+				a.discovery.Store(&discoveryState{spec: spec, expires: spec.ExpiresAt})
+				a.publish(nil)
+				if len(m.dynamicRoutesByActor[a]) != 1 {
+					t.Fatal("missing route owner")
+				}
+			} else {
+				routes = append(routes, Route{Realm: "example.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{a.cfg.Host}})
+			}
+			if err := m.SetRoutes(routes); err != nil {
+				t.Fatal(err)
+			}
+			if !m.HasExactRoute("EXAMPLE.net", 4) {
+				t.Fatal("missing exact match")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			result := sendAsync(m, ctx, outboundRequest("", "example.net"))
+			_ = nextWrite(t, sessions[0])
+			if dynamic {
+				a.revokeDiscovery()
+				if _, ok := m.dynamicRoutesByActor[a]; ok {
+					t.Fatal("retained revoked actor")
+				}
+			} else if err := m.SetRoutes([]Route{def}); err != nil {
+				t.Fatal(err)
+			}
+			if m.HasExactRoute("example.net", 4) || !m.HasRoute("example.net", 4) {
+				t.Fatal("default unavailable to new requests")
+			}
+			m.failoverSession(sessions[0])
+			if got := <-result; !errors.Is(got.err, ErrFailover) || len(sessions[1].writes) != 0 {
+				t.Fatalf("default used after withdrawal: %v", got.err)
+			}
+		})
 	}
 }

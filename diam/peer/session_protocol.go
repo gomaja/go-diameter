@@ -26,8 +26,19 @@ var protocolInstance atomic.Uint64
 var validatedCER = parserbridge.CER[*smparser.CER]()
 var validatedCEA = parserbridge.CEA[*smparser.CEA]()
 
-func protocolMetadata(snapshot protocol.Snapshot) *smpeer.Metadata {
+func (s *session) protocolMetadata(snapshot protocol.Snapshot) *smpeer.Metadata {
 	caps := snapshot.Capabilities()
+	// RFC 6733 §§2.4, 5.3. ParsedApplications preserves parser order and
+	// omits unrecognized IDs. Keep the full offer and common set separately.
+	s.advertisedApplications = caps.RemoteApplications
+	if len(s.advertisedApplications) != 0 && s.advertisedApplications[0] == 0 {
+		s.advertisedApplications = s.advertisedApplications[1:]
+	}
+	s.remoteRelay = len(s.advertisedApplications) > 0 && s.advertisedApplications[len(s.advertisedApplications)-1] == relayApplication
+	if s.remoteRelay {
+		s.advertisedApplications = s.advertisedApplications[:len(s.advertisedApplications)-1]
+	}
+	s.negotiatedApplications = caps.CommonApplications
 	if caps.CER != nil {
 		return smpeer.FromCER(validatedCER(caps.CER, caps.ParsedApplications))
 	}
@@ -211,6 +222,12 @@ func (a *actor) releaseAdmission(s *session, token uint64, d *protocolDelivery) 
 	}
 	a.authenticatedGen = s.gen
 	a.lastAuthenticatedAt = s.m.now()
+	if a.deferRoutingPublish {
+		// Pipelined requests need the committed policy before replay. Keep
+		// outbound selection closed until replay has finished.
+		p := PeerSnapshot{Host: a.cfg.Host, Generation: s.gen}
+		a.routing.Store(a.prepareRouting(&p, a.discovery.Load()))
+	}
 	a.syncProtocol(s, in)
 	s.runProtocol(in, es, d)
 	return true
@@ -474,7 +491,7 @@ effects:
 			}
 		case protocol.ValidatedCER:
 			s.cerRequest = in.Message
-			s.meta = protocolMetadata(*e.Snapshot)
+			s.meta = s.protocolMetadata(*e.Snapshot)
 			if a == nil {
 				s.m.mu.RLock()
 				a = s.m.peers[identity(s.meta.OriginHost)]
@@ -496,7 +513,7 @@ effects:
 			if s.isRetired() {
 				continue
 			}
-			s.meta = protocolMetadata(*e.Snapshot)
+			s.meta = s.protocolMetadata(*e.Snapshot)
 			s.c.SetContext(smpeer.NewContext(s.c.Context(), s.meta.Clone()))
 			if a != nil {
 				a.meta = s.meta.Clone()

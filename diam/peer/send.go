@@ -43,6 +43,7 @@ type pendingAttempt struct {
 	write        *diam.RequestWrite
 }
 type pendingRequest struct {
+	exactRoute                  bool // An exact first match forbids default fallback on every retry.
 	floor                       securityLevel
 	permit                      *resource.Permit
 	msg                         *diam.Message
@@ -89,7 +90,7 @@ func (m *Manager) usable(a *actor, app uint32) *session {
 
 func (m *Manager) usableAt(a *actor, app uint32, now time.Time) *session {
 	s := m.routeSession(a, app)
-	if s == nil || !a.leaseLiveAt(now) || !s.securityLiveAt(now) || s.isRetired() {
+	if s == nil || !a.leaseLiveAt(now) || !s.securityLiveAt(now) || !liveSession(s) {
 		return nil
 	}
 	return s
@@ -101,26 +102,14 @@ func (m *Manager) routeSession(a *actor, app uint32) *session {
 	if a == nil || a.retiring.Load() || !a.discoveryAllows(app) {
 		return nil
 	}
-	if d := a.discovery.Load(); d != nil && d.revoked {
-		return nil
-	}
 	rs := a.routing.Load()
-	if rs == nil || !rs.eligible {
+	if rs == nil || !rs.eligible || !rs.allows(app) {
 		return nil
 	}
-	if !rs.remoteRelay {
-		if _, ok := rs.remoteApps[app]; !ok {
-			return nil
-		}
-	}
-	// RFC 6733 §2.4: a negotiated Relay application ID covers all apps;
-	// otherwise both endpoints must advertise the request's application.
-	_, local := m.localApps[app]
-	_, relay := m.localApps[0xffffffff]
-	if !local && !relay {
+	if d := a.discovery.Load(); d != nil && (d.revoked || d.policyRev != rs.policyRev) {
 		return nil
 	}
-	s := a.activeSession.Load()
+	s := rs.session
 	if s == nil || s.gen != rs.gen || s.retired.Load() || s.closing.Load() || s.terminal.Load() || (s.inbound && !s.ceaWritten.Load()) {
 		return nil
 	}
@@ -132,33 +121,55 @@ func (m *Manager) routeSession(a *actor, app uint32) *session {
 	}
 }
 
+// sessionHealthyForTransmitted reports whether a session remains live and
+// watchdog-healthy for an already-transmitted attempt whose routing policy
+// was withdrawn while retryWithCause still held ownership.
+func (m *Manager) sessionHealthyForTransmitted(a *actor, s *session) bool {
+	if a == nil || a.retiring.Load() {
+		return false
+	}
+	if d := a.discovery.Load(); d != nil && d.revoked {
+		return false
+	}
+	rs := a.routing.Load()
+	if rs == nil || !rs.healthy || rs.session != s || rs.gen != s.gen {
+		return false
+	}
+	return !s.retired.Load() && !s.closing.Load() && !s.terminal.Load() && (!s.inbound || s.ceaWritten.Load()) && !isSessionClosed(s)
+}
+
 // selectPeer applies RFC 6733 §§6.1.1–6.1.6 for a request originating here.
 // A configured Destination-Host is the final destination and cannot fail over.
 // An unconfigured Destination-Host can be carried through a routed agent.
 func (m *Manager) selectPeer(msg *diam.Message, excluded map[string]bool) (*actor, *session, error) {
+	a, s, _, err := m.initialPeer(msg, excluded)
+	return a, s, err
+}
+
+func (m *Manager) initialPeer(msg *diam.Message, excluded map[string]bool) (*actor, *session, bool, error) {
 	now := m.clockNow()
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.selectPeerLocked(now, msg, excluded, plainTransport)
+	return m.selectPeerLocked(now, msg, excluded, plainTransport, false)
 }
 
-func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded map[string]bool, floor securityLevel) (*actor, *session, error) {
+func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded map[string]bool, floor securityLevel, noDefaultFallback bool) (*actor, *session, bool, error) {
 	if msg == nil || msg.Header == nil {
-		return nil, nil, ErrInvalidRequest
+		return nil, nil, false, ErrInvalidRequest
 	}
 	realm, err := destination(msg, avp.DestinationRealm)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		return nil, nil, false, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	if realm == "" {
-		return nil, nil, fmt.Errorf("%w: missing Destination-Realm (RFC 6733 §6.1)", ErrNoRoute)
+		return nil, nil, false, fmt.Errorf("%w: missing Destination-Realm (RFC 6733 §6.1)", ErrNoRoute)
 	}
 	host, err := destination(msg, avp.DestinationHost)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		return nil, nil, false, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	if m.closing {
-		return nil, nil, ErrFailover
+		return nil, nil, false, ErrFailover
 	}
 	if a := m.peers[host]; a != nil {
 		// RFC 6733 §5.5.4: no alternate peer can deliver to an unavailable
@@ -166,28 +177,28 @@ func (m *Manager) selectPeerLocked(now time.Time, msg *diam.Message, excluded ma
 		if !excluded[host] && a.discoveryRealm(realm) && a.discoveryMessageIdentities(msg) {
 			if s := m.usableAt(a, msg.Header.ApplicationID, now); s != nil && floor.allows(s.security) {
 				if err := diam.CheckMessageSize(s.c, msg.Len()); err != nil {
-					return nil, nil, err
+					return nil, nil, false, err
 				}
-				return a, s, nil
+				return a, s, false, nil
 			}
 		}
-		return nil, nil, ErrUnableToDeliver
+		return nil, nil, false, ErrUnableToDeliver
 	}
-	a, s, err := m.selectRouteLocked(now, realm, msg.Header.ApplicationID, msg, excluded, floor)
+	a, s, exact, err := m.selectRouteLocked(now, realm, msg.Header.ApplicationID, msg, excluded, floor, noDefaultFallback)
 	if host != "" && errors.Is(err, ErrNoRoute) {
-		return nil, nil, ErrUnableToDeliver
+		return nil, nil, false, ErrUnableToDeliver
 	}
-	return a, s, err
+	return a, s, exact, err
 }
 
 // selectRouteLocked requires m.mu.RLock and the normalized destination realm.
 // A nil message queries realm and application eligibility only.
-func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg *diam.Message, excluded map[string]bool, floor securityLevel) (*actor, *session, error) {
+func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg *diam.Message, excluded map[string]bool, floor securityLevel, noDefaultFallback bool) (*actor, *session, bool, error) {
 	if realm == "" {
-		return nil, nil, ErrNoRoute
+		return nil, nil, false, ErrNoRoute
 	}
 	if strings.ContainsAny(realm, "* ") {
-		return nil, nil, ErrInvalidRequest
+		return nil, nil, false, ErrInvalidRequest
 	}
 
 	// RFC 6733 §2.7: only an unmatched request uses the default. Even
@@ -196,11 +207,17 @@ func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg
 	key := routeKey{realm: realm, app: app}
 	peers, exact := table.entries[key]
 	dynamic := m.dynamicRoutes[key]
-	if !exact && len(dynamic) == 0 {
+	exact = exact || len(dynamic) != 0
+	if !exact {
+		// RFC 6733 §§2.7, 5.5.4 and Verified Erratum 3806. Withdrawal
+		// cannot expand an in-flight request's alternate peer set to the default.
+		if noDefaultFallback {
+			return nil, nil, false, ErrUnableToDeliver
+		}
 		var found bool
 		peers, found = table.entries[routeKey{app: app}]
 		if !found {
-			return nil, nil, ErrNoRoute
+			return nil, nil, false, ErrNoRoute
 		}
 	}
 
@@ -228,20 +245,20 @@ func (m *Manager) selectRouteLocked(now time.Time, realm string, app uint32, msg
 	for _, name := range peers {
 		a := m.peers[name]
 		if s := candidate(a); s != nil {
-			return a, s, nil
+			return a, s, exact, nil
 		}
 	}
 	for _, r := range dynamic {
 		if now.Before(r.expires) {
 			if s := candidate(r.actor); s != nil {
-				return r.actor, s, nil
+				return r.actor, s, exact, nil
 			}
 		}
 	}
 	if sizeErr != nil {
-		return nil, nil, sizeErr
+		return nil, nil, false, sizeErr
 	}
-	return nil, nil, ErrUnableToDeliver
+	return nil, nil, false, ErrUnableToDeliver
 }
 
 func (m *Manager) selectAlternate(p *pendingRequest, excluded map[string]bool) (*actor, *session, error) {
@@ -256,7 +273,7 @@ func (m *Manager) selectAlternate(p *pendingRequest, excluded map[string]bool) (
 	}
 	// Route lookup uses the pre-captured timestamp to avoid invoking the
 	// application clock under m.mu. The destination pin and security floor share pendingMu.
-	a, s, err := m.selectPeerLocked(now, p.msg, excluded, floor)
+	a, s, _, err := m.selectPeerLocked(now, p.msg, excluded, floor, p.exactRoute)
 	if err == nil {
 		// RFC 6733 §5.5.4. A final destination can be added after the
 		// first send. Pin it before removal can race this reservation.
@@ -344,7 +361,7 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 	if host == identity(m.cfg.Settings.OriginHost) {
 		return nil, fmt.Errorf("%w: local Destination-Host requires local dispatch", ErrInvalidRequest)
 	}
-	a, s, err := m.selectPeer(copy, nil)
+	a, s, exact, err := m.initialPeer(copy, nil)
 	if err != nil {
 		// Preserve reject-immediately admission precedence for unroutable
 		// traffic without consuming a pending slot on an impossible route.
@@ -365,7 +382,7 @@ func (m *Manager) Send(ctx context.Context, msg *diam.Message) (*diam.Message, e
 		return nil, err
 	}
 	copy.Header.EndToEndID = id
-	p := &pendingRequest{floor: sessionFloor(s.security), permit: permit, msg: copy, ctx: ctx, attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
+	p := &pendingRequest{exactRoute: exact, floor: sessionFloor(s.security), permit: permit, msg: copy, ctx: ctx, attemptedHosts: make(map[string]bool), entries: make(map[*session]pendingAttempt), result: make(chan sendResult, 1)}
 	// The selected actor is immutable. A match proves that the locked lookup
 	// selected a configured final destination, even if it has since disappeared.
 	if host == identity(a.cfg.Host) {
@@ -437,7 +454,7 @@ func (m *Manager) reserveAndSend(p *pendingRequest, a *actor, s *session, retran
 		m.pendingMu.Unlock()
 		return ErrFailover
 	}
-	if m.routeSession(a, p.msg.Header.ApplicationID) != s {
+	if m.routeSession(a, p.msg.Header.ApplicationID) != s || !a.discoveryDestination(p.msg) {
 		m.pendingMu.Unlock()
 		return ErrFailover
 	}
@@ -1017,12 +1034,18 @@ func (m *Manager) retryWithCause(p *pendingRequest, cause error) {
 				}
 				if !unsent {
 					p.everSent = true
+					// A routing-policy withdrawal preserves an already-transmitted
+					// attempt on a live, healthy session so its valid answer can
+					// complete the request (RFC 6733 §§5.5.4, 6.2).
+					if sessionDead || closingUnsent || a.removal.Load() != nil || !live || !m.sessionHealthyForTransmitted(a, s) {
+						needsRetry = true
+					}
 				} else {
 					m.releasePendingLocked(s, p, attempt)
 					delete(p.entries, s)
 					p.current = nil
+					needsRetry = true
 				}
-				needsRetry = true
 			}
 		}
 		if needsRetry {

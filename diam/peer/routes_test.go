@@ -35,7 +35,7 @@ func TestSetRoutesValidatesAndSwapsAtomically(t *testing.T) {
 	}
 	for _, routes := range [][]Route{
 		{{Realm: "", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"a.example.net"}}},
-		{{Realm: "example.net", ApplicationID: 4}},
+		{{Realm: "example..net", ApplicationID: 4}},
 		{{Realm: "example.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"a.example.net", "A.example.net"}}},
 		{{Realm: "example.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"a.example.net"}}, {Realm: "EXAMPLE.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"b.example.net"}}},
 	} {

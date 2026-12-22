@@ -231,6 +231,7 @@ const (
 	EventObserverDropped
 	EventObserverFailed
 	EventDuplicateAdmissionRejected
+	EventPeerPolicyChanged
 )
 
 func (v EventKind) String() string {
@@ -269,6 +270,7 @@ func (v EventKind) String() string {
 		EventWatchdogSuspect:           "watchdog_suspect",
 		EventWatchdogRecovered:         "watchdog_recovered",
 		EventWatchdogTimedOut:          "watchdog_timed_out",
+		EventPeerPolicyChanged:         "peer_policy_changed",
 		EventPeerStateChanged:          "peer_state_changed",
 		EventPeerEligible:              "peer_eligible",
 		EventPeerIneligible:            "peer_ineligible",

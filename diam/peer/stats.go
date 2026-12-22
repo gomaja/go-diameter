@@ -2,6 +2,7 @@ package peer
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
@@ -32,6 +33,7 @@ func (d *duplicateSuppressor) stats() DuplicateStats {
 
 // ManagerStats combines peer and session gauges with cumulative operation counts.
 type ManagerStats struct {
+	PolicyExcludedPeers, RecoveringPeers                                             int
 	TotalPeers, EligiblePeers, OpenPeers, ConnectingPeers, ClosedPeers, ClosingPeers int
 	ActiveSessions, PendingRequests                                                  int
 	Failovers, ReconnectsScheduled, ObserverDrops, ObserverFailures                  uint64
@@ -49,6 +51,12 @@ func (m *Manager) Stats() ManagerStats {
 		p := a.publishedSnapshot()
 		if p.Eligible {
 			v.EligiblePeers++
+		}
+		if p.PolicyExcluded {
+			v.PolicyExcludedPeers++
+		}
+		if p.Authenticated && p.Watchdog == WatchdogReopen {
+			v.RecoveringPeers++
 		}
 		switch p.State {
 		case Closed:
@@ -122,6 +130,25 @@ func (a *actor) transitions(prev, p PeerSnapshot, err error) {
 	if prev.State != p.State {
 		e.Kind = diam.EventPeerStateChanged
 		a.m.emit(e)
+	}
+	diagnostic := a.predicate != nil && a.predicate.gen == p.Generation && a.predicate.diagnostic
+	policyChanged := p.Authenticated && (diagnostic ||
+		!prev.Authenticated && (p.PolicyExcluded || p.PolicyReason != PolicyReasonNone) ||
+		prev.Authenticated && (prev.PolicyExcluded != p.PolicyExcluded ||
+			prev.PolicyReason != p.PolicyReason ||
+			!slices.Equal(prev.EffectiveApplications, p.EffectiveApplications) ||
+			prev.RemoteRelay != p.RemoteRelay))
+	if policyChanged {
+		change := e
+		change.Kind = diam.EventPeerPolicyChanged
+		if p.PolicyExcluded {
+			change.Outcome, change.Reason = diam.OutcomeRejected, diam.ReasonProtocolRejected
+		}
+		if diagnostic {
+			change.Outcome = diam.OutcomeFailure
+			a.predicate.diagnostic = false
+		}
+		a.m.emit(change)
 	}
 	if prev.Eligible != p.Eligible {
 		e.Kind = diam.EventPeerIneligible

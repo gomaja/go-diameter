@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
@@ -54,9 +55,20 @@ type Discovery struct {
 // acquisition of the same host. Release is idempotent.
 type Lease struct{ a *actor }
 type discoveryState struct {
-	spec    Discovery
-	expires time.Time
-	revoked bool
+	policyRev uint64
+	spec      Discovery
+	expires   time.Time
+	revoked   bool
+	expired   atomic.Bool
+}
+
+func (d *discoveryState) clone() *discoveryState {
+	return &discoveryState{
+		policyRev: d.policyRev,
+		spec:      d.spec,
+		expires:   d.expires,
+		revoked:   d.revoked,
+	}
 }
 type discoveryCommand struct {
 	ctx    context.Context
@@ -81,27 +93,24 @@ func (m *Manager) cloneDiscovery(spec Discovery) (Discovery, error) {
 	if !asciiIdentity(spec.Peer.Host) || !asciiIdentity(spec.Realm) || len(spec.Peer.Host) == 0 || identity(spec.Peer.Host) == identity(m.cfg.Settings.OriginHost) || len(spec.Realm) == 0 || strings.ContainsAny(string(spec.Realm), "* ") || len(spec.ApplicationIDs) == 0 || spec.Validate == nil {
 		return Discovery{}, fmt.Errorf("%w: ASCII host and realm, applications and validator are required", ErrDiscoveryAdmission)
 	}
-	validated, err := m.validatePeerOverrides(spec.Peer)
+	validated, err := m.copyPeerConfig(spec.Peer)
 	if err != nil {
 		return Discovery{}, err
 	}
-	spec.Peer = validated
-	spec.ApplicationIDs = append([]uint32(nil), spec.ApplicationIDs...)
-	spec.RouteOrder = maps.Clone(spec.RouteOrder)
-	spec.Peer.Endpoints = append([]Endpoint(nil), spec.Peer.Endpoints...)
 	spec.tlsSources = make([]*tls.Config, len(spec.Peer.Endpoints))
 	for i, e := range spec.Peer.Endpoints {
 		spec.tlsSources[i] = e.TLSConfig
-		spec.Peer.Endpoints[i], err = cloneEndpoint(e)
-		if err != nil {
-			return Discovery{}, err
-		}
 	}
+	spec.Peer = validated
+	spec.ApplicationIDs = sortedApplications(spec.ApplicationIDs)
+	spec.RouteOrder = maps.Clone(spec.RouteOrder)
 	return spec, nil
 }
 
-// AcquireDiscovered waits for a validated, watchdog-eligible connection. Its
-// acknowledgement is independent of the bounded observational event queue.
+// AcquireDiscovered waits for a validated connection with a healthy watchdog.
+// A policy-excluded connection returns a live lease and shadows default routes
+// for the discovery scope. Use HasRoute to check routing eligibility.
+// Acknowledgement is independent of the bounded observational event queue.
 func (m *Manager) AcquireDiscovered(ctx context.Context, spec Discovery) (*Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -122,10 +131,11 @@ func (m *Manager) AcquireDiscovered(ctx context.Context, spec Discovery) (*Lease
 	}
 	a := &actor{m: m, cfg: spec.Peer, events: make(chan event, m.cfg.Limits.Events), done: make(chan struct{}), state: Closed, ready: &discoveryReady{done: make(chan struct{})}, leaseStop: make(chan struct{})}
 	a.discovery.Store(&discoveryState{spec: spec, expires: spec.ExpiresAt})
-	a.publish(nil)
+	a.snapshotValue.Store(PeerSnapshot{Host: a.cfg.Host, State: Closed, Watchdog: WatchdogInitial, IneligibleReason: IneligibleNotOpen, Dynamic: true, ExpiresAt: spec.ExpiresAt})
 	m.peers[key] = a
 	m.wg.Add(1)
 	m.mu.Unlock()
+	a.notify(nil)
 	go a.run()
 	a.post(event{kind: discoveryStart})
 	lease := &Lease{a: a}
@@ -181,6 +191,8 @@ func (l *Lease) Release(ctx context.Context) error {
 // be revived. Endpoint changes, including a different TLSConfig source pointer,
 // return ErrDiscoveryChanged: release this lease and acquire a replacement.
 // Reuse immutable TLSConfig pointers to retain an unchanged TLS connection.
+// Refresh replaces the routing policy. Each supplied predicate starts a new
+// policy revision because Go closures cannot be compared for equality.
 func (l *Lease) Refresh(ctx context.Context, spec Discovery) error {
 	if l == nil || l.a == nil {
 		return ErrLeaseExpired
@@ -262,16 +274,17 @@ func (a *actor) discoveryRealm(realm string) bool {
 }
 func (a *actor) discoveryAllows(app uint32) bool {
 	d := a.discovery.Load()
-	if d == nil {
+	return d == nil || slices.Contains(d.spec.ApplicationIDs, app)
+}
+
+func (a *actor) discoveryDestination(msg *diam.Message) bool {
+	if a.discovery.Load() == nil {
 		return true
 	}
-	for _, id := range d.spec.ApplicationIDs {
-		if id == app {
-			return true
-		}
-	}
-	return false
+	realm, err := destination(msg, avp.DestinationRealm)
+	return err == nil && a.discoveryMessageIdentities(msg) && a.discoveryRealm(realm)
 }
+
 func (a *actor) signalReady(err error) {
 	if a.ready != nil {
 		a.ready.once.Do(func() { a.ready.err = err; close(a.ready.done) })
@@ -288,9 +301,9 @@ func (a *actor) revokeDiscovery() {
 		m.mu.Unlock()
 		return
 	}
-	next := *d
+	next := d.clone()
 	next.revoked = true
-	a.discovery.Store(&next)
+	a.discovery.Store(next)
 	if m.peers[identity(a.cfg.Host)] == a {
 		delete(m.peers, identity(a.cfg.Host))
 		m.retiredActors = append(m.retiredActors, a)
@@ -305,7 +318,8 @@ func (a *actor) revokeDiscovery() {
 // removeDiscoveryRoutes requires m.mu and leaves other ownership generations
 // and their relative order intact.
 func (m *Manager) removeDiscoveryRoutes(a *actor) {
-	for key, routes := range m.dynamicRoutes {
+	for _, key := range m.dynamicRoutesByActor[a] {
+		routes := m.dynamicRoutes[key]
 		routes = slices.DeleteFunc(routes, func(r dynamicRoute) bool { return r.actor == a })
 		if len(routes) == 0 {
 			delete(m.dynamicRoutes, key)
@@ -313,6 +327,7 @@ func (m *Manager) removeDiscoveryRoutes(a *actor) {
 			m.dynamicRoutes[key] = routes
 		}
 	}
+	delete(m.dynamicRoutesByActor, a)
 }
 
 func (a *actor) armDiscovery() {
@@ -320,18 +335,26 @@ func (a *actor) armDiscovery() {
 		a.leaseTimer.Stop()
 	}
 	d := a.discovery.Load()
-	a.leaseTimer = a.m.cfg.Clock.AfterFunc(d.expires.Sub(a.m.cfg.Now()), func() { a.post(event{kind: discoveryExpire, leaseState: d}) })
+	a.leaseTimer = a.m.cfg.Clock.AfterFunc(d.expires.Sub(a.m.cfg.Now()), func() {
+		d.expired.Store(true)
+		a.post(event{kind: discoveryExpire, leaseState: d})
+	})
 }
 func (a *actor) publishDiscoveryRoutes() {
 	d := a.discovery.Load()
-	if d == nil {
+	if d == nil || !a.leaseLive() {
 		return
 	}
 	a.m.mu.Lock()
 	defer a.m.mu.Unlock()
-	if a.m.peers[identity(a.cfg.Host)] != a || !a.leaseLive() {
-		return
+	if a.m.peers[identity(a.cfg.Host)] == a && a.discovery.Load() == d {
+		a.replaceDiscoveryRoutesLocked(d)
 	}
+}
+
+// Index the entire lease scope, including excluded applications. The entry
+// shadows the default while the actor decides whether it can carry traffic.
+func (a *actor) replaceDiscoveryRoutesLocked(d *discoveryState) {
 	a.m.removeDiscoveryRoutes(a)
 	for _, app := range d.spec.ApplicationIDs {
 		key := routeKey{identity(d.spec.Realm), app}
@@ -349,6 +372,7 @@ func (a *actor) publishDiscoveryRoutes() {
 			return cmp.Compare(identity(a.actor.cfg.Host), identity(b.actor.cfg.Host))
 		})
 		a.m.dynamicRoutes[key] = routes
+		a.m.dynamicRoutesByActor[a] = append(a.m.dynamicRoutesByActor[a], key)
 	}
 }
 func (a *actor) validateDiscovery(spec Discovery, c diam.Conn, security diam.SecurityState, meta *smpeer.Metadata) (time.Time, error) {
@@ -422,10 +446,10 @@ func (a *actor) admitSession(s *session, meta *smpeer.Metadata) (err error) {
 	if d.expires.Before(expires) {
 		expires = d.expires
 	}
-	next := *d
+	next := d.clone()
 	next.expires = expires
 	a.m.mu.Lock()
-	swapped := a.discovery.CompareAndSwap(d, &next)
+	swapped := !d.expired.Load() && a.discovery.CompareAndSwap(d, next)
 	a.m.mu.Unlock()
 	if !swapped {
 		return ErrLeaseExpired
@@ -488,16 +512,85 @@ func (a *actor) refreshDiscovery(ctx context.Context, spec Discovery) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	next := &discoveryState{spec: spec, expires: expires}
-	a.m.mu.Lock()
-	if !a.leaseLive() || !a.discovery.CompareAndSwap(d, next) {
-		a.m.mu.Unlock()
+	next := &discoveryState{spec: spec, expires: expires, policyRev: d.policyRev}
+	if !sameRoutingPolicy(spec, d.spec) {
+		next.policyRev++
+	}
+	// Run user policy while the previous revision is still authoritative.
+	// Publish the replacement with its route keys and fence both writer
+	// selections under pendingMu. An admitted write retains answer ownership.
+	prev := a.snapshotValue.Load().(PeerSnapshot)
+	p := PeerSnapshot{Host: a.cfg.Host, State: a.state, Generation: s.gen, Watchdog: prev.Watchdog,
+		LastAuthenticatedAt: a.lastAuthenticatedAt, LastFailureReason: prev.LastFailureReason}
+	oldPredicate := a.predicate
+	rs := a.prepareRouting(&p, next)
+	now := a.m.clockNow()
+	if err := ctx.Err(); err != nil {
+		a.predicate = oldPredicate
+		return err
+	}
+	m := a.m
+	m.mu.Lock()
+	if m.closing || !p.Authenticated || !now.Before(d.expires) || !now.Before(expires) || a.discovery.Load() != d || d.expired.Load() {
+		m.mu.Unlock()
+		a.predicate = oldPredicate
 		return ErrLeaseExpired
 	}
-	a.m.mu.Unlock()
+	m.pendingMu.Lock()
+	if d.expired.Load() || (m.useSystemClock && (!time.Now().Before(d.expires) || !time.Now().Before(expires))) {
+		m.pendingMu.Unlock()
+		m.mu.Unlock()
+		a.predicate = oldPredicate
+		return ErrLeaseExpired
+	}
+	if a.leaseTimer != nil && !a.leaseTimer.Stop() {
+		m.pendingMu.Unlock()
+		m.mu.Unlock()
+		a.predicate = oldPredicate
+		return ErrLeaseExpired
+	}
+	a.discovery.Store(next)
+	a.routing.Store(rs)
+	a.snapshotValue.Store(p)
+	var retry []*pendingRequest
+	if next.policyRev != d.policyRev {
+		retry = m.withdrawUnsentLocked(a, rs)
+	}
+	m.pendingMu.Unlock()
+	a.replaceDiscoveryRoutesLocked(next)
+	m.mu.Unlock()
+	m.scheduleRetries(retry)
 	a.armDiscovery()
-	a.publish(nil)
+	a.transitions(prev, p, nil)
+	a.notify(nil)
 	return nil
+}
+
+// withdrawUnsentLocked cancels only application requests still waiting for
+// publication. Keep the original correlation for transmitted requests
+// (RFC 6733 §§5.5.4, 6.2).
+func (m *Manager) withdrawUnsentLocked(a *actor, rs *actorRoutingState) []*pendingRequest {
+	s := rs.session
+	var retry []*pendingRequest
+	for _, p := range m.pending[s] {
+		if rs.allows(p.msg.Header.ApplicationID) && a.discoveryDestination(p.msg) {
+			continue
+		}
+		attempt := p.entries[s]
+		if !attempt.write.CancelIfUnsent() && attempt.writing && !attempt.unsent {
+			continue
+		}
+		m.releasePendingLocked(s, p, attempt)
+		delete(p.entries, s)
+		if !p.done && p.current == s {
+			p.current = nil
+			if !p.failovering {
+				p.failovering = true
+				retry = append(retry, p)
+			}
+		}
+	}
+	return retry
 }
 
 // HasRoute reports whether a hostless request currently has an eligible peer.
@@ -514,7 +607,7 @@ func (m *Manager) HasRoute(realm datatype.DiameterIdentity, app uint32) bool {
 	if m.closing || m.draining.Load() {
 		return false
 	}
-	_, _, err := m.selectRouteLocked(now, norm, app, nil, nil, plainTransport)
+	_, _, _, err := m.selectRouteLocked(now, norm, app, nil, nil, plainTransport, false)
 	return err == nil
 }
 
@@ -529,6 +622,13 @@ func samePeerWatchdog(a, b *PeerWatchdogConfig) bool {
 		return false
 	}
 	return a.Interval == b.Interval && a.Stream == b.Stream
+}
+
+func sameRoutingPolicy(a, b Discovery) bool {
+	return a.Peer.Admission == nil && b.Peer.Admission == nil &&
+		slices.Equal(a.Peer.AllowedRealms, b.Peer.AllowedRealms) &&
+		slices.Equal(a.Peer.AllowedApplications, b.Peer.AllowedApplications) &&
+		slices.Equal(a.ApplicationIDs, b.ApplicationIDs) && compareIdentity(a.Realm, b.Realm) == 0
 }
 
 func sameDiscoveryPeer(a, b Discovery, customDial bool) bool {

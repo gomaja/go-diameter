@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
-	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/internal/base"
 	"github.com/gomaja/go-diameter/diam/internal/protocol"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
@@ -161,6 +160,10 @@ func releaseHeldInputs(held []heldInput) {
 }
 
 type session struct {
+	advertisedApplications []uint32
+	negotiatedApplications []uint32
+	remoteRelay            bool
+
 	exchange              protocol.ExchangeObservation
 	security              diam.SecurityState
 	abortScheduled        sync.Once
@@ -654,6 +657,10 @@ func (s *session) writeOne(w writeRequest) bool {
 		return false
 	}
 	if !s.leaseAllowsWrite(w) {
+		if w.pending != nil {
+			s.m.failoverUnsentAttempt(s, w.pending, ErrFailover)
+			return false
+		}
 		if w.required {
 			s.m.reportLocal(s, w.msg, "peer: write failed; closing connection", ErrLeaseExpired)
 		}
@@ -683,6 +690,11 @@ func (s *session) writeOne(w writeRequest) bool {
 		attempt, ok := w.pending.entries[s]
 		if !ok || attempt.actor != nil && attempt.actor.removal.Load() != nil {
 			s.m.pendingMu.Unlock()
+			return false
+		}
+		if attempt.actor != nil && (s.m.routeSession(attempt.actor, w.msg.Header.ApplicationID) != s || !attempt.actor.discoveryDestination(w.msg)) {
+			s.m.pendingMu.Unlock()
+			s.m.failoverUnsentAttempt(s, w.pending, ErrFailover)
 			return false
 		}
 		attempt.writing = true
@@ -878,11 +890,10 @@ func (s *session) leaseAllowsWrite(w writeRequest) bool {
 		return true
 	}
 	if a.leaseLive() {
-		if msg == nil || msg.Header == nil || msg.Header.ApplicationID == 0 || msg.Header.CommandFlags&diam.RequestFlag == 0 || a.discovery.Load() == nil {
+		if msg == nil || msg.Header == nil || msg.Header.ApplicationID == 0 || msg.Header.CommandFlags&diam.RequestFlag == 0 {
 			return true
 		}
-		realm, err := destination(msg, avp.DestinationRealm)
-		return err == nil && a.discoveryMessageIdentities(msg) && a.discoveryRealm(realm) && a.discoveryAllows(msg.Header.ApplicationID)
+		return s.m.routeSession(a, msg.Header.ApplicationID) == s && a.discoveryDestination(msg)
 	}
 	if msg == nil || msg.Header == nil || msg.Header.ApplicationID != 0 {
 		return false
