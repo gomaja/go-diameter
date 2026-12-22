@@ -264,7 +264,11 @@ type PeerSnapshot struct {
 	WriteQueueDepth   int
 	IngressQueueDepth int
 
-	LastAuthenticatedAt time.Time
+	// Authenticated records a completed capabilities exchange on the live
+	// generation. During watchdog recovery the peer is still ineligible.
+	Authenticated       bool
+	AuthenticatedAt     time.Time // Zero when the current generation is not authenticated.
+	LastAuthenticatedAt time.Time // Most recent commit, including previous generations.
 	NextReconnectAt     time.Time
 	ReconnectAttempts   uint64
 	LastFailureReason   diam.Reason

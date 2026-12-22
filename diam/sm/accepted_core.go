@@ -331,7 +331,21 @@ func (s *acceptedHandshake) prepare(in protocol.Input) acceptedBatch {
 			return s.batchLocked(in, s.core.Handle(abort))
 		}
 	}
-	batch := s.batchLocked(in, s.core.Handle(in))
+	releasing := in.Kind == protocol.ReleaseAdmission && s.core.CanReleaseAdmission(in.Token)
+	if releasing {
+		// Commit before advancing the core to ready, publishing handshake
+		// success, or replaying held input so Abort still emits the terminal
+		// handshake failure notification.
+		if err := diam.CommitCapabilities(s.conn); err != nil {
+			if s.client != nil {
+				s.finishHandshake(err)
+			}
+			abort := protocol.Input{Kind: protocol.Abort, Connection: s.id, At: in.At, Err: err}
+			return s.batchLocked(abort, s.core.Handle(abort))
+		}
+	}
+	effects := s.core.Handle(in)
+	batch := s.batchLocked(in, effects)
 	if permit != nil {
 		if len(s.held) > before {
 			s.heldPermits = append(s.heldPermits, permit)
@@ -339,10 +353,9 @@ func (s *acceptedHandshake) prepare(in protocol.Input) acceptedBatch {
 			permit.Release()
 		}
 	}
-	if in.Kind == protocol.ReleaseAdmission && s.core.Ready() {
+	if releasing && s.core.Ready() {
 		held := s.held
 		s.clearHeld()
-		diam.MarkAuthenticated(s.conn)
 		requests := pendingRequests(s.conn)
 		for _, saved := range held {
 			if saved.Kind == protocol.Receive && saved.Message != nil {

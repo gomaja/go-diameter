@@ -742,6 +742,7 @@ func TestWriteErrorRetiresConnectionAndFailsOver(t *testing.T) {
 	m, actors, sessions := outboundTestManager(t)
 	bad := m.newSession(&failingWriteConn{newFakeConn()}, actors[0], 8, false)
 	actors[0].active, actors[0].i = bad, bad
+	fixtureAuthenticated(actors[0])
 	actors[0].publish(nil)
 	if err := m.SetRoutes([]Route{{Realm: "example.net", ApplicationID: 4, PeerHosts: []datatype.DiameterIdentity{"a.example.net", "b.example.net"}}}); err != nil {
 		t.Fatal(err)
@@ -766,10 +767,12 @@ func TestFailoverWriteErrorContinuesToThirdPeer(t *testing.T) {
 	m, actors, sessions := outboundTestManager(t)
 	bad := m.newSession(&failingWriteConn{newFakeConn()}, actors[1], 8, false)
 	actors[1].active, actors[1].i = bad, bad
+	fixtureAuthenticated(actors[1])
 	actors[1].publish(nil)
 	cActor := &actor{m: m, cfg: PeerConfig{Host: "c.example.net"}, done: make(chan struct{}), events: make(chan event, 8), state: IOpen, snapshotValue: fixtureHealth(WatchdogOkay), meta: &smpeer.Metadata{OriginHost: "c.example.net", OriginRealm: "example.net", Applications: []uint32{4}}}
 	cSession := &session{m: m, c: newFakeConn(), actor: cActor, gen: 9, writes: make(chan writeRequest, 8), closed: make(chan struct{})}
 	cActor.active, cActor.i = cSession, cSession
+	fixtureAuthenticated(cActor)
 	cActor.publish(nil)
 	close(cActor.done)
 	m.peers["c.example.net"] = cActor

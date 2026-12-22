@@ -3,6 +3,7 @@ package diam
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -108,12 +109,39 @@ func (r *Runtime) ResourceController() *resource.Controller {
 func (r *Runtime) AbortPool() *resource.Pool { return r.abort }
 func (w *response) Runtime() *Runtime        { return w.conn.server.runtime }
 
-// MarkAuthenticated completes capabilities admission for a stateful handler.
-func MarkAuthenticated(c Conn) {
-	if w, ok := ConnAs[*response](c); ok {
-		w.conn.owner.admission.authenticate(w.conn)
+// ErrCapabilitiesExpired means the runtime deadline won the admission decision.
+var ErrCapabilitiesExpired = errors.New("diam: capabilities exchange expired")
+
+// CommitCapabilities completes the capabilities exchange for this generation.
+// Repeated commits on a live generation and untracked connections are no-ops.
+func CommitCapabilities(c Conn) error {
+	w, ok := ConnAs[*response](c)
+	if !ok || w.conn.owner.admission == nil {
+		return nil
 	}
+	g := w.conn
+	p := g.owner
+	// Same lock order as renewal. Retirement and close cannot cross the
+	// generation check while we decide admission.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a := p.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case a.current != g || p.current != g || g.retirement.Load() != 0:
+		return ErrConnectionRetired
+	case a.phase == admissionExpired:
+		return ErrCapabilitiesExpired
+	case p.closed || g.closed.Load() || g.writeFenced.Load() || a.phase == admissionReleased:
+		return net.ErrClosed
+	}
+	a.finishLocked(admissionAdmitted)
+	return nil
 }
+
+// MarkAuthenticated completes admission without reporting an expired generation.
+func MarkAuthenticated(c Conn) { _ = CommitCapabilities(c) }
 
 func (s *Server) initRuntime() error {
 	if s.Runtime == nil && s.Limits == (ServerLimits{}) {
@@ -148,43 +176,51 @@ func (s *Server) handlerLimits() (int, int) {
 	return n, q
 }
 
+type admissionPhase uint8
+
+const (
+	admissionPending admissionPhase = iota
+	admissionAdmitted
+	admissionExpired
+	admissionReleased
+)
+
 type admission struct {
 	stats              *serverCounters
 	r                  *Runtime
 	connection, unauth *resource.Permit
 	mu                 sync.Mutex
 	timer              *time.Timer
-	admitted           bool
+	phase              admissionPhase
 	current            *conn
 	handshakeDeadline  time.Time
 }
 
-func (a *admission) authenticate(c *conn) {
-	if a == nil {
+// finishLocked leaves pending exactly once. Preserve the winning decision
+// through transport teardown so a late commit can still report expiration.
+func (a *admission) finishLocked(phase admissionPhase) {
+	if a.phase != admissionPending {
 		return
 	}
-	a.mu.Lock()
-	if c != nil && a.current != c {
-		a.mu.Unlock()
-		return
-	}
-	if !a.admitted && a.stats != nil {
-		a.stats.awaiting.Add(-1)
-	}
-	a.admitted = true
+	a.phase = phase
 	if a.timer != nil {
 		a.timer.Stop()
+		a.timer = nil
 	}
+	a.stats.awaiting.Add(-1)
 	a.unauth.Release()
-	a.mu.Unlock()
 }
+
 func (a *admission) release() {
 	if a == nil {
 		return
 	}
-	a.authenticate(nil)
+	a.mu.Lock()
+	a.finishLocked(admissionReleased)
+	a.mu.Unlock()
 	a.connection.Release()
 }
+
 func (p *physicalConn) releaseAdmission() {
 	if a := p.admission; a != nil {
 		a.r.mu.Lock()
@@ -193,22 +229,28 @@ func (p *physicalConn) releaseAdmission() {
 		a.release()
 	}
 }
+
 func (c *conn) startCapabilities() {
-	p := c.owner
-	if a := p.admission; a != nil {
+	if a := c.owner.admission; a != nil {
 		a.mu.Lock()
-		if !a.admitted {
-			a.timer = time.AfterFunc(a.r.timeouts.Capabilities, func() {
-				a.mu.Lock()
-				expired := !a.admitted
-				a.mu.Unlock()
-				if expired {
-					a.r.abort.Submit(func() { _ = c.abort() })
-				}
-			})
+		if a.current == c && a.phase == admissionPending && a.timer == nil {
+			a.timer = time.AfterFunc(a.r.timeouts.Capabilities, c.expireCapabilities)
 		}
 		a.mu.Unlock()
 	}
+}
+
+func (c *conn) expireCapabilities() {
+	a := c.owner.admission
+	a.mu.Lock()
+	if a.current != c || a.phase != admissionPending {
+		a.mu.Unlock()
+		return
+	}
+	a.finishLocked(admissionExpired)
+	a.mu.Unlock()
+	// The worker may run after renewal. Only abort this generation.
+	a.r.abort.Submit(func() { _ = c.abort() })
 }
 
 func (s *Server) reserve(ctx context.Context) (*admission, error) {

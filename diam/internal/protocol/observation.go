@@ -34,3 +34,15 @@ func (x *ExchangeObservation) Result(n Notification) (diam.EventKind, diam.Reaso
 	}
 	return diam.EventCapabilitiesFailed, reason
 }
+
+// Fail finishes an exchange observation with an explicit failure reason when
+// no terminal capability result has been emitted yet.
+func (x *ExchangeObservation) Fail(reason diam.Reason) (diam.EventKind, diam.Reason) {
+	if !x.finished.CompareAndSwap(false, true) {
+		return diam.EventUnknown, diam.ReasonNone
+	}
+	if reason == diam.ReasonNone {
+		reason = diam.ReasonInternalError
+	}
+	return diam.EventCapabilitiesFailed, reason
+}

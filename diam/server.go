@@ -577,7 +577,9 @@ func (c *conn) serveContext(ctx context.Context) {
 		}
 		if p.admission != nil && m.Header.ApplicationID == 0 && m.Header.CommandCode == CapabilitiesExchange {
 			if controls, _ := protocolDispatch(c.dispatchHandler()); !controls {
-				p.admission.authenticate(c)
+				if err := CommitCapabilities(c.writer); err != nil {
+					break
+				}
 			}
 		}
 		c.dispatch(m)

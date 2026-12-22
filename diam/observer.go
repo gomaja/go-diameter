@@ -374,7 +374,7 @@ func ClassifyReason(err error) Reason {
 		return ReasonNone
 	case errors.Is(err, context.Canceled):
 		return ReasonCanceled
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrCapabilitiesExpired):
 		return ReasonTimeout
 	case errors.Is(err, ErrQueueFull):
 		return ReasonQueueFull
