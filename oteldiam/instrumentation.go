@@ -7,6 +7,7 @@ import (
 	"maps"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/gomaja/go-diameter/diam"
 	"github.com/gomaja/go-diameter/diam/peer"
@@ -17,14 +18,18 @@ import (
 )
 
 // Instrumentation shares one telemetry scope across a runtime and its owners.
-// Install Observer once on each event path. A runtime also receives the
+// Observers from the same scope share an identity. A runtime receives the
 // transport events of its servers. Register the sources for lossless totals
 // and live gauges, then call Close before shutting down the meter provider.
 type Instrumentation struct {
-	tracer       *Tracer
-	metrics      *lifecycleMetrics
-	mu           sync.Mutex
-	sources      map[any]*diam.Runtime
+	tracer            *Tracer
+	metrics           *lifecycleMetrics
+	mu                sync.Mutex
+	sources           map[any]*diam.Runtime
+	baseline          map[bucket]sample
+	detached          map[any]detachedSource
+	detachedTransport bool
+
 	registration metric.Registration
 	closeOnce    sync.Once
 	closeErr     error
@@ -34,7 +39,12 @@ type Instrumentation struct {
 // collection callback. Without WithMeterProvider it only traces and logs.
 func NewInstrumentation(opts ...Option) (*Instrumentation, error) {
 	t, mp, err := newTracer(nil, opts...)
-	i := &Instrumentation{tracer: t, sources: make(map[any]*diam.Runtime)}
+	i := &Instrumentation{
+		tracer:   t,
+		sources:  make(map[any]*diam.Runtime),
+		baseline: make(map[bucket]sample),
+		detached: make(map[any]detachedSource),
+	}
 	if mp == nil {
 		return i, err
 	}
@@ -77,45 +87,90 @@ func (i *Instrumentation) ProtocolErrorObserver(next func(diam.ProtocolErrorEven
 
 // RegisterServer adds s to this scope's statistics collection. Callers must
 // attach s.Runtime (for example via peer.Manager.BindServer) before registering.
-func (i *Instrumentation) RegisterServer(s *diam.Server) error {
+// The returned function stops gauge collection and retains final counters.
+// It is safe to call concurrently and more than once.
+func (i *Instrumentation) RegisterServer(s *diam.Server) (func(), error) {
 	if s == nil {
-		return errors.New("oteldiam: nil server")
+		return nil, errors.New("oteldiam: nil server")
 	}
-	return i.register(s, s.Runtime)
+	return registerSource(i, s, s.Runtime)
 }
 
 // RegisterRuntime adds r to this scope's statistics collection.
-func (i *Instrumentation) RegisterRuntime(r *diam.Runtime) error {
+// The returned function detaches it as described by RegisterServer.
+func (i *Instrumentation) RegisterRuntime(r *diam.Runtime) (func(), error) {
 	if r == nil || r.ResourceController() == nil {
-		return errors.New("oteldiam: nil or uninitialized runtime")
+		return nil, errors.New("oteldiam: nil or uninitialized runtime")
 	}
 	select {
 	case <-r.ResourceController().Done():
-		return diam.ErrRuntimeClosed
+		return nil, diam.ErrRuntimeClosed
 	default:
 	}
-	return i.register(r, nil)
+	return registerSource(i, r, nil)
 }
 
 // RegisterManager adds m to this scope's statistics collection.
-func (i *Instrumentation) RegisterManager(m *peer.Manager) error {
+// The returned function detaches it as described by RegisterServer.
+func (i *Instrumentation) RegisterManager(m *peer.Manager) (func(), error) {
 	if m == nil {
-		return errors.New("oteldiam: nil manager")
+		return nil, errors.New("oteldiam: nil manager")
 	}
-	return i.register(m, nil)
+	return registerSource(i, m, nil)
 }
 
-func (i *Instrumentation) register(source any, rt *diam.Runtime) error {
+// Weak keys allow a returning owner to resume its counters without keeping
+// the detached server, runtime or manager alive.
+type detachedSource struct {
+	alive  func() bool
+	totals map[bucket]sample
+}
+
+func registerSource[T any](i *Instrumentation, source *T, rt *diam.Runtime) (func(), error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.sources == nil {
-		return errors.New("oteldiam: instrumentation closed")
+		return nil, errors.New("oteldiam: instrumentation closed")
 	}
 	if _, ok := i.sources[source]; ok {
-		return fmt.Errorf("oteldiam: %T already registered", source)
+		return nil, fmt.Errorf("oteldiam: %T already registered", source)
+	}
+	id := weak.Make(source)
+	if prev, ok := i.detached[id]; ok {
+		for b, v := range prev.totals {
+			base := i.baseline[b]
+			base.value -= v.value
+			i.baseline[b] = base
+		}
+		delete(i.detached, id)
 	}
 	i.sources[source] = rt
-	return nil
+	return sync.OnceFunc(func() {
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		if i.sources == nil {
+			return
+		}
+		if i.metrics != nil {
+			s := newSnapshot()
+			s.source(source, false)
+			if s.hasActive {
+				i.detachedTransport = true
+				// Activity notifications have no source identifier. Discard the
+				// breakdown until the remaining owners reach zero.
+				i.metrics.mu.Lock()
+				clear(i.metrics.live)
+				i.metrics.tainted = true
+				i.metrics.mu.Unlock()
+			}
+			for b, v := range s.totals {
+				v.value += i.baseline[b].value
+				i.baseline[b] = v
+			}
+			i.detached[id] = detachedSource{alive: func() bool { return id.Value() != nil }, totals: s.totals}
+		}
+		delete(i.sources, source)
+	}), nil
 }
 
 // Close releases every source and unregisters the collection callback.
@@ -124,6 +179,8 @@ func (i *Instrumentation) Close() error {
 	i.closeOnce.Do(func() {
 		i.mu.Lock()
 		i.sources = nil
+		i.baseline = nil
+		i.detached = nil
 		i.mu.Unlock()
 		// Unregister may wait for a collection in progress.
 		if i.registration != nil {
@@ -134,7 +191,12 @@ func (i *Instrumentation) Close() error {
 }
 
 // Observer returns a concurrency-safe adapter for Diameter event dispatchers.
-func (i *Instrumentation) Observer() diam.Observer { return diam.ObserverFunc(i.observe) }
+func (i *Instrumentation) Observer() diam.Observer { return observer{i} }
+
+type observer struct{ i *Instrumentation }
+
+func (o observer) Observe(e diam.Event)  { o.i.observe(e) }
+func (o observer) ObserverIdentity() any { return o.i }
 
 func (i *Instrumentation) observe(e diam.Event) {
 	ctx := context.Background()

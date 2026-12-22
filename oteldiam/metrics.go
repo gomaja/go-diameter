@@ -31,6 +31,7 @@ const (
 	AssociationAbortsMetric      = "diameter.sctp.association.aborts"
 	StreamsNegotiatedMetric      = "diameter.sctp.streams.negotiated"
 	DTLSAuthFailuresMetric       = "diameter.dtls.auth.failures"
+	DTLSRecordLimitReachedMetric = "diameter.dtls.record.limit.reached"
 	DTLSRecordsBufferedMetric    = "diameter.dtls.records.buffered"
 	DTLSBufferedBytesMetric      = "diameter.dtls.buffered.bytes"
 	HandlersActiveMetric         = "diameter.runtime.handlers.active"
@@ -41,6 +42,11 @@ const (
 	PeerCountMetric              = "diameter.peer.count"
 	PeerSessionsMetric           = "diameter.peer.sessions.active"
 	PeerPendingRequestsMetric    = "diameter.peer.pending.requests"
+	PeerPolicyExcludedMetric     = "diameter.peer.policy.excluded"
+	PeerRecoveringMetric         = "diameter.peer.recovering"
+	PeerPendingAttemptsMetric    = "diameter.peer.pending.attempts"
+	PeerRetryRejectionsMetric    = "diameter.peer.retry.rejections"
+	PeerCallbackDropsMetric      = "diameter.peer.callback.drops"
 	PeerReconnectsMetric         = "diameter.peer.reconnects"
 	PeerFailoversMetric          = "diameter.peer.failovers"
 	WatchdogTransitionsMetric    = "diameter.peer.watchdog.transitions"
@@ -54,17 +60,16 @@ const (
 )
 
 type lifecycleMetrics struct {
-	dial, handshake      metric.Float64Histogram
-	messageSize, streams metric.Int64Histogram
-	counters             map[string]metric.Int64Counter
-	observable           map[string]metric.Int64Observable
+	dial, handshake        metric.Float64Histogram
+	messageSize, streams   metric.Int64Histogram
+	dtlsRecords, dtlsBytes metric.Int64Histogram
+	counters               map[string]metric.Int64Counter
+	observable             map[string]metric.Int64Observable
 
-	mu                     sync.Mutex
-	totals, live           samples
-	counts                 map[bucket]progress
-	dropCredits            int64
-	dtlsRecords, dtlsBytes int64
-	hasDTLS, tainted       bool
+	mu           sync.Mutex
+	totals, live samples
+	counts       map[bucket]progress
+	tainted      bool
 }
 
 func newLifecycleMetrics(meter metric.Meter) (*lifecycleMetrics, []metric.Observable, error) {
@@ -90,10 +95,14 @@ func newLifecycleMetrics(meter metric.Meter) (*lifecycleMetrics, []metric.Observ
 	check(MessageSizeMetric, err)
 	m.streams, err = meter.Int64Histogram(StreamsNegotiatedMetric, metric.WithUnit("{stream}"))
 	check(StreamsNegotiatedMetric, err)
+	m.dtlsRecords, err = meter.Int64Histogram(DTLSRecordsBufferedMetric, metric.WithUnit("{record}"))
+	check(DTLSRecordsBufferedMetric, err)
+	m.dtlsBytes, err = meter.Int64Histogram(DTLSBufferedBytesMetric, metric.WithUnit("By"))
+	check(DTLSBufferedBytesMetric, err)
 	for _, name := range []string{
 		ConnectionsClosedMetric, SecurityNegotiatedMetric, AuthenticationFailuresMetric,
 		GenerationsRetiredMetric, AssociationAbortsMetric, DTLSAuthFailuresMetric,
-		WatchdogTransitionsMetric, LifecycleEventsMetric,
+		WatchdogTransitionsMetric, LifecycleEventsMetric, DTLSRecordLimitReachedMetric,
 	} {
 		m.counters[name], err = meter.Int64Counter(name, metric.WithUnit("1"))
 		check(name, err)
@@ -102,16 +111,16 @@ func newLifecycleMetrics(meter metric.Meter) (*lifecycleMetrics, []metric.Observ
 		ConnectionsOpenedMetric, ConnectionsRejectedMetric, HandshakesMetric,
 		MessagesRejectedMetric, AssociationRestartsMetric, LimitRejectionsMetric,
 		PeerReconnectsMetric, PeerFailoversMetric, DuplicateOperationsMetric,
-		ObserverDroppedMetric, ObserverFailuresMetric,
+		ObserverDroppedMetric, ObserverFailuresMetric, PeerRetryRejectionsMetric, PeerCallbackDropsMetric,
 	} {
 		m.observable[name], err = meter.Int64ObservableCounter(name, metric.WithUnit("1"))
 		check(name, err)
 		instruments = append(instruments, m.observable[name])
 	}
 	for _, name := range []string{
-		ConnectionsActiveMetric, HandshakesActiveMetric, DTLSRecordsBufferedMetric,
-		DTLSBufferedBytesMetric, HandlersActiveMetric, QueueDepthMetric, QueueBytesMetric,
+		ConnectionsActiveMetric, HandshakesActiveMetric, HandlersActiveMetric, QueueDepthMetric, QueueBytesMetric,
 		BufferedBytesMetric, PeerCountMetric, PeerSessionsMetric, PeerPendingRequestsMetric,
+		PeerPolicyExcludedMetric, PeerRecoveringMetric, PeerPendingAttemptsMetric,
 		DuplicateEntriesMetric, DuplicateBytesMetric, DuplicateWaitersMetric,
 	} {
 		unit := "1"
@@ -196,9 +205,11 @@ func (m *lifecycleMetrics) observe(ctx context.Context, e diam.Event) {
 			m.streams.Record(ctx, e.Current, metric.WithAttributeSet(attribute.NewSet(direction, security)))
 		}
 	case diam.EventRecordLimitReached:
-		m.mu.Lock()
-		m.dtlsRecords, m.dtlsBytes, m.hasDTLS = max(e.Current, 0), max(e.Bytes, 0), true
-		m.mu.Unlock()
+		phase := PhaseKey.String("record")
+		add(DTLSRecordLimitReachedMetric, phase)
+		opts := metric.WithAttributes(phase)
+		m.dtlsRecords.Record(ctx, max(e.Current, 0), opts)
+		m.dtlsBytes.Record(ctx, max(e.Bytes, 0), opts)
 	case diam.EventMessageRejected, diam.EventInvalidFrame, diam.EventInvalidPPID, diam.EventInvalidStream:
 		if e.Bytes > 0 {
 			m.messageSize.Record(ctx, e.Bytes, metric.WithAttributeSet(messageLabels(e.Transport, e.Direction)))
@@ -216,19 +227,20 @@ func (m *lifecycleMetrics) observe(ctx context.Context, e diam.Event) {
 		m.event(PeerFailoversMetric, "", 1, outcome, reason)
 	case diam.EventWatchdogRequestSent, diam.EventWatchdogAnswerReceived, diam.EventWatchdogSuspect, diam.EventWatchdogRecovered, diam.EventWatchdogTimedOut:
 		add(WatchdogTransitionsMetric, StateKey.String(strings.TrimPrefix(e.Kind.String(), "watchdog_")))
-	case diam.EventDuplicateHit, diam.EventDuplicateMiss, diam.EventDuplicateWaiterRejected, diam.EventDuplicateEvicted, diam.EventDuplicateReplayFailed:
+	case diam.EventDuplicateHit, diam.EventDuplicateMiss, diam.EventDuplicateWaiterRejected, diam.EventDuplicateAdmissionRejected, diam.EventDuplicateReplayFailed:
 		op := strings.TrimPrefix(e.Kind.String(), "duplicate_")
 		m.event(DuplicateOperationsMetric, op, 1, OutcomeKey.String(op))
 	case diam.EventObserverDropped:
 		n := max(e.Current, 1)
 		m.mu.Lock()
 		m.tainted = true
-		m.dropCredits += n
 		m.mu.Unlock()
 		m.event(ObserverDroppedMetric, e.Layer.String(), n, LayerKey.String(e.Layer.String()))
 	case diam.EventObserverFailed:
 		m.event(ObserverFailuresMetric, e.Layer.String(), max(e.Current, 1), LayerKey.String(e.Layer.String()))
 	default:
+		// EventDuplicateEvicted cannot distinguish expiration from answer
+		// eviction. Only the manager snapshot counts those operations.
 		// Start, eligibility, retirement and shutdown notifications have no
 		// dedicated completion measurement. Never retain a span until shutdown.
 		add(LifecycleEventsMetric, LayerKey.String(e.Layer.String()), attribute.String("diameter.event", e.Kind.String()), outcome)

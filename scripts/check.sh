@@ -175,8 +175,10 @@ check_module_modes() (
 	export GOWORK=off
 	local m=$1 temp=$2 dep=github.com/gomaja/go-diameter status=0
 	local mod="$temp/$m.mod"
-	echo "== $m (workspace)"
-	go build -mod=readonly ./... && go test -mod=readonly ./... || status=1
+	# Keep the standalone modules gate race-enabled even when check_race
+	# (which runs all three modules in Linux containers) is not selected.
+	echo "== $m (workspace, -race)"
+	go build -mod=readonly ./... && go test -mod=readonly -race -count=1 ./... || status=1
 
 	echo "== $m (declared pin)"
 	cp go.mod "$mod" && cp go.sum "$temp/$m.sum" || return 1
