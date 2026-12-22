@@ -19,6 +19,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/internal/resource"
+	"github.com/gomaja/go-diameter/diam/internal/transport"
 )
 
 // MessageBufferLength is the default buffer length for Diameter messages.
@@ -390,14 +391,15 @@ func readFrame(reader io.Reader, dictionary *dict.Parser, snapshot *dict.Snapsho
 		if err = reserve(size); err != nil {
 			return m, err
 		}
-		storage = newFrameBuffer(size)
-		raw = storage.Bytes()[:size]
-		copy(raw, header[:])
-		if size > HeaderLength {
-			if n, e := io.ReadFull(reader, raw[HeaderLength:]); e != nil {
+		bodyLen := size - HeaderLength
+		if bodyLen > 0 {
+			storage = newFrameBuffer(bodyLen)
+			raw = storage.Bytes()[:bodyLen]
+			if n, e := io.ReadFull(reader, raw); e != nil {
 				return m, fmt.Errorf("read body error: %w, %d bytes read", e, n)
 			}
 		}
+		return m, m.decodeFrameBody(raw, limits)
 	}
 	m, err := decodeFrame(raw, dictionary, snapshot, limits)
 	if m != nil {
@@ -425,11 +427,15 @@ func decodeFrame(raw []byte, dictionary *dict.Parser, snapshot *dict.Snapshot, l
 	if limits.MaxMessageBytes > 0 && len(raw) > limits.MaxMessageBytes {
 		return m, ErrDecodeLimit
 	}
-	cmd, _ := snapshot.FindCommand(m.Header.ApplicationID, m.Header.CommandCode)
-	if err := m.decodeBody(raw[HeaderLength:], cmd, snapshot, limits); err != nil {
-		return m, err
+	return m, m.decodeFrameBody(raw[HeaderLength:], limits)
+}
+
+func (m *Message) decodeFrameBody(body []byte, limits DecodeLimits) error {
+	cmd, _ := m.snapshot.Command(m.Header.ApplicationID, m.Header.CommandCode)
+	if err := m.decodeBody(body, cmd, m.snapshot, limits); err != nil {
+		return err
 	}
-	return m, m.strictDecodeError()
+	return m.strictDecodeError()
 }
 
 func (m *Message) strictDecodeError() error {
@@ -524,7 +530,7 @@ func (m *Message) decodeAVPs(b []byte, dictionary *dict.Snapshot, limits DecodeL
 			}
 			decodeErrs = decodeErrs.add(err)
 		}
-		advance := a.Len()
+		advance := paddedAVPLength(a.Length)
 		// RFC 6733 section 4.1 requires the next AVP to begin on a 32-bit
 		// boundary. Validate the padded wire length before advancing.
 		if advance <= 0 || advance > len(b)-n {
@@ -584,9 +590,18 @@ func NewMessage(cmd uint32, flags uint8, appid, hopbyhop, endtoend uint32, dicti
 //
 // Use NewMessage to choose every flag.
 func NewRequest(cmd uint32, appid uint32, dictionary *dict.Parser) *Message {
+	return NewRequestWithSnapshot(cmd, appid, dictionary, nil)
+}
+
+// NewRequestWithSnapshot is NewRequest using a pinned dictionary revision.
+// A nil snapshot selects the current revision of dictionary.
+func NewRequestWithSnapshot(cmd, appid uint32, dictionary *dict.Parser, snapshot *dict.Snapshot) *Message {
 	m := NewMessage(cmd, RequestFlag, appid, 0, 0, dictionary)
-	m.snapshot = m.Dictionary().Snapshot()
-	if command, err := m.snapshot.FindCommand(appid, cmd); err == nil {
+	if snapshot == nil {
+		snapshot = m.Dictionary().Snapshot()
+	}
+	m.snapshot = snapshot
+	if command, ok := snapshot.Command(appid, cmd); ok {
 		if proxiable := command.Request.Proxiable; proxiable != nil && *proxiable {
 			m.Header.CommandFlags |= ProxiableFlag
 		}
@@ -683,7 +698,6 @@ func (m *Message) DeleteAVP(code, vendorID uint32) int {
 	filtered := m.AVP[:0]
 	for _, a := range m.AVP {
 		if a != nil && a.Code == code && a.VendorID == vendorID {
-			m.Header.MessageLength -= uint32(a.Len())
 			n++
 		} else {
 			filtered = append(filtered, a)
@@ -691,27 +705,21 @@ func (m *Message) DeleteAVP(code, vendorID uint32) int {
 	}
 	clear(m.AVP[len(filtered):])
 	m.AVP = filtered
+	m.Header.MessageLength = uint32(m.Len())
 	return n
 }
 
-func frameBuffer(ctx context.Context, writer io.Writer, size int) (*bytes.Buffer, *resource.Permit, error) {
-	if c, ok := writer.(Conn); ok {
-		if native, ok := ConnAs[*response](c); ok && native.Runtime() != nil {
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			wait, cancel := context.WithTimeout(ctx, native.Runtime().timeouts.Write)
-			defer cancel()
-			permit, err := native.Runtime().controller.Acquire(wait, native.conn.writeClosed, resource.Buffered, int64(size), resource.Policy)
-			permit.Account(&native.conn.buffered, &native.conn.server.counters.buffered)
-			if err != nil {
-				native.conn.server.limit(err)
-				return nil, nil, &WriteError{Stage: WriteGate, Delivery: NotSent, Err: err}
-			}
-			return bytes.NewBuffer(make([]byte, size)), permit, nil
-		}
+func frameBuffer(ctx context.Context, native *response, size int) (*bytes.Buffer, *resource.Permit, error) {
+	if native == nil || native.Runtime() == nil {
+		return newFrameBuffer(size), nil, nil
 	}
-	return newFrameBuffer(size), nil, nil
+	permit, err := native.Runtime().controller.Acquire(ctx, native.conn.writeClosed, resource.Buffered, int64(size), resource.Policy)
+	if err != nil {
+		native.conn.server.limit(err)
+		return nil, nil, err
+	}
+	permit.Account(&native.conn.buffered, &native.conn.server.counters.buffered)
+	return bytes.NewBuffer(make([]byte, size)), permit, nil
 }
 
 // WriteTo serializes the Message and writes into the writer.
@@ -725,7 +733,7 @@ func (m *Message) WriteTo(writer io.Writer) (int64, error) {
 }
 
 // WriteToContext serializes the Message and writes it to c while honoring ctx
-// across gate acquisition and transport I/O.
+// across buffering, serialization, gate acquisition and transport I/O.
 func (m *Message) WriteToContext(ctx context.Context, c Conn) (int64, error) {
 	stream := m.resolvedWriteStream(c)
 	n, err := m.WriteToStreamContext(ctx, c, stream)
@@ -733,7 +741,7 @@ func (m *Message) WriteToContext(ctx context.Context, c Conn) (int64, error) {
 }
 
 // WriteToStreamContext serializes the Message and writes it to the specified
-// stream of c while honoring ctx across gate acquisition and transport I/O.
+// stream of c while honoring ctx across buffering, serialization, gate acquisition and transport I/O.
 func (m *Message) WriteToStreamContext(ctx context.Context, c Conn, stream uint) (int, error) {
 	if c == nil {
 		return 0, errors.New("diam: nil Conn")
@@ -798,9 +806,38 @@ func (m *Message) WriteToStream(writer io.Writer, stream uint) (int, error) {
 }
 
 func (m *Message) writeWithOptions(ctx context.Context, writer io.Writer, stream uint, contextual bool) (int, error) {
+	if ctx == nil {
+		return 0, wrapWriteError(WriteGate, NotSent, errors.New("diam: nil write context"))
+	}
+	var native *response
+	if c, ok := writer.(Conn); ok {
+		native, _ = ConnAs[*response](c)
+	}
+	admission := ctx
+	if managed, ok := ctx.(transport.WriteAdmission); ok {
+		ctx, admission = managed.Context, managed.Wait
+	}
+	// A manager deadline starts at enqueue. Freeze the tighter server/runtime
+	// deadline here so neither buffering nor serialization can restart it.
+	deadline, fromTimeout := writeDeadline(ctx, native, transport.WriteDeadline(ctx))
+	checkAdmission := func() error {
+		if err := admission.Err(); err != nil {
+			if ctx.Err() == nil {
+				err = ErrRequestCompleted
+			}
+			return wrapWriteError(WriteGate, NotSent, err)
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return wrapWriteError(WriteGate, NotSent, gateDeadlineError(ctx, fromTimeout))
+		}
+		return nil
+	}
+	if err := checkAdmission(); err != nil {
+		return 0, err
+	}
 	l, err := m.serializedLength()
 	if err != nil {
-		return 0, err
+		return 0, wrapWriteError(WriteGate, NotSent, err)
 	}
 	if err := CheckMessageSize(writer, l); err != nil {
 		obsStream := stream
@@ -816,18 +853,46 @@ func (m *Message) writeWithOptions(ctx context.Context, writer io.Writer, stream
 			return 0, wrapWriteError(WriteGate, NotSent, ErrInvalidStream)
 		}
 	}
-	buf, permit, err := frameBuffer(ctx, writer, l)
+	wait := admission
+	if native == nil {
+		// No buffer permit is needed and the wrapper owns transport I/O.
+		wait = ctx
+	}
+	if fromTimeout {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithDeadline(wait, deadline)
+		defer cancel()
+	}
+	buf, permit, err := frameBuffer(wait, native, l)
 	if err != nil {
-		return 0, err
+		if err == context.Canceled && admission.Err() != nil && ctx.Err() == nil {
+			err = ErrRequestCompleted
+		} else if fromTimeout && err == context.DeadlineExceeded {
+			err = gateDeadlineError(ctx, true)
+		}
+		return 0, wrapWriteError(WriteGate, NotSent, err)
 	}
 	defer permit.Release()
 	defer putFrameBuffer(buf)
+	if err := checkAdmission(); err != nil {
+		return 0, err
+	}
 	b := buf.Bytes()[0:l]
 	if err := m.serializeTo(b, l); err != nil {
+		return 0, wrapWriteError(WriteGate, NotSent, err)
+	}
+	if err := checkAdmission(); err != nil {
 		return 0, err
 	}
 	var n int
-	if contextual {
+	if native != nil && writer == native {
+		n, err = native.writeContextWithTimeoutDeadline(ctx, b, stream, true, deadline)
+	} else if contextual {
+		if native == nil {
+			ctx = wait
+		} else if fromTimeout {
+			ctx = transport.WithWriteDeadline(ctx, deadline)
+		}
 		n, err = writer.(Conn).WriteStreamContext(ctx, b, stream)
 	} else if w, ok := writer.(MultistreamWriter); ok {
 		// Conn also implements MultistreamWriter. Keep the outer wrapper in the path.
@@ -896,17 +961,14 @@ func (m *Message) serializeTo(b []byte, l int) (err error) {
 	putUint24(b[1:4], uint32(l))
 	offset := HeaderLength
 	for _, a := range m.AVP {
-		if a == nil {
-			return errAVPSerializeNilData
-		}
-		al := a.Len()
-		if al < 0 || al > l-offset {
-			return fmt.Errorf("AVP %d length %d exceeds message length %d", a.Code, al, l)
-		}
-		if err = a.serializeToValidated(b[offset:]); err != nil {
+		written, err := a.serializeToValidated(b[offset:l])
+		if err != nil {
 			return err
 		}
-		offset += al
+		offset += written
+	}
+	if offset != l {
+		return fmt.Errorf("diameter message length %d differs from serialized length %d", l, offset)
 	}
 	return nil
 }
@@ -917,13 +979,16 @@ func (m *Message) serializedLength() (int, error) {
 	if m == nil || m.Header == nil {
 		return 0, fmt.Errorf("nil Diameter message or header")
 	}
+	if err := m.Header.checkVersion(); err != nil {
+		return 0, err
+	}
 	if m.Header.CommandCode > MaxCommandCode {
 		return 0, fmt.Errorf("diameter command code %d exceeds 24-bit maximum %d", m.Header.CommandCode, MaxCommandCode)
 	}
-	var stack [8]*GroupedAVP
+	var path groupPath
 	l := HeaderLength
 	for _, a := range m.AVP {
-		al, err := a.checkedLen(stack[:0])
+		al, err := a.checkedLen(&path)
 		if err != nil {
 			return 0, err
 		}
@@ -942,13 +1007,16 @@ func (m *Message) serializedLengthChecked() (int, error) {
 	if m == nil || m.Header == nil {
 		return 0, fmt.Errorf("nil Diameter message or header")
 	}
+	if err := m.Header.checkVersion(); err != nil {
+		return 0, err
+	}
 	if m.Header.CommandCode > MaxCommandCode {
 		return 0, fmt.Errorf("diameter command code %d exceeds 24-bit maximum %d", m.Header.CommandCode, MaxCommandCode)
 	}
-	var stack [8]*GroupedAVP
+	var path groupPath
 	l := HeaderLength
 	for _, a := range m.AVP {
-		al, err := a.validateSerialize(stack[:0])
+		al, err := a.validateSerialize(&path)
 		if err != nil {
 			return 0, err
 		}

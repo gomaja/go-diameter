@@ -5,6 +5,7 @@ import (
 	"net"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func testConsecutiveSchedulers(t *testing.T, run func(*testing.T)) {
@@ -76,5 +77,42 @@ func testAcceptedConsecutiveCERRenewals(t *testing.T) {
 	c.serve()
 	if len(generations) != 3 || generations[2] != 3 {
 		t.Fatalf("consecutive CER renewals discarded third CER: got generations %v, want [1 2 3]", generations)
+	}
+}
+
+func TestStreamCountsSurviveGenerationRenewal(t *testing.T) {
+	local, remote := net.Pipe()
+	defer func() { _ = remote.Close() }()
+	raw := &restartTransport{Conn: local, reads: make(chan restartRead, 3), closed: make(chan struct{})}
+	raw.reads <- restartRead{err: &TransportRestartError{AssociationID: 7, InboundStreams: 8, OutboundStreams: 2}}
+	raw.reads <- restartRead{err: &TransportRestartError{AssociationID: 7, InboundStreams: 3, OutboundStreams: 4}}
+	raw.reads <- restartRead{data: cerPayload(t)}
+	close(raw.reads)
+	release := make(chan struct{})
+	events := make(chan Event, 2)
+	var generation uint64
+	srv := &Server{Observer: ObserverFunc(func(e Event) {
+		<-release
+		if e.Kind == EventStreamCountChanged {
+			events <- e
+		}
+	}), Handler: &generationHandler{handle: func(c Conn, _ *Message) { generation = c.(ConnLifecycle).Generation() }}}
+	defer srv.dispatcher.Close()
+	c := srv.newConn(raw)
+	c.accepted = true
+	c.serve()
+	close(release)
+	if generation != 3 {
+		t.Fatalf("generation %d", generation)
+	}
+	for i, want := range []StreamInfo{{Inbound: 8, Outbound: 2}, {Inbound: 3, Outbound: 4}} {
+		select {
+		case e := <-events:
+			if e.Streams != want || e.Generation != uint64(i+1) {
+				t.Fatalf("event %d: %+v", i, e)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing stream-count event")
+		}
 	}
 }

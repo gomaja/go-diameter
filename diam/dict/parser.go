@@ -428,11 +428,8 @@ func (p *Parser) Strict() bool { return p.Snapshot().Strict() }
 // returns a DecodeError. Zero or a negative value restores
 // DefaultMaxGroupedDepth; no value turns the limit off.
 //
-// Raise it only for a custom dictionary that nests deeper than the default:
-// decoding cost grows quadratically with depth, and the limit is what
-// bounds it for messages from untrusted peers, so a very high value gives
-// that protection up. A message decode uses the limit in effect when it
-// starts.
+// A very high limit allows deep recursion on untrusted input. A message
+// decode uses the limit in effect when it starts.
 func (p *Parser) SetMaxGroupedDepth(depth int) {
 	depth = max(depth, 0)
 	_ = p.update(func(cur *Snapshot) (*Snapshot, error) {

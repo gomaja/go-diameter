@@ -563,6 +563,11 @@ func heldSize(m *diam.Message) int64 {
 	if m == nil {
 		return 0
 	}
+	// RFC 6733 §3. Version errors retain only the received header for
+	// a 5011 reply. Charge the declared frame without trying to send it.
+	if m.Header != nil && m.Header.Version != 1 && len(m.AVP) == 0 {
+		return max(diam.HeaderLength, int64(m.Header.MessageLength))
+	}
 	n, err := m.SerializedLength()
 	if err != nil {
 		return maxHeldBytes + 1

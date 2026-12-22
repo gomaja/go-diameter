@@ -267,6 +267,7 @@ func rxCommandMessage(t *testing.T, spec rxWireCommandSpec, parsers ...*dict.Par
 			m.AddAVP(NewAVP(a.Code, rxWireFlags(t, a.Must), a.VendorID, rxSampleData(t, a, 0)))
 		}
 	}
+	setCommandApplicationIDs(m)
 	return m
 }
 

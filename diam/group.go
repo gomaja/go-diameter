@@ -84,13 +84,11 @@ func decodeGroupedFromBytes(b []byte, application uint32, dictionary *dict.Snaps
 				errs = errs.add(err)
 			}
 			if a.Data == nil {
-				// Fatal decode error (e.g., truncated sub-AVP header): remaining
-				// bytes cannot form a valid sub-AVP. Break so the caller detects
-				// g.Len() != bodyLen and falls back to Unknown for the parent AVP.
+				// No next offset is available after a truncated child.
 				break
 			}
 		}
-		advance := a.Len()
+		advance := paddedAVPLength(a.Length)
 		// RFC 6733 Sections 4.1 and 4.4 require each Grouped child, including
 		// its padding, to fit within the Grouped AVP payload.
 		if advance <= 0 || advance > len(b)-n {
@@ -115,20 +113,31 @@ func (g *GroupedAVP) Serialize() []byte {
 		return []byte{}
 	}
 	b := make([]byte, g.Len())
-	var n int
+	g.serializeTo(b)
+	return b
+}
+
+// serializeTo writes unchecked values into a zeroed buffer of g.Len() bytes.
+// RFC 6733 §4.4 includes each child's padding in the containing group.
+func (g *GroupedAVP) serializeTo(b []byte) int {
+	n := 0
 	for _, a := range g.AVP {
 		if a == nil {
 			continue
 		}
-		var payload []byte
-		if !isNilDatatype(a.Data) {
-			payload = a.Data.Serialize()
+		hl := a.headerLen()
+		size := 0
+		if child, ok := a.Data.(*GroupedAVP); ok && child != nil {
+			size = child.serializeTo(b[n+hl:])
+		} else if !isNilDatatype(a.Data) {
+			payload := a.Data.Serialize()
+			copy(b[n+hl:], payload)
+			size = len(payload)
 		}
-		hl := a.serializeHeaderTo(b[n:], len(payload))
-		copy(b[n+hl:], payload)
-		n += a.Len()
+		a.serializeHeaderTo(b[n:], size)
+		n += paddedAVPLength(hl + size)
 	}
-	return b
+	return n
 }
 
 // Len implements the datatype.Type interface.

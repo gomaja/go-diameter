@@ -230,6 +230,7 @@ func TestRoRfCommandWire(t *testing.T) {
 					m.AddAVP(NewAVP(a.Code, roRfWireFlags(t, a.Must), a.VendorID, roRfSampleData(t, a, 0)))
 				}
 			}
+			setCommandApplicationIDs(m)
 			if err := m.ValidateOutgoing(); err != nil {
 				t.Fatalf("source command: %v", err)
 			}
@@ -274,6 +275,7 @@ func TestRoRfCommandWire(t *testing.T) {
 				}
 				member := NewAVP(a.Code, roRfWireFlags(t, a.Must), a.VendorID, roRfSampleData(t, a, 0))
 				m.AVP = append(append([]*AVP(nil), prefix...), member)
+				setCommandApplicationIDs(m)
 				if err := m.ValidateOutgoing(); err != nil {
 					t.Fatalf("optional %s: %v", name, err)
 				}

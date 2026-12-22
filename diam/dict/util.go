@@ -149,12 +149,19 @@ func (p *Parser) FindAVPByName(appid uint32, name string) (*AVP, error) {
 	return p.Snapshot().FindAVPByName(appid, name)
 }
 
+// Command looks up a command in the application and then the base
+// dictionary, without constructing an error on a miss.
+func (s *Snapshot) Command(appid, code uint32) (*Command, bool) {
+	cmd, ok := s.command[commandIdx{appid, code}]
+	if !ok && appid != 0 {
+		cmd, ok = s.command[commandIdx{0, code}]
+	}
+	return cmd, ok
+}
+
 // FindCommand returns a pre-loaded Command from the Parser.
 func (s *Snapshot) FindCommand(appid, code uint32) (*Command, error) {
-	if cmd, ok := s.command[commandIdx{appid, code}]; ok {
-		return cmd, nil
-	} else if cmd, ok = s.command[commandIdx{0, code}]; ok {
-		// Always fall back to base dict.
+	if cmd, ok := s.Command(appid, code); ok {
 		return cmd, nil
 	}
 	return nil, fmt.Errorf("application %d: command code %d: %w", appid, code, ErrNotFound)

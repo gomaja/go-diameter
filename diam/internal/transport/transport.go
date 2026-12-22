@@ -215,29 +215,28 @@ func Abort(c any) (error, bool) {
 	return a.abortConn(), true
 }
 
-// TransportDeadlineWriter writes a serialized Diameter frame while applying an
-// explicit manager-owned write deadline distinct from caller context deadlines.
-// Embedding it does not add an exported method to diam.Conn.
-type TransportDeadlineWriter func(ctx context.Context, b []byte, stream uint, explicitStream bool, deadline time.Time) (int, error)
-
-func (w TransportDeadlineWriter) writeWithTransportDeadline(ctx context.Context, b []byte, stream uint, explicitStream bool, deadline time.Time) (int, error) {
-	if w == nil {
-		return 0, nil
-	}
-	return w(ctx, b, stream, explicitStream, deadline)
+// WriteAdmission limits buffering and serialization to the lifetime of a
+// logical request. Once publication starts, only the embedded caller context
+// and the transport deadline may interrupt the write.
+type WriteAdmission struct {
+	context.Context
+	Wait context.Context
 }
 
-// WriteWithTransportDeadline writes b through the native manager-owned deadline
-// hook at this connection layer when supported.
-func WriteWithTransportDeadline(c any, ctx context.Context, b []byte, stream uint, explicitStream bool, deadline time.Time) (int, error, bool) {
-	w, ok := c.(interface {
-		writeWithTransportDeadline(context.Context, []byte, uint, bool, time.Time) (int, error)
-	})
-	if !ok {
-		return 0, nil, false
+type writeDeadlineKey struct{}
+
+// WithWriteDeadline carries a transport-owned deadline separately from the
+// caller deadline. Only the former invokes the SCTP write timeout policy.
+func WithWriteDeadline(ctx context.Context, deadline time.Time) context.Context {
+	return context.WithValue(ctx, writeDeadlineKey{}, deadline)
+}
+
+func WriteDeadline(ctx context.Context) time.Time {
+	if ctx == nil {
+		return time.Time{}
 	}
-	n, err := w.writeWithTransportDeadline(ctx, b, stream, explicitStream, deadline)
-	return n, err, true
+	deadline, _ := ctx.Value(writeDeadlineKey{}).(time.Time)
+	return deadline
 }
 
 // DictionarySnapshot exposes a handler-pinned immutable dictionary snapshot so

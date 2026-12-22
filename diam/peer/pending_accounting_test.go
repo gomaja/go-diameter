@@ -3,6 +3,8 @@ package peer
 import (
 	"context"
 	"errors"
+	"net"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -368,4 +370,85 @@ func TestCancelledQueuedRetryRetainsCloneBudgetUntilRelease(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func TestManagerWriteDeadlineDuringBufferAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 50 * time.Millisecond
+		const capacity = 4096
+		rt := accountingRuntime(t, diam.ServerLimits{MaxBufferedBytes: capacity})
+		srv := &diam.Server{Runtime: rt, Handler: diam.HandlerFunc(func(diam.Conn, *diam.Message) {})}
+		raw, peer := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		c, err := srv.NewConn(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		m, _, sessions := outboundThreePeerManager(t, [3]diam.Conn{c}, [3]bool{})
+		m.cfg.Timers.Write = budget
+		result := sendAsync(m, t.Context(), outboundRequest("a.example.net", "example.net"))
+		w := takeAttempt(t, sessions[0])
+		held, err := rt.ResourceController().Acquire(t.Context(), nil, resource.Buffered, capacity, resource.Policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Release()
+		time.Sleep(budget / 2) // already spent in the queue
+		if sessions[0].writeOne(w) || c.Closed() {
+			t.Fatal("buffer timeout retired the connection")
+		}
+		if !time.Now().Equal(w.deadline) {
+			t.Fatalf("writer released at %v, want %v", time.Now(), w.deadline)
+		}
+		out := staticResult(t, result)
+		var we *diam.WriteError
+		if !errors.As(out.err, &we) || we.Delivery != diam.NotSent || we.Stage != diam.WriteGate || !errors.Is(we, os.ErrDeadlineExceeded) {
+			t.Fatalf("write failure = %v", out.err)
+		}
+	})
+}
+
+func TestManagerRequestTimeoutReleasesBufferedWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const capacity = 4096
+		rt := accountingRuntime(t, diam.ServerLimits{MaxBufferedBytes: capacity})
+		srv := &diam.Server{Runtime: rt, Handler: diam.HandlerFunc(func(diam.Conn, *diam.Message) {})}
+		raw, peer := net.Pipe()
+		defer func() { _ = peer.Close() }()
+		c, err := srv.NewConn(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		m, _, sessions := outboundThreePeerManager(t, [3]diam.Conn{c}, [3]bool{true})
+		m.cfg.Timers.Request = 50 * time.Millisecond
+		m.cfg.Timers.Write = 5 * time.Second
+		held, err := rt.ResourceController().Acquire(t.Context(), nil, resource.Buffered, capacity, resource.Policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Release()
+		start := time.Now()
+		result := sendAsync(m, t.Context(), outboundRequest("a.example.net", "example.net"))
+		synctest.Wait()
+		// The sole writer holds the hop until writeOne returns, even if Send
+		// has already released the logical request and published its result.
+		heldHops := func() int {
+			m.pendingMu.Lock()
+			defer m.pendingMu.Unlock()
+			return len(m.controls[sessions[0]])
+		}
+		if heldHops() != 1 {
+			t.Fatal("writer did not reach buffer admission")
+		}
+		time.Sleep(m.cfg.Timers.Request)
+		synctest.Wait()
+		if out := staticResult(t, result); !errors.Is(out.err, ErrRequestTimeout) {
+			t.Fatalf("Send = %v", out.err)
+		}
+		if hops := heldHops(); hops != 0 || time.Since(start) != m.cfg.Timers.Request || c.Closed() {
+			t.Fatalf("writer still held %d hops at %v, closed=%t", hops, time.Since(start), c.Closed())
+		}
+	})
 }

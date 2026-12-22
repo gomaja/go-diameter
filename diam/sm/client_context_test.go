@@ -287,7 +287,9 @@ func testClientDialContextSurvivesCancellation(t *testing.T, network string) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer c.Close()
+			// Keep the peer open until the server has drained its DWA and
+			// completed the TLS shutdown handshake.
+			t.Cleanup(c.Close)
 			cancel()
 			select {
 			case <-c.(diam.CloseNotifier).CloseNotify():

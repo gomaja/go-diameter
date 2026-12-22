@@ -195,11 +195,14 @@ func TestStateMachineErrorAnswerDoesNotEchoMalformedRequiredAVP(t *testing.T) {
 						break
 					}
 				}
+				if want.code == badCode {
+					if a != nil {
+						t.Fatalf("unusable identifier escaped Failed-AVP: %v", a)
+					}
+					continue
+				}
 				if a == nil {
 					t.Fatalf("CCA missing top-level AVP %d", want.code)
-				}
-				if want.code == badCode {
-					want.value = 0
 				}
 				if _, raw := a.Data.(datatype.Unknown); raw || a.Data.Len() != 4 {
 					t.Fatalf("CCA top-level AVP %d echoes malformed payload: %v", want.code, a)
@@ -211,7 +214,7 @@ func TestStateMachineErrorAnswerDoesNotEchoMalformedRequiredAVP(t *testing.T) {
 			if readErr != nil || cca.DecodeErr != nil {
 				t.Fatalf("strict CCA decode: %v, DecodeErr=%v", readErr, cca.DecodeErr)
 			}
-			if !testResultCode(cca, diam.InvalidAVPLength) {
+			if cca.Header.CommandFlags != diam.ProxiableFlag|diam.ErrorFlag || !testResultCode(cca, diam.InvalidAVPLength) {
 				t.Fatalf("CCA = %v", cca)
 			}
 			assertPayloadFailedAVP(t, cca, badCode, []byte{0, 1})

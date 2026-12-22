@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"sync"
 	"time"
 	"weak"
@@ -201,11 +200,7 @@ func (o observer) ObserverIdentity() any { return o.i }
 func (i *Instrumentation) observe(e diam.Event) {
 	ctx := context.Background()
 	if i.metrics != nil {
-		if (e.Kind == diam.EventStreamCountChanged || e.Kind == diam.EventAssociationEstablished) && e.Current == 0 && e.ConnectionID != 0 {
-			i.observeStreams(ctx, e)
-		} else {
-			i.metrics.observe(ctx, e)
-		}
+		i.metrics.observe(ctx, e)
 	}
 	var name string
 	switch e.Kind {
@@ -253,29 +248,4 @@ func eventOutcome(e diam.Event) diam.Outcome {
 		}
 	}
 	return e.Outcome
-}
-
-// The native SCTP events identify the association but omit its negotiated
-// counts. Resolve these infrequent events from registered live generations.
-// The ID is used only for the lookup and is never retained or exported.
-func (i *Instrumentation) observeStreams(ctx context.Context, e diam.Event) {
-	i.mu.Lock()
-	sources := maps.Clone(i.sources)
-	i.mu.Unlock()
-	for source := range sources {
-		server, ok := source.(*diam.Server)
-		if !ok {
-			continue
-		}
-		for _, c := range server.Connections() {
-			if c.ID != e.ConnectionID || c.Retired || (e.Generation != 0 && e.Generation != c.Generation) {
-				continue
-			}
-			e.Direction, e.Current = diam.DirectionInbound, int64(c.Streams.Inbound)
-			i.metrics.observe(ctx, e)
-			e.Direction, e.Current = diam.DirectionOutbound, int64(c.Streams.Outbound)
-			i.metrics.observe(ctx, e)
-			return
-		}
-	}
 }

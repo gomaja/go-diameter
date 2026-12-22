@@ -374,7 +374,12 @@ func TestTracerSendMetricsPropagationAndProtocolErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	var failAns atomic.Bool
+	timedOutID := make(chan uint32, 1)
 	srvMgr.HandleIdx(diam.CommandIndex{AppID: 4, Code: diam.ReAuth, Request: true}, tr.WrapHandler(diam.HandlerFunc(func(c diam.Conn, req *diam.Message) {
+		if sid := req.FindAVPsWithPath(diam.AVPRef{Code: avp.SessionID}); len(sid) == 1 && sid[0].Data == datatype.UTF8String("timeout-4") {
+			timedOutID <- req.Header.EndToEndID
+			return
+		}
 		code := uint32(diam.Success)
 		if failAns.Load() {
 			code = diam.UnableToComply
@@ -539,6 +544,29 @@ func TestTracerSendMetricsPropagationAndProtocolErrors(t *testing.T) {
 			}
 		}
 	}
+	t.Run("transmitted request timeout", func(t *testing.T) {
+		req := makeReq("example.net", "timeout-4")
+		req.Header.EndToEndID = 0
+		if _, err := tr.Send(t.Context(), cliMgr, req); !errors.Is(err, peer.ErrRequestTimeout) {
+			t.Fatalf("timeout: %v", err)
+		}
+		var transmitted uint32
+		select {
+		case transmitted = <-timedOutID:
+		default:
+			t.Fatal("peer never received the request")
+		}
+		if req.Header.EndToEndID != 0 || transmitted == 0 {
+			t.Fatal("expected a private identifier")
+		}
+		for _, s := range endedSpans(t, sr, 7)[5:] {
+			if s.SpanKind() == trace.SpanKindClient {
+				wantAttrs(t, s, EndToEndIDKey.Int64(int64(transmitted)))
+				return
+			}
+		}
+		t.Fatal("missing client span")
+	})
 }
 
 type senderFunc func(context.Context, *diam.Message) (*diam.Message, error)

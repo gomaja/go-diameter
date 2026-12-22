@@ -162,9 +162,7 @@ func parseDiameterURIAuthority(authority, full string, p *ParsedDiameterURI) err
 
 // DecodeDiameterURI decodes a DiameterURI from byte array.
 func DecodeDiameterURI(b []byte) (Type, error) {
-	d := make([]byte, len(b))
-	copy(d, b)
-	return DiameterURI(OctetString(d)), nil
+	return DiameterURI(b), nil
 }
 
 // Serialize implements the Type interface.

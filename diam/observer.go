@@ -108,6 +108,7 @@ type Event struct {
 	Duration                 time.Duration
 	Bytes, Current, Limit    int64
 	Stream                   uint16
+	Streams                  StreamInfo // Negotiated counts at association establishment or restart.
 	PPID                     uint32
 	Unordered                bool
 }

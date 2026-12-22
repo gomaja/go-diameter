@@ -106,8 +106,8 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 		break
 	}
 	// RFC 6733 §§3.2 and 7.1.5: permanent errors keep the application
-	// answer grammar. If the request omitted a field also required in that
-	// answer, use the dictionary's zero-filled example for that field.
+	// answer grammar. Reconstruct required fields independently of the
+	// Failed-AVP evidence above.
 	if !protocolError {
 		const maxSynthesizedMissingAVPs = 32
 		synthesizedAll := false
@@ -122,9 +122,13 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 			}
 			missing := validationErr.FailedAVP
 			synthesized := true
-			// RFC 8506 §3.2 requires the CCA's application and request
-			// identifiers. Reuse matching request values before falling back
-			// to RFC 6733 §7.5's zero-filled missing-AVP example.
+			// RFC 6733 §§3, 6.8, 6.9 and RFC 8506 §3.2. The header is
+			// authoritative even if the request supplied a conflicting value.
+			if missing.VendorID == 0 && (missing.Code == avp.AuthApplicationID || missing.Code == avp.AcctApplicationID) {
+				missing.Data = datatype.Unsigned32(answer.Header.ApplicationID)
+				answer.AddAVP(missing)
+				continue
+			}
 			for _, received := range request.AVP {
 				if received != nil && received.Code == missing.Code && received.VendorID == missing.VendorID && received.Data != nil {
 					if rebuilt := rebuildAnswerAVP(received, answer.Header.ApplicationID, definitions, 0); rebuilt != nil {
@@ -133,6 +137,25 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 						break
 					}
 				}
+			}
+			// RFC 6733 §§7.1.5, 7.2, 7.5: if a required command value is
+			// unknowable, use the generic permanent-error grammar. Never
+			// promote its zero-filled Failed-AVP example to an identifier.
+			def, err := definitions.FindAVP(answer.Header.ApplicationID, missing.Code, missing.VendorID)
+			if synthesized && err == nil && validation.NeedsRequestValue(def) {
+				if resultCode < 5000 || resultCode >= 6000 {
+					return nil, fmt.Errorf("cannot reconstruct %s: %w", def.Name, validationErr)
+				}
+				answer.Header.CommandFlags |= diam.ErrorFlag
+				// Preserve the other CCR identifier if it follows the missing
+				// field in the answer grammar (RFC 8506 §§3.2, 8.2–8.3).
+				if request.Header.CommandCode == diam.CreditControl && missing.Code == avp.CCRequestType && missing.VendorID == 0 {
+					number := findTopLevelAVP(request, avp.CCRequestNumber)
+					if copied := rebuildAnswerAVP(number, answer.Header.ApplicationID, definitions, 0); copied != nil {
+						answer.AddAVP(copied)
+					}
+				}
+				continue
 			}
 			// RFC 6733 §6.11: a missing VSAI needs one application-ID
 			// alternative, not two independent optional members. The header
@@ -151,6 +174,7 @@ func BuildErrorAnswer(request *diam.Message, cfg Settings, resultCode uint32, fa
 					choice := false
 					for _, child := range group.AVP {
 						if child != nil && child.VendorID == 0 && (child.Code == avp.AuthApplicationID || child.Code == avp.AcctApplicationID) {
+							child.Data = datatype.Unsigned32(answer.Header.ApplicationID)
 							choice = true
 						}
 					}

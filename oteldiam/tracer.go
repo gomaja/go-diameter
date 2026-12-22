@@ -20,6 +20,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/avp"
 	"github.com/gomaja/go-diameter/diam/datatype"
 	"github.com/gomaja/go-diameter/diam/dict"
+	"github.com/gomaja/go-diameter/diam/peer"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -395,7 +396,6 @@ func (t *Tracer) Send(ctx context.Context, sender Sender, req *diam.Message) (an
 		ApplicationIDKey.Int64(int64(h.ApplicationID)),
 		CommandCodeKey.Int64(int64(h.CommandCode)),
 		CommandRequestKey.Bool(true),
-		EndToEndIDKey.Int64(int64(h.EndToEndID)),
 	}
 	if hasCmdName {
 		spanAttrs = append(spanAttrs, CommandNameKey.String(cmdName))
@@ -447,6 +447,11 @@ func (t *Tracer) Send(ctx context.Context, sender Sender, req *diam.Message) (an
 		}
 	}
 
+	// RFC 6733 §3. A manager assigns the identifier on its private
+	// request, including when a transmitted request never gets an answer.
+	ctx = peer.WithRequestAdmission(ctx, func(id uint32) {
+		span.SetAttributes(EndToEndIDKey.Int64(int64(id)))
+	})
 	ans, err = sender.Send(ctx, sendReq)
 	if err != nil {
 		if d, ok := writeDelivery(err); ok {
@@ -462,7 +467,7 @@ func (t *Tracer) Send(ctx context.Context, sender Sender, req *diam.Message) (an
 		span.SetStatus(codes.Error, "empty response")
 		return nil, nil
 	}
-	if ans.Header != nil && ans.Header.EndToEndID != h.EndToEndID {
+	if ans.Header != nil {
 		span.SetAttributes(EndToEndIDKey.Int64(int64(ans.Header.EndToEndID)))
 	}
 	if k, code, ok := result(ans); ok {

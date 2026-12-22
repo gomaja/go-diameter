@@ -197,8 +197,8 @@ func (c *conn) registered() {
 		s.counters.accepted.Add(1)
 		c.emit(Event{Kind: EventAccepted, Layer: LayerTransport, Outcome: OutcomeSuccess})
 	}
-	if c.Transport().IsSCTP() {
-		c.emit(Event{Kind: EventAssociationEstablished, Layer: LayerSCTP, Outcome: OutcomeSuccess})
+	if c.Transport().IsSCTP() && s.observing() {
+		c.emit(Event{Kind: EventAssociationEstablished, Layer: LayerSCTP, Outcome: OutcomeSuccess, Streams: c.Streams()})
 	}
 }
 

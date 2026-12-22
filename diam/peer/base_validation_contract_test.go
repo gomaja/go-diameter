@@ -945,8 +945,19 @@ func TestBaseValidationFatalRepeatedCERContract(t *testing.T) {
 		t.Run(frontend, func(t *testing.T) {
 			h := contractAccept(t, frontend, true, true, true)
 			request := contractBase(h.dict, diam.CapabilitiesExchange, true)
+			// Inject an unsupported version through the raw wire path.
+			wire, err := request.Serialize()
+			if err != nil {
+				t.Fatal(err)
+			}
 			request.Header.Version = 2
-			contractWrite(t, h.conn, request)
+			wire[0] = request.Header.Version
+			if err := h.conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.conn.Write(wire); err != nil {
+				t.Fatal(err)
+			}
 			e := contractEvent(t, h, request, diam.UnsupportedVersion)
 			if !e.Closing {
 				t.Fatalf("fatal repeated CER was treated as an ignored request: %+v", e)
