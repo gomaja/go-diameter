@@ -137,9 +137,9 @@ func writeDelivery(err error) (attribute.KeyValue, bool) {
 	return WriteDeliveryKey.String(d.String()), true
 }
 
-func (t *Tracer) inboundAttrs(c diam.Conn, m *diam.Message) []attribute.KeyValue {
+func (t *Tracer) appendInboundAttrs(a []attribute.KeyValue, c diam.Conn, m *diam.Message) []attribute.KeyValue {
 	size := int64(m.Header.MessageLength)
-	a := []attribute.KeyValue{MessageSizeKey.Int64(size)}
+	a = append(a, MessageSizeKey.Int64(size))
 	info := m.TransportInfo()
 	var k diam.Transport
 	if tc, ok := diam.ConnAs[diam.TransportConn](c); ok {

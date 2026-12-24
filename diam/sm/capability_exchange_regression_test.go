@@ -23,7 +23,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/internal/testutil"
 )
 
-func regressionCER(t *testing.T, dictionary *dict.Parser, app uint32) *diam.Message {
+func regressionCER(t testing.TB, dictionary *dict.Parser, app uint32) *diam.Message {
 	testDict := newSMTestDictionary(dict.Base())
 	clientSettings := cloneTestSettings(clientSettings,
 		testDict,

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gomaja/go-diameter/diam"
+	"github.com/gomaja/go-diameter/diam/datatype"
 )
 
 func (p Policy) transports() []Transport {
@@ -124,6 +125,15 @@ func checkClientChain(cert *tls.Certificate) error {
 }
 
 func freezeX509(x *diam.X509Config) error {
+	// Match the DNS identity used for TLS and DTLS verification, not
+	// the socket address (RFC 6733 §§5.2, 13.1). Validate before
+	// removing the root dot so malformed names cannot become valid.
+	if x.ReferenceName != "" {
+		if !datatype.DiameterIdentity(x.ReferenceName).Valid() {
+			return fmt.Errorf("%w: invalid discovery reference name", ErrInvalid)
+		}
+		x.ReferenceName = identityName(x.ReferenceName)
+	}
 	id := &x.Identity
 	cert := &id.Certificate
 	if x.Authentication != diam.RequireMutualX509 || x.TrustRoots == nil ||

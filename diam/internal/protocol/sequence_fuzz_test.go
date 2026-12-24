@@ -59,6 +59,8 @@ func (m *sequenceModel) step(action byte) {
 				m.handTimer = false
 			} else {
 				m.phase = 6
+				// Activation bounds the CEA write even when CER preceded Start.
+				m.handTimer = true
 			}
 		}
 	case 3:
@@ -337,6 +339,7 @@ func (r *sequenceRunner) observe(t testing.TB, in Input, es []Effect, wasTermina
 
 func FuzzProtocolSequences(f *testing.F) {
 	for _, seed := range [][]byte{
+		{0, 1, 2, 10}, // CER before Start, then a stalled CEA write
 		{0, 0, 1, 2, 3, 4, 15, 7, 9}, {1, 0, 8, 14, 4, 6, 7, 8, 9}, {0, 1, 2, 11, 3, 4},
 		{1, 0, 11, 8}, {0, 1, 2, 16, 4, 6, 7, 8, 17}, {0, 0, 1, 2, 3, 4, 6, 7, 8, 9, 11},
 		// Early matched DPA followed by full write, failed write, deadline,

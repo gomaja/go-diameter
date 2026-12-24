@@ -236,21 +236,19 @@ func (s *acceptedHandshake) rejectOverloadedRequest(m *diam.Message) {
 		protocolError = true
 	}
 	cfg := s.sm.snapshotBaseSettings()
-	answer, err := base.BuildErrorAnswer(m, cfg, code, nil, protocolError)
-	if err != nil && !protocolError {
-		// Custom application commands registered via HandleIdx may lack a
-		// dictionary definition altogether. Only fall back when the command is
-		// absent from the dictionary; never bypass validation for a declared
-		// command whose answer grammar BuildErrorAnswer could not satisfy
-		// (RFC 6733 §7.1.5).
-		if _, findErr := m.DictionarySnapshot().FindCommand(m.Header.ApplicationID, m.Header.CommandCode); findErr != nil {
-			answer = base.BuildMinimalPermanentErrorAnswer(m, cfg, code)
-			err = nil
+	// RFC 6733 §7.1.5. Declared commands must satisfy the answer
+	// grammar. A custom HandleIdx command with no definition needs the
+	// minimal answer directly, without building and discarding a first one.
+	var answer *diam.Message
+	if _, declared := m.DictionarySnapshot().Command(m.Header.ApplicationID, m.Header.CommandCode); !protocolError && !declared {
+		answer = base.BuildMinimalPermanentErrorAnswer(m, cfg, code)
+	} else {
+		var err error
+		answer, err = base.BuildErrorAnswer(m, cfg, code, nil, protocolError)
+		if err != nil {
+			logMessage(s.conn, m, slog.LevelWarn, "sm: overloaded request error answer failed", err)
+			return
 		}
-	}
-	if err != nil {
-		logMessage(s.conn, m, slog.LevelWarn, "sm: overloaded request error answer failed", err)
-		return
 	}
 	answer = base.FitErrorAnswer(s.conn, answer)
 	if _, err := answer.WriteTo(s.conn); err != nil {

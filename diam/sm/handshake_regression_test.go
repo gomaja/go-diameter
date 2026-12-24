@@ -57,12 +57,13 @@ func BenchmarkSavedApplicationOffer(b *testing.B) {
 				b.Fatal(err)
 			}
 			c := newHandshakeConn()
-			req := diam.NewRequest(diam.CapabilitiesExchange, 0, testDict)
-			req.AddAVP(diam.NewAVP(avp.OriginHost, avp.Mbit, 0, datatype.DiameterIdentity("remote.example")))
-			req.AddAVP(diam.NewAVP(avp.OriginRealm, avp.Mbit, 0, datatype.DiameterIdentity("example")))
-			req.AddAVP(diam.NewAVP(avp.AcctApplicationID, avp.Mbit, 0, datatype.Unsigned32(1001)))
-			sm.ServeDIAM(c, req)
+			// RFC 6733 §5.3.1 requires a complete CER. A rejected
+			// handshake would benchmark a lookup on an empty connection.
+			sm.ServeDIAM(c, regressionCER(b, testDict, 1001))
 			<-c.writes
+			if !savedApplicationOfferSupports(c, 1001) {
+				b.Fatal("advertised application was not saved")
+			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {

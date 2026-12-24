@@ -174,34 +174,27 @@ func absolute(name string, service bool) (string, error) {
 		if !datatype.DiameterIdentity(name).Valid() {
 			return "", ErrInvalid
 		}
-		return strings.ToLower(strings.TrimSuffix(name, ".")) + ".", nil
+		return dnsNameKey(name), nil
 	}
 	// RFC 6733 §5.2, as updated by RFC 8553 §2.2: service owner
 	// labels may contain underscores and are not Diameter identities.
-	for i := 0; i < len(name); i++ {
-		if name[i] >= 128 {
-			return "", ErrInvalid
-		}
-	}
-	if name == "" {
+	owner := strings.TrimSuffix(name, ".")
+	if len(owner) == 0 || len(owner) > 253 {
 		return "", ErrInvalid
 	}
-	name = strings.TrimSuffix(name, ".")
-	if len(name) == 0 || len(name) > 253 {
-		return "", ErrInvalid
-	}
-	for _, label := range strings.Split(name, ".") {
+	for label := range strings.SplitSeq(owner, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return "", ErrInvalid
 		}
-		for _, c := range []byte(label) {
+		for i := range len(label) {
+			c := label[i]
 			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
 				continue
 			}
 			return "", ErrInvalid
 		}
 	}
-	return strings.ToLower(name) + ".", nil
+	return dnsNameKey(name), nil
 }
 func identityName(name string) string { return strings.TrimSuffix(strings.ToLower(name), ".") }
 func earlier(a, b time.Time) time.Time {
@@ -218,7 +211,8 @@ func ttlDeadline(received time.Time, ttl uint32) time.Time {
 	return received.Add(time.Duration(ttl) * time.Second)
 }
 func appendNames(names []string, values ...string) []string {
-	next := slices.Clone(names)
+	next := make([]string, len(names), len(names)+len(values))
+	copy(next, names)
 	for _, value := range values {
 		name := identityName(value)
 		if !slices.Contains(next, name) {
@@ -236,9 +230,11 @@ type search struct {
 	queries int
 }
 type lookupResult struct {
-	records []Record
-	expires time.Time
-	names   []string
+	glue     []Record
+	received time.Time
+	records  []Record
+	expires  time.Time
+	names    []string
 }
 
 type budgetLimitError struct{}
@@ -272,7 +268,7 @@ func (s *search) query(name string, typ RRType) (Answer, error) {
 	if s.request.RequireAuthenticated && !a.Authenticated {
 		return Answer{}, ErrUnauthorized
 	}
-	if len(a.Records) > 1024 {
+	if len(a.Records) > maxDNSRecords {
 		return Answer{}, ErrLimit
 	}
 	if len(a.Records) > 0 && (a.ReceivedAt.IsZero() || a.ReceivedAt.After(s.d.cfg.Now())) {
@@ -287,21 +283,38 @@ func (s *search) lookup(name string, typ RRType, noAlias bool) (lookupResult, er
 	}
 	result := lookupResult{}
 	seen := make(map[string]bool)
+	var a Answer
+	inline := false
 	for len(seen) < s.d.cfg.MaxDepth {
 		if seen[name] {
 			return lookupResult{}, ErrLimit
 		}
 		seen[name] = true
 		result.names = appendNames(result.names, name)
-		a, err := s.query(name, typ)
-		if err != nil {
-			return lookupResult{}, err
+		if !inline {
+			a, err = s.query(name, typ)
+			if err != nil {
+				return lookupResult{}, err
+			}
 		}
 		var cn *Record
 		for _, r := range a.Records {
+			hint := typ == TypeSRV && (r.Type == TypeA || r.Type == TypeAAAA)
 			owner, err := absolute(r.Name, true)
 			if err != nil {
+				if hint {
+					continue // An unusable hint must not discard the SRV answer.
+				}
 				return lookupResult{}, err
+			}
+			// RFC 2782, Usage rules. Additional data is not covered by
+			// the AD bit (RFC 4035 §3.2.3). Only use same-realm hints
+			// when authenticated addresses are not required.
+			if hint && !s.request.RequireAuthenticated &&
+				(owner == s.realm || strings.HasSuffix(owner, "."+s.realm)) {
+				r.Name = owner
+				result.glue = append(result.glue, r)
+				result.received = a.ReceivedAt
 			}
 			if owner != name {
 				continue
@@ -334,18 +347,31 @@ func (s *search) lookup(name string, typ RRType, noAlias bool) (lookupResult, er
 			if !s.permitted(alias) {
 				return lookupResult{}, ErrUnauthorized
 			}
+			if seen[alias] {
+				return lookupResult{}, ErrLimit
+			}
+			// RFC 1034 §4.3.2 step 3a. Consume an included chain before
+			// sending another query, with the same per-owner checks.
+			inline = slices.ContainsFunc(a.Records, func(rr Record) bool {
+				return (rr.Type == typ || rr.Type == TypeCNAME) && dnsNameKey(rr.Name) == alias
+			})
+			if inline || a.RCode != RCodeNameError {
+				result.glue = nil
+				name = alias
+				continue
+			}
 			result.names = appendNames(result.names, alias)
 		}
-		if a.RCode == RCodeNameError || len(result.records) > 0 || cn == nil {
-			if len(result.records) == 0 {
-				result.expires = earlier(result.expires, a.NegativeExpiresAt)
-			}
-			if a.RCode == RCodeNameError && len(result.records) > 0 {
-				return lookupResult{}, ErrInvalid
-			}
-			return result, nil
+
+		// A zero negative TTL forbids caching the absence, not using it for
+		// this search (RFC 8767 §4, RFC 2308 §5).
+		if len(result.records) == 0 && a.NegativeExpiresAt.After(a.ReceivedAt) {
+			result.expires = earlier(result.expires, a.NegativeExpiresAt)
 		}
-		name = alias
+		if a.RCode == RCodeNameError && len(result.records) > 0 {
+			return lookupResult{}, ErrInvalid
+		}
+		return result, nil
 	}
 	return lookupResult{}, ErrLimit
 }
@@ -361,12 +387,30 @@ func parseService(text string) (service, error) {
 	if len(text) > 255 {
 		return service{}, ErrInvalid
 	}
-	fields := strings.Split(strings.ToLower(text), ":")
+	// RFC 6408 §3 limits the case-insensitive ABNF to ASCII.
+	for i := range len(text) {
+		if text[i] >= 128 {
+			return service{}, ErrInvalid
+		}
+	}
+	text = strings.ToLower(text)
+	// Compatibility spellings only (RFC 6408 §§4–5). Keep transport
+	// selection explicit and never let these override an application tag.
+	switch text {
+	case "aaa+d2t":
+		text = "aaa:diameter.tcp"
+	case "aaa+d2s":
+		text = "aaa:diameter.sctp"
+	case "aaas+d2t":
+		text = "aaa:diameter.tls.tcp"
+	case "aaas+d2s":
+		text = "aaa:diameter.dtls.sctp"
+	}
+	fields := strings.Split(text, ":")
 	parsed := service{}
 	if fields[0] == "aaa" {
 		parsed.diameter = true
-	} else if strings.HasPrefix(fields[0], "aaa+ap") {
-		id := strings.TrimPrefix(fields[0], "aaa+ap")
+	} else if id, ok := strings.CutPrefix(fields[0], "aaa+ap"); ok {
 		if id == "" || len(id) > 10 || len(id) > 1 && id[0] == '0' {
 			return service{}, ErrInvalid
 		}
@@ -447,6 +491,8 @@ func (s *search) walk(name string, data lookupResult, transport Transport, expir
 		if len(service.protocols) > 0 && !slices.Contains(service.protocols, transport) {
 			continue
 		}
+		// RFC 3403 §4.1 forbids both fields together. S-NAPTR
+		// uses only the replacement form (RFC 6408 §5).
 		if n.Regexp != "" {
 			failures = append(failures, ErrInvalid)
 			continue
@@ -470,7 +516,7 @@ func (s *search) walk(name string, data lookupResult, transport Transport, expir
 		case "s":
 			candidates, err = s.resolveSRV(target, transport, expiry, nextNames, *n)
 		case "a":
-			candidates, err = s.resolveHost(target, transport, defaultPort(transport), expiry, nextNames, *n, SRV{}, false)
+			candidates, err = s.resolveHost(target, transport, defaultPort(transport), expiry, nextNames, *n, SRV{}, nil)
 		default:
 			var next lookupResult
 			next, err = s.lookup(target, TypeNAPTR, false)
@@ -504,6 +550,8 @@ func (s *search) walk(name string, data lookupResult, transport Transport, expir
 	}
 	return result, nil
 }
+
+// RFC 6733 §2.1, Verified Erratum 3997.
 func defaultPort(transport Transport) uint16 {
 	if transport == TLS || transport == DTLS {
 		return 5868
@@ -527,13 +575,7 @@ func (s *search) resolveSRV(name string, transport Transport, expiry time.Time, 
 	var result []Candidate
 	var failures []error
 	for _, r := range ordered {
-		if r.SRV == nil {
-			return nil, ErrInvalid
-		}
 		v := r.SRV
-		if v.Target == "." {
-			return nil, ErrNoService
-		}
 		target, err := absolute(v.Target, false)
 		if err != nil {
 			failures = append(failures, err)
@@ -547,7 +589,7 @@ func (s *search) resolveSRV(name string, transport Transport, expiry time.Time, 
 			failures = append(failures, fmt.Errorf("%w: zero SRV port", ErrInvalid))
 			continue
 		}
-		candidates, err := s.resolveHost(target, transport, v.Port, expiry, appendNames(names, target), n, *v, true)
+		candidates, err := s.resolveHost(target, transport, v.Port, expiry, appendNames(names, target), n, *v, &data)
 		if errors.Is(err, ErrLimit) {
 			if s.d.cfg.AllowPartialOnLimit && isBudgetLimit(err) {
 				result = append(result, candidates...)
@@ -575,60 +617,77 @@ func (s *search) resolveSRV(name string, transport Transport, expiry time.Time, 
 	return result, nil
 }
 func (s *search) orderSRV(records []Record) ([]Record, error) {
-	records = slices.Clone(records)
+	// At most 1024 uint16 weights, so even the inclusive upper bound
+	// fits in a 32-bit int. Enforce the limit before summing or copying.
+	if len(records) > maxDNSRecords {
+		return nil, ErrLimit
+	}
 	for _, r := range records {
 		if r.SRV == nil {
 			return nil, ErrInvalid
 		}
+		// RFC 2782, Target. Do not query or admit a partial group
+		// before noticing an explicit service withdrawal.
+		if r.SRV.Target == "." {
+			return nil, ErrNoService
+		}
 	}
-	slices.SortStableFunc(records, func(a, b Record) int { return int(a.SRV.Priority) - int(b.SRV.Priority) })
-	ordered := make([]Record, 0, len(records))
-	for len(records) > 0 {
-		end := 1
-		for end < len(records) && records[end].SRV.Priority == records[0].SRV.Priority {
+	records = slices.Clone(records)
+	// RFC 2782, Priority and Weight. Removing a selected record leaves
+	// all remaining zero weights at the front of their priority group.
+	slices.SortStableFunc(records, func(a, b Record) int {
+		if a.SRV.Priority != b.SRV.Priority {
+			return int(a.SRV.Priority) - int(b.SRV.Priority)
+		}
+		if a.SRV.Weight == 0 || b.SRV.Weight == 0 {
+			return int(a.SRV.Weight) - int(b.SRV.Weight)
+		}
+		return 0
+	})
+	for rest := records; len(rest) > 0; {
+		end, total := 0, 0
+		for end < len(rest) && rest[end].SRV.Priority == rest[0].SRV.Priority {
+			total += int(rest[end].SRV.Weight)
 			end++
 		}
-		group := slices.Clone(records[:end])
-		records = records[end:]
+		group := rest[:end]
+		rest = rest[end:]
 		for len(group) > 0 {
-			slices.SortStableFunc(group, func(a, b Record) int {
-				if a.SRV.Weight == 0 && b.SRV.Weight != 0 {
-					return -1
-				}
-				if b.SRV.Weight == 0 && a.SRV.Weight != 0 {
-					return 1
-				}
-				return 0
-			})
-			total := 0
-			for _, r := range group {
-				total += int(r.SRV.Weight)
-			}
-			// RFC 2782 Weight: the draw includes both zero and total.
 			draw := s.d.randIntn(total + 1)
 			if draw < 0 || draw > total {
 				return nil, ErrInvalid
 			}
-			index := 0
-			sum := 0
 			for i, r := range group {
-				sum += int(r.SRV.Weight)
-				if sum >= draw {
-					index = i
+				draw -= int(r.SRV.Weight)
+				if draw <= 0 {
+					total -= int(r.SRV.Weight)
+					copy(group[1:i+1], group[:i])
+					group[0] = r
 					break
 				}
 			}
-			ordered = append(ordered, group[index])
-			group = slices.Delete(group, index, index+1)
+			group = group[1:]
 		}
 	}
-	return ordered, nil
+	return records, nil
 }
-func (s *search) resolveHost(host string, transport Transport, port uint16, expiry time.Time, names []string, n NAPTR, srv SRV, noAlias bool) ([]Candidate, error) {
+func (s *search) resolveHost(host string, transport Transport, port uint16, expiry time.Time, names []string, n NAPTR, srv SRV, source *lookupResult) ([]Candidate, error) {
 	var addresses []netip.Addr
 	var failures []error
 	for _, typ := range []RRType{TypeA, TypeAAAA} {
-		data, err := s.lookup(host, typ, noAlias)
+		var data lookupResult
+		if source != nil {
+			for _, rr := range source.glue {
+				if rr.Type == typ && rr.Name == host {
+					data.records = append(data.records, rr)
+					data.expires = earlier(data.expires, ttlDeadline(source.received, rr.TTL))
+				}
+			}
+		}
+		var err error
+		if len(data.records) == 0 {
+			data, err = s.lookup(host, typ, source != nil)
+		}
 		if err != nil {
 			if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrLimit) {
 				return nil, err
@@ -656,9 +715,6 @@ func (s *search) resolveHost(host string, transport Transport, port uint16, expi
 	if expiry.IsZero() {
 		return nil, ErrInvalid
 	}
-	ttl := expiry.Sub(s.d.cfg.Now())
-	if ttl < 0 {
-		ttl = 0
-	}
+	ttl := max(0, expiry.Sub(s.d.cfg.Now()))
 	return []Candidate{{Realm: s.request.Realm, ApplicationID: s.request.ApplicationID, Transport: transport, Host: identityName(host), Port: port, Addresses: addresses, Names: names, Order: n.Order, Preference: n.Preference, Priority: srv.Priority, Weight: srv.Weight, TTL: ttl, ExpiresAt: expiry}}, nil
 }
