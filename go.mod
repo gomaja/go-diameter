@@ -3,8 +3,8 @@ module github.com/gomaja/go-diameter
 go 1.26.0
 
 require (
-	github.com/gomaja/go-dtls-sctp v0.0.0-20261223065635-86f17142624d
-	github.com/gomaja/go-sctp v0.0.0-20261223064617-7f657bb482d7
+	github.com/gomaja/go-dtls-sctp v0.0.0-20261224170142-8d40a434fc44
+	github.com/gomaja/go-sctp v0.0.0-20261224165630-d5b2b921bb5f
 	golang.org/x/sys v0.51.0
 )
 
