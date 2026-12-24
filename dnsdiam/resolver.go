@@ -46,10 +46,11 @@ type dnsKey struct {
 	rrtype RRType
 }
 type dnsInFlight struct {
-	ready    chan struct{}
-	answer   Answer
-	err      error
-	canceled bool
+	ready   chan struct{}
+	answer  Answer
+	err     error
+	waiters int
+	cancel  context.CancelFunc
 }
 type dnsCacheEntry struct {
 	expiry[dnsKey]
@@ -183,14 +184,21 @@ func dnsServer(s string) (string, error) {
 
 // dnsNameKey folds only ASCII letters (RFC 4343 §§2–3).
 func dnsNameKey(name string) string {
-	name = strings.TrimSuffix(name, ".") + "."
-	b := []byte(name)
-	for i, c := range b {
-		if c >= 'A' && c <= 'Z' {
-			b[i] = c + ('a' - 'A')
+	if !strings.HasSuffix(name, ".") {
+		name += "."
+	}
+	for i := range len(name) {
+		if name[i] >= 'A' && name[i] <= 'Z' {
+			b := []byte(name)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
 		}
 	}
-	return string(b)
+	return name
 }
 
 func (r *dnsResolver) Lookup(ctx context.Context, name string, rrtype RRType) (Answer, error) {
@@ -203,7 +211,9 @@ func (r *dnsResolver) Lookup(ctx context.Context, name string, rrtype RRType) (A
 	if name == "" {
 		return Answer{}, fmt.Errorf("%w: empty DNS name", ErrInvalid)
 	}
-	name = strings.TrimSuffix(name, ".") + "."
+	if !strings.HasSuffix(name, ".") {
+		name += "."
+	}
 	if len(name) > 254 || !dnsutil.IsName(name) || strings.ContainsAny(name, "\x00\r\n\\") {
 		return Answer{}, fmt.Errorf("%w: invalid absolute DNS name", ErrInvalid)
 	}
@@ -213,89 +223,106 @@ func (r *dnsResolver) Lookup(ctx context.Context, name string, rrtype RRType) (A
 		return Answer{}, fmt.Errorf("%w: unsupported DNS record type %s", ErrInvalid, strconv.Itoa(int(rrtype)))
 	}
 	key := dnsKey{dnsNameKey(name), rrtype}
-	for {
-		r.mu.Lock()
-		now := r.now()
-		if flight, ok := r.inFlight[key]; ok {
-			ready := flight.ready
-			onWait := r.testOnWait
+	r.mu.Lock()
+	for flight := r.inFlight[key]; flight != nil; flight = r.inFlight[key] {
+		if flight.waiters == 0 {
+			// A canceled exchange still owns its slot until the socket
+			// closes. Wait for removal before admitting a fresh caller.
 			r.mu.Unlock()
-			if onWait != nil {
-				onWait()
-			}
 			select {
-			case <-ready:
-				// Share the completed leader result directly with every waiter
-				// (even for uncached positive answers), unless the leader failed
-				// solely due to its own context cancellation.
-				if flight.canceled {
-					continue
-				}
-				return cloneDNSAnswer(flight.answer), flight.err
 			case <-ctx.Done():
 				return Answer{}, ctx.Err()
+			case <-flight.ready:
+				r.mu.Lock()
+				continue
 			}
 		}
-		r.expireFailuresLocked(now)
-		if f := r.failCache[key]; f != nil {
-			r.mu.Unlock()
-			return Answer{}, f.err
-		}
-		if elem := r.cache[key]; elem != nil {
-			entry := elem.Value.(*dnsCacheEntry)
-			if now.Before(entry.expires) {
-				r.lru.MoveToFront(elem)
-				a := cloneDNSAnswer(entry.answer)
-				r.mu.Unlock()
-				return a, nil
-			}
-			r.removeNegativeLocked(elem)
-		}
-		// Reserve a protected failure slot for every admitted exchange
-		// (RFC 9520 §3.2). Never evict a live failure to make room.
-		if len(r.inFlight) >= r.maxInFlight || len(r.failCache)+len(r.inFlight) >= r.maxCache {
-			r.mu.Unlock()
-			return Answer{}, fmt.Errorf("%w: %w", ErrDNS, ErrLimit)
-		}
-		flight := &dnsInFlight{ready: make(chan struct{})}
-		r.inFlight[key] = flight
+		flight.waiters++
+		onWait := r.testOnWait
 		r.mu.Unlock()
+		if onWait != nil {
+			onWait()
+		}
+		return r.wait(ctx, key, flight)
+	}
+	now := r.now()
+	r.expireFailuresLocked(now)
+	if f := r.failCache[key]; f != nil {
+		r.mu.Unlock()
+		return Answer{}, f.err
+	}
+	if elem := r.cache[key]; elem != nil {
+		entry := elem.Value.(*dnsCacheEntry)
+		if now.Before(entry.expires) {
+			r.lru.MoveToFront(elem)
+			a := entry.answer
+			r.mu.Unlock()
+			return cloneDNSAnswer(a), nil
+		}
+		r.removeNegativeLocked(elem)
+	}
+	// Reserve a protected failure slot for every admitted exchange
+	// (RFC 9520 §3.2). Never evict a live failure to make room.
+	if len(r.inFlight) >= r.maxInFlight || len(r.failCache)+len(r.inFlight) >= r.maxCache {
+		r.mu.Unlock()
+		return Answer{}, fmt.Errorf("%w: %w", ErrDNS, ErrLimit)
+	}
+	// Caller deadlines govern individual waits. The exchange has its
+	// own per-attempt timeout and lives until its last waiter leaves.
+	shared, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	flight := &dnsInFlight{ready: make(chan struct{}), waiters: 1, cancel: cancel}
+	r.inFlight[key] = flight
+	r.mu.Unlock()
+	go r.resolve(shared, key, name, flight)
+	return r.wait(ctx, key, flight)
+}
 
-		a, e := r.lookup(ctx, name, rrtype)
-		leaderCanceled := e != nil && ctx.Err() != nil
-		expires := a.NegativeExpiresAt
-		// A cached negative response cannot extend its accompanying alias lifetimes
-		// (RFC 1034 §3.2.1; RFC 6604 §3 preserves final-cycle NXDOMAIN).
-		if !expires.IsZero() {
-			for _, rr := range a.Records {
-				deadline := a.ReceivedAt.Add(time.Duration(rr.TTL) * time.Second)
-				if deadline.Before(expires) {
-					expires = deadline
-				}
-			}
+func (r *dnsResolver) wait(ctx context.Context, key dnsKey, flight *dnsInFlight) (Answer, error) {
+	select {
+	case <-flight.ready:
+		if err := ctx.Err(); err != nil {
+			return Answer{}, err
 		}
-		if e != nil && !leaderCanceled {
-			// RFC 9520 §3.2: hold resolution failures for at least one second;
-			// matching outgoing resolution is suppressed until this deadline.
-			expires = r.now().Add(time.Second)
-		}
+		return cloneDNSAnswer(flight.answer), flight.err
+	case <-ctx.Done():
 		r.mu.Lock()
-		delete(r.inFlight, key)
-		flight.canceled = leaderCanceled
-		if !leaderCanceled {
-			flight.answer = cloneDNSAnswer(a)
-			flight.err = e
+		flight.waiters--
+		last := flight.waiters == 0 && r.inFlight[key] == flight
+		if last {
+			flight.cancel()
 		}
-		if !leaderCanceled && !expires.IsZero() && r.now().Before(expires) {
-			if e != nil {
-				r.putFailLocked(key, e, expires)
-			} else {
-				r.putNegCacheLocked(key, cloneDNSAnswer(a), expires)
-			}
-		}
-		close(flight.ready)
 		r.mu.Unlock()
-		return a, e
+		if last {
+			<-flight.ready
+		}
+		return Answer{}, ctx.Err()
+	}
+}
+
+func (r *dnsResolver) resolve(ctx context.Context, key dnsKey, name string, flight *dnsInFlight) {
+	defer flight.cancel()
+	a, err := r.lookup(ctx, name, key.rrtype)
+	expires := a.NegativeExpiresAt
+	// A negative answer cannot extend its aliases (RFC 1034 §3.2.1,
+	// RFC 6604 §3). Keep the original SOA deadline in the answer.
+	if !expires.IsZero() {
+		for _, rr := range a.Records {
+			expires = earlier(expires, ttlDeadline(a.ReceivedAt, rr.TTL))
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	defer close(flight.ready)
+	delete(r.inFlight, key)
+	if flight.waiters == 0 {
+		return // Caller cancellation must not create a failure hold.
+	}
+	flight.answer, flight.err = a, err
+	if err != nil {
+		// RFC 9520 §3.2 requires at least a one-second failure hold.
+		r.putFailLocked(key, err, r.now().Add(time.Second))
+	} else if !expires.IsZero() && r.now().Before(expires) {
+		r.putNegCacheLocked(key, a, expires)
 	}
 }
 
@@ -499,6 +526,33 @@ func (r *dnsResolver) convert(m *dns.Msg, rrtype RRType) (Answer, error) {
 		}
 		a.Records = append(a.Records, rr)
 	}
+	// RFC 2782, Target and Usage rules. Additional data is a hint for
+	// this response only. Never include it in an authenticated answer
+	// (RFC 4035 §3.2.3) or pass unrelated owners to discovery.
+	if rrtype == TypeSRV && hasRequested && m.Rcode == dns.RcodeSuccess && !a.Authenticated && len(m.Extra) > 0 {
+		targets := make(map[string]bool)
+		for _, rr := range a.Records {
+			if rr.SRV != nil && rr.SRV.Target != "." {
+				targets[dnsNameKey(rr.SRV.Target)] = true
+			}
+		}
+		for _, raw := range m.Extra {
+			h := raw.Header()
+			if h.Class != dns.ClassINET || !targets[dnsNameKey(h.Name)] {
+				continue
+			}
+			rr := Record{Name: h.Name, TTL: dnsTTL(h.TTL)}
+			switch v := raw.(type) {
+			case *dns.A:
+				rr.Type, rr.Address = TypeA, v.Addr
+			case *dns.AAAA:
+				rr.Type, rr.Address = TypeAAAA, v.Addr
+			default:
+				continue
+			}
+			a.Records = append(a.Records, rr)
+		}
+	}
 	if m.Rcode == dns.RcodeNameError || !hasRequested {
 		// RFC 2308 §§2.1–2.2 distinguishes negative answers from
 		// referrals. This stub requires a complete answer from an
@@ -526,12 +580,9 @@ func (r *dnsResolver) convert(m *dns.Msg, rrtype RRType) (Answer, error) {
 		for _, raw := range m.Ns {
 			if soa, ok := raw.(*dns.SOA); ok && soa.Hdr.Class == dns.ClassINET {
 				ttl := min(dnsTTL(soa.Hdr.TTL), dnsTTL(soa.Minttl))
-				if ttl > 0 {
-					expiry := a.ReceivedAt.Add(time.Duration(ttl) * time.Second)
-					if a.NegativeExpiresAt.IsZero() || expiry.Before(a.NegativeExpiresAt) {
-						a.NegativeExpiresAt = expiry
-					}
-				}
+				// Zero expires immediately, even if another SOA has a
+				// longer TTL (RFC 2181 §§5.2, 8).
+				a.NegativeExpiresAt = earlier(a.NegativeExpiresAt, ttlDeadline(a.ReceivedAt, ttl))
 			}
 		}
 	}

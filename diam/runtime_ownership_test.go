@@ -32,7 +32,7 @@ type testRuntimeWrapper struct {
 	next Handler
 }
 
-func (w testRuntimeWrapper) ServeDIAM(Conn, *Message) {}
+func (w testRuntimeWrapper) ServeDIAM(Conn, *Message)  {}
 func (w testRuntimeWrapper) DiameterRuntime() *Runtime { return w.rt }
 func (w testRuntimeWrapper) Unwrap() Handler           { return w.next }
 

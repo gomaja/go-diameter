@@ -15,6 +15,7 @@ import (
 	"github.com/gomaja/go-diameter/diam/dict"
 	"github.com/gomaja/go-diameter/diam/dict/creditcontrol"
 	"github.com/gomaja/go-diameter/diam/sm"
+	"github.com/gomaja/go-diameter/diam/sm/smpeer"
 )
 
 // BenchmarkInboundMessages measures an admitted connection through the public
@@ -43,8 +44,10 @@ func benchmarkInboundMessages(b *testing.B, side, exchange string) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	admitted := make(chan diam.Conn, 1)
 	machine, err := sm.New(&sm.Settings{
-		OriginHost: "local.example", OriginRealm: "example", VendorID: 13,
+		OnHandshake: func(c diam.Conn, _ *smpeer.Metadata) { admitted <- c },
+		OriginHost:  "local.example", OriginRealm: "example", VendorID: 13,
 		ProductName: "benchmark", Dict: dictionary,
 		AuthApplicationID: []*diam.AVP{diam.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(4))},
 		EnableWatchdog:    true, WatchdogInterval: time.Hour,
@@ -64,15 +67,27 @@ func benchmarkInboundMessages(b *testing.B, side, exchange string) {
 	})
 	machine.HandleFunc("RAA", func(_ diam.Conn, _ *diam.Message) { delivered <- struct{}{} })
 	peer := messageCostPeer(b, machine, dictionary, side)
+	var local diam.Conn
+	select {
+	case local = <-admitted:
+	case <-time.After(5 * time.Second):
+		b.Fatal("handshake did not admit the connection")
+	}
+	origin, destination := "peer.example", "local.example"
+	if exchange == "ApplicationAnswer" {
+		origin, destination = destination, origin
+	}
 	message := diam.NewMessage(diam.ReAuth, diam.RequestFlag|diam.ProxiableFlag, 4, 3, 4, dictionary)
 	message.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String("benchmark;1")))
-	addMessageCostIdentity(message, "peer.example")
+	addMessageCostIdentity(message, origin)
 	message.AddAVP(diam.NewAVP(avp.DestinationRealm, avp.Mbit, 0, datatype.DiameterIdentity("example")))
-	message.AddAVP(diam.NewAVP(avp.DestinationHost, avp.Mbit, 0, datatype.DiameterIdentity("local.example")))
+	message.AddAVP(diam.NewAVP(avp.DestinationHost, avp.Mbit, 0, datatype.DiameterIdentity(destination)))
 	message.AddAVP(diam.NewAVP(avp.AuthApplicationID, avp.Mbit, 0, datatype.Unsigned32(4)))
 	message.AddAVP(diam.NewAVP(avp.ReAuthRequestType, avp.Mbit, 0, datatype.Enumerated(0)))
+	var request *diam.Message
 	switch exchange {
 	case "ApplicationAnswer":
+		request = message
 		message = message.Answer(diam.Success)
 		message.AddAVP(diam.NewAVP(avp.SessionID, avp.Mbit, 0, datatype.UTF8String("benchmark;1")))
 		addMessageCostIdentity(message, "peer.example")
@@ -84,10 +99,20 @@ func benchmarkInboundMessages(b *testing.B, side, exchange string) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	deadline := time.NewTimer(10 * time.Minute)
+	deadline := time.NewTimer(time.Minute)
 	defer deadline.Stop()
 	// Warm the admitted path before measurement, including lazy reader buffers.
 	exchangeMessage := func() {
+		if request != nil {
+			// RFC 6733 §§3, 6.2.1. Send a matching request on the
+			// admitted connection before returning each answer.
+			if _, err := request.WriteTo(local); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := diam.ReadMessage(peer, dictionary); err != nil {
+				b.Fatal(err)
+			}
+		}
 		if n, err := peer.Write(wire); err != nil || n != len(wire) {
 			b.Fatalf("write = %d, %v; want %d bytes", n, err, len(wire))
 		}

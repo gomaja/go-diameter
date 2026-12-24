@@ -67,6 +67,13 @@ func (s DiameterURI) Parse() (*ParsedDiameterURI, error) {
 }
 
 func parseDiameterURIParams(params, full string, p *ParsedDiameterURI) error {
+	// RFC 6733 §4.3.1 and RFC 5234 §2.3 use case-insensitive ASCII
+	// literals. Unicode case folding can turn non-ASCII text into a match.
+	for i := range len(params) {
+		if params[i] >= 128 {
+			return fmt.Errorf("diamuri: non-ASCII parameter in %q", full)
+		}
+	}
 	seenTransport := false
 	seenProtocol := false
 	for rest := params; ; {

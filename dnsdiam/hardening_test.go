@@ -760,9 +760,7 @@ func TestResolverSharesInFlightPositiveLookupAndHandlesLeaderCancel(t *testing.T
 		var wg sync.WaitGroup
 		errs := make(chan error, callers)
 		for range callers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				ans, err := r.Lookup(context.Background(), "shared.example.test", TypeA)
 				if err != nil {
 					errs <- err
@@ -771,7 +769,7 @@ func TestResolverSharesInFlightPositiveLookupAndHandlesLeaderCancel(t *testing.T
 				if len(ans.Records) != 1 || ans.Records[0].Address.String() != "192.0.2.10" {
 					errs <- errors.New("unexpected answer")
 				}
-			}()
+			})
 		}
 		<-entered
 		for range callers - 1 {
@@ -801,13 +799,13 @@ func TestResolverSharesInFlightPositiveLookupAndHandlesLeaderCancel(t *testing.T
 			if n == 1 {
 				close(firstEntered)
 				<-firstRelease
-				return nil
 			}
 			r := reply(q)
 			r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 60}, A: rdata.A{Addr: netip.MustParseAddr("192.0.2.11")}}}
 			return r
 		})
-		defer close(firstRelease)
+		release := sync.OnceFunc(func() { close(firstRelease) })
+		defer release()
 		r := adapter(t, addr, DNSConfig{Network: "tcp"})
 		waiterAttached := make(chan struct{}, 1)
 		r.(*dnsResolver).testOnWait = func() { waiterAttached <- struct{}{} }
@@ -839,10 +837,14 @@ func TestResolverSharesInFlightPositiveLookupAndHandlesLeaderCancel(t *testing.T
 		if err := <-leaderDone; !errors.Is(err, context.Canceled) {
 			t.Fatalf("leader err = %v, want Canceled", err)
 		}
+		release()
 		select {
 		case err := <-waiterErr:
 			t.Fatalf("live waiter inherited leader cancellation: %v", err)
 		case ans := <-waiterDone:
+			if got := queries.Load(); got != 1 {
+				t.Fatalf("leader cancellation restarted shared exchange: %d queries", got)
+			}
 			if len(ans.Records) != 1 || ans.Records[0].Address.String() != "192.0.2.11" {
 				t.Fatalf("waiter answer = %+v", ans)
 			}

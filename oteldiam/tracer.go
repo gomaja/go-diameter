@@ -111,7 +111,7 @@ func WithMeterProvider(mp metric.MeterProvider) Option {
 // WithExtract configures an optional trace-context extraction hook called on
 // inbound messages in ServeDIAM before starting the message span, allowing
 // deployments that carry trace propagation metadata in Diameter AVPs to link
-// remote parent contexts.
+// remote parent contexts. A nil result preserves the message context.
 func WithExtract(fn func(context.Context, *diam.Message) context.Context) Option {
 	return func(c *config) { c.extract = fn }
 }
@@ -319,6 +319,13 @@ func (t *Tracer) WrapHandlerFunc(f diam.HandlerFunc) diam.HandlerFunc {
 // method itself), and so are the logging pipeline and the span pipeline that
 // span.End runs, such as a synchronous exporter.
 func (t *Tracer) ServeDIAM(c diam.Conn, m *diam.Message) {
+	if t.h == nil {
+		return
+	}
+	if m == nil || m.Header == nil {
+		t.h.ServeDIAM(c, m)
+		return
+	}
 	started := time.Now()
 	ctx, span, info := t.start(c, m)
 	var obs *observingConn
@@ -357,7 +364,7 @@ func (t *Tracer) ServeDIAM(c diam.Conn, m *diam.Message) {
 			if hasAnsCode {
 				resKey, resCode, hasRes = ansKey, ansCode, true
 			}
-			mAttrs := buildMetricAttrs(info.appID, info.cmdCode, info.metricCmdName, info.metricKnownCmd, true, info.request, resKey, resCode, hasRes, writeErr, panicked, "")
+			mAttrs := buildMetricAttrs(info.appID, info.cmdCode, info.cmdName, info.metricKnownCmd, true, info.request, resKey, resCode, hasRes, writeErr, panicked, "")
 			t.recordServerMetrics(ctx, time.Since(started), mAttrs)
 		}
 		if panicked {
@@ -386,17 +393,17 @@ func (t *Tracer) Send(ctx context.Context, sender Sender, req *diam.Message) (an
 	}
 	started := time.Now()
 	h := *req.Header
-	cmdName, hasCmdName := resolveCommandName(req, h.ApplicationID, h.CommandCode)
-	metricCmdName, metricKnownCmd := resolveMetricCommand(req, h.ApplicationID, h.CommandCode)
+	cmdName, hasCmdName, metricKnownCmd := t.command(req)
 	spanName := "Unknown-Request"
 	if hasCmdName {
 		spanName = cmdName + "-Request"
 	}
-	spanAttrs := []attribute.KeyValue{
+	spanAttrs := make([]attribute.KeyValue, 0, 4)
+	spanAttrs = append(spanAttrs,
 		ApplicationIDKey.Int64(int64(h.ApplicationID)),
 		CommandCodeKey.Int64(int64(h.CommandCode)),
 		CommandRequestKey.Bool(true),
-	}
+	)
 	if hasCmdName {
 		spanAttrs = append(spanAttrs, CommandNameKey.String(cmdName))
 	}
@@ -422,7 +429,7 @@ func (t *Tracer) Send(ctx context.Context, sender Sender, req *diam.Message) (an
 			if emptyResp {
 				extraErr = "empty_response"
 			}
-			mAttrs := buildMetricAttrs(h.ApplicationID, h.CommandCode, metricCmdName, metricKnownCmd, false, false, resKey, resCode, hasResCode, err, panicked, extraErr)
+			mAttrs := buildMetricAttrs(h.ApplicationID, h.CommandCode, cmdName, metricKnownCmd, false, false, resKey, resCode, hasResCode, err, panicked, extraErr)
 			t.recordClientMetrics(ctx, time.Since(started), mAttrs)
 		}
 		if panicked {
@@ -449,9 +456,11 @@ func (t *Tracer) Send(ctx context.Context, sender Sender, req *diam.Message) (an
 
 	// RFC 6733 §3. A manager assigns the identifier on its private
 	// request, including when a transmitted request never gets an answer.
-	ctx = peer.WithRequestAdmission(ctx, func(id uint32) {
-		span.SetAttributes(EndToEndIDKey.Int64(int64(id)))
-	})
+	if span.IsRecording() {
+		ctx = peer.WithRequestAdmission(ctx, func(id uint32) {
+			span.SetAttributes(EndToEndIDKey.Int64(int64(id)))
+		})
+	}
 	ans, err = sender.Send(ctx, sendReq)
 	if err != nil {
 		if d, ok := writeDelivery(err); ok {
@@ -467,14 +476,20 @@ func (t *Tracer) Send(ctx context.Context, sender Sender, req *diam.Message) (an
 		span.SetStatus(codes.Error, "empty response")
 		return nil, nil
 	}
-	if ans.Header != nil {
+	if !span.IsRecording() && t.metrics == nil {
+		return ans, nil
+	}
+	if ans.Header != nil && span.IsRecording() {
 		span.SetAttributes(EndToEndIDKey.Int64(int64(ans.Header.EndToEndID)))
 	}
 	if k, code, ok := result(ans); ok {
 		resKey, resCode, hasResCode = k, code, true
+		if !span.IsRecording() {
+			return ans, nil
+		}
 		span.SetAttributes(k.Int64(int64(code)))
 		if code >= 3000 {
-			errType := strconv.FormatUint(uint64(code), 10)
+			errType := resultErrorType(code)
 			span.SetAttributes(semconv.ErrorTypeKey.String(errType))
 			span.SetStatus(codes.Error, "Diameter result "+errType)
 		}
@@ -592,6 +607,15 @@ func appendResultMetricAttrs(attrs []attribute.KeyValue, key attribute.Key, code
 		attrs = append(attrs, ResultCodeKey.Int64(int64(code)))
 	}
 	return append(attrs, ResultClassKey.String(resultClass(code)))
+}
+
+// Keep exact wire values on the result attribute, but bound error.type
+// even for nonstandard and experimental results (RFC 6733 §§7.1, 7.7).
+func resultErrorType(code uint32) string {
+	if isStandardResultCode(code) {
+		return strconv.FormatUint(uint64(code), 10)
+	}
+	return resultClass(code)
 }
 
 func resultClass(code uint32) string {
@@ -860,7 +884,7 @@ func (c *observingConn) recordObservation(resKey attribute.Key, resCode uint32, 
 		c.span.SetAttributes(semconv.ErrorTypeKey.String(classify(effErr)))
 		c.span.SetStatus(codes.Error, effErr.Error())
 	} else if hasResCode && resCode >= 3000 {
-		failure := strconv.FormatUint(uint64(resCode), 10)
+		failure := resultErrorType(resCode)
 		c.span.SetAttributes(semconv.ErrorTypeKey.String(failure))
 		c.span.SetStatus(codes.Error, "Diameter result "+failure)
 	}
@@ -967,8 +991,6 @@ type spanInfo struct {
 	appID          uint32
 	cmdCode        uint32
 	cmdName        string
-	hasCmdName     bool
-	metricCmdName  string
 	metricKnownCmd bool
 	request        bool
 	resKey         attribute.Key
@@ -977,44 +999,20 @@ type spanInfo struct {
 	failure        string
 }
 
-func resolveCommandName(m *diam.Message, appID, code uint32) (string, bool) {
-	if snap := m.DictionarySnapshot(); snap != nil {
-		if cmd, err := snap.FindCommand(appID, code); err == nil {
-			return cmd.Name, true
-		}
-		return "", false
+// Use a single pinned snapshot and avoid formatting errors for misses.
+// A base command may name a span for an unknown application, but that
+// application's numeric ID must never become a metric label.
+func (t *Tracer) command(m *diam.Message) (name string, known, metricKnown bool) {
+	snap := m.DictionarySnapshot()
+	cmd, ok := snap.Command(m.Header.ApplicationID, m.Header.CommandCode)
+	if !ok {
+		return "", false, false
 	}
-	if d := m.Dictionary(); d != nil {
-		if cmd, err := d.FindCommand(appID, code); err == nil {
-			return cmd.Name, true
-		}
+	if t.metrics != nil {
+		_, err := snap.App(m.Header.ApplicationID)
+		metricKnown = err == nil
 	}
-	return "", false
-}
-
-// resolveMetricCommand requires appID itself to be defined in the dictionary
-// (in addition to FindCommand succeeding) so unknown/untrusted application IDs
-// paired with base commands collapse into the bounded "unknown" metric bucket
-// rather than emitting arbitrary numeric application IDs.
-func resolveMetricCommand(m *diam.Message, appID, code uint32) (string, bool) {
-	if snap := m.DictionarySnapshot(); snap != nil {
-		if _, err := snap.App(appID); err != nil {
-			return "", false
-		}
-		if cmd, err := snap.FindCommand(appID, code); err == nil {
-			return cmd.Name, true
-		}
-		return "", false
-	}
-	if d := m.Dictionary(); d != nil {
-		if _, err := d.App(appID); err != nil {
-			return "", false
-		}
-		if cmd, err := d.FindCommand(appID, code); err == nil {
-			return cmd.Name, true
-		}
-	}
-	return "", false
+	return cmd.Name, true, metricKnown
 }
 
 // start starts the span of m, received on c.
@@ -1026,21 +1024,21 @@ func (t *Tracer) start(c diam.Conn, m *diam.Message) (context.Context, trace.Spa
 		cmdCode: h.CommandCode,
 		request: request,
 	}
-	attrs := []attribute.KeyValue{
+	attrs := make([]attribute.KeyValue, 0, 9)
+	attrs = append(attrs,
 		ApplicationIDKey.Int64(int64(h.ApplicationID)),
 		CommandCodeKey.Int64(int64(h.CommandCode)),
 		CommandRequestKey.Bool(request),
 		HopByHopIDKey.Int64(int64(h.HopByHopID)),
 		EndToEndIDKey.Int64(int64(h.EndToEndID)),
-	}
+	)
 	name := "Unknown"
-	if cmdName, ok := resolveCommandName(m, h.ApplicationID, h.CommandCode); ok {
+	cmdName, known, metricKnown := t.command(m)
+	if known {
 		name = cmdName
-		info.cmdName = cmdName
-		info.hasCmdName = true
+		info.cmdName, info.metricKnownCmd = cmdName, metricKnown
 		attrs = append(attrs, CommandNameKey.String(cmdName))
 	}
-	info.metricCmdName, info.metricKnownCmd = resolveMetricCommand(m, h.ApplicationID, h.CommandCode)
 	kind := trace.SpanKindServer
 	if request {
 		name += "-Request"
@@ -1055,7 +1053,7 @@ func (t *Tracer) start(c diam.Conn, m *diam.Message) (context.Context, trace.Spa
 			// (RFC 6733 §7.1). §7.7 recommends the same classes for
 			// vendor-specific codes.
 			if code >= 3000 {
-				info.failure = strconv.FormatUint(uint64(code), 10)
+				info.failure = resultErrorType(code)
 				attrs = append(attrs, semconv.ErrorTypeKey.String(info.failure))
 			}
 		}
@@ -1063,10 +1061,12 @@ func (t *Tracer) start(c diam.Conn, m *diam.Message) (context.Context, trace.Spa
 	if c != nil {
 		attrs = append(attrs, peerAttrs(c.RemoteAddr())...)
 	}
-	attrs = append(attrs, t.inboundAttrs(c, m)...)
+	attrs = t.appendInboundAttrs(attrs, c, m)
 	parentCtx := m.Context()
 	if t.extract != nil {
-		parentCtx = t.extract(parentCtx, m)
+		if extracted := t.extract(parentCtx, m); extracted != nil {
+			parentCtx = extracted
+		}
 	}
 	ctx, span := t.tracer.Start(parentCtx, name, trace.WithSpanKind(kind), trace.WithAttributes(attrs...))
 	if info.failure != "" {
@@ -1079,22 +1079,32 @@ func (t *Tracer) start(c diam.Conn, m *diam.Message) (context.Context, trace.Spa
 // or, when it has none, the Experimental-Result-Code inside its
 // Experimental-Result (§§7.6, 7.7), with the key that records it.
 func result(m *diam.Message) (attribute.Key, uint32, bool) {
-	if code, ok := unsigned32(m, diam.AVPRef{Code: avp.ResultCode}); ok {
+	// Only the IETF namespace is eligible (RFC 6733 §4.1). Scan
+	// top-level AVPs before inspecting any Experimental-Result group.
+	if code, ok := firstUnsigned32(m.AVP, avp.ResultCode); ok {
 		return ResultCodeKey, code, true
 	}
-	code, ok := unsigned32(m, diam.AVPRef{Code: avp.ExperimentalResult}, diam.AVPRef{Code: avp.ExperimentalResultCode})
-	return ExperimentalResultCodeKey, code, ok
+	for _, a := range m.AVP {
+		if a == nil || a.Code != avp.ExperimentalResult || a.VendorID != 0 || a.Flags&avp.Vbit != 0 {
+			continue
+		}
+		if group, ok := a.Data.(*diam.GroupedAVP); ok && group != nil {
+			if code, ok := firstUnsigned32(group.AVP, avp.ExperimentalResultCode); ok {
+				return ExperimentalResultCodeKey, code, true
+			}
+		}
+	}
+	return ExperimentalResultCodeKey, 0, false
 }
 
-// unsigned32 returns the value of the first AVP at path in m, if it is an
-// Unsigned32.
-func unsigned32(m *diam.Message, path ...diam.AVPRef) (uint32, bool) {
-	avps := m.FindAVPsWithPath(path...)
-	if len(avps) == 0 {
-		return 0, false
+func firstUnsigned32(avps []*diam.AVP, code uint32) (uint32, bool) {
+	for _, a := range avps {
+		if a != nil && a.Code == code && a.VendorID == 0 && a.Flags&avp.Vbit == 0 {
+			v, ok := a.Data.(datatype.Unsigned32)
+			return uint32(v), ok
+		}
 	}
-	v, ok := avps[0].Data.(datatype.Unsigned32)
-	return uint32(v), ok
+	return 0, false
 }
 
 // peerAttrs records addr when it is a single IP address and port. A

@@ -140,14 +140,7 @@ func swxWireFlags(t *testing.T, must string) uint8 {
 	return flags
 }
 
-func swxFindAVP(t *testing.T, name string, parsers ...*dict.Parser) *dict.AVP {
-	var testDict *dict.Parser
-	if len(parsers) > 0 {
-		testDict = parsers[0]
-	} else {
-		testDict = newTestDictionary(swx.Dictionary())
-	}
-
+func swxFindAVP(t *testing.T, name string, testDict *dict.Parser) *dict.AVP {
 	t.Helper()
 	a, err := testDict.FindAVPByName(swxWireAppID, name)
 	if err == nil {
@@ -170,7 +163,7 @@ func swxFindAVP(t *testing.T, name string, parsers ...*dict.Parser) *dict.AVP {
 	return nil
 }
 
-func swxSampleData(t *testing.T, a *dict.AVP, depth int) datatype.Type {
+func swxSampleData(t *testing.T, testDict *dict.Parser, a *dict.AVP, depth int) datatype.Type {
 	t.Helper()
 	if depth > 12 {
 		t.Fatalf("unexpected grouped recursion at %s", a.Name)
@@ -190,8 +183,8 @@ func swxSampleData(t *testing.T, a *dict.AVP, depth int) datatype.Type {
 				count = 1
 			}
 			for i := 0; i < count; i++ {
-				child := swxFindAVP(t, r.AVP)
-				g.AVP = append(g.AVP, NewAVP(child.Code, swxWireFlags(t, child.Must)&^swxWireFlags(t, r.MustNot), child.VendorID, swxSampleData(t, child, depth+1)))
+				child := swxFindAVP(t, r.AVP, testDict)
+				g.AVP = append(g.AVP, NewAVP(child.Code, swxWireFlags(t, child.Must)&^swxWireFlags(t, r.MustNot), child.VendorID, swxSampleData(t, testDict, child, depth+1)))
 			}
 		}
 		return g
@@ -247,7 +240,7 @@ func TestSWxAVPWireRoundTrip(t *testing.T) {
 			if a.Data.TypeName != want.Type {
 				t.Fatalf("type %s, want %s", a.Data.TypeName, want.Type)
 			}
-			data := swxSampleData(t, a, 0)
+			data := swxSampleData(t, testDict, a, 0)
 			m := NewRequest(303, swxWireAppID, testDict)
 			if _, err := m.NewAVPByName(a.Name, swxWireFlags(t, a.Must), data); err != nil {
 				t.Fatal(err)
@@ -269,14 +262,7 @@ func TestSWxAVPWireRoundTrip(t *testing.T) {
 	}
 }
 
-func swxCommandMessage(t *testing.T, spec swxWireCommandSpec, parsers ...*dict.Parser) *Message {
-	var testDict *dict.Parser
-	if len(parsers) > 0 {
-		testDict = parsers[0]
-	} else {
-		testDict = newTestDictionary(swx.Dictionary())
-	}
-
+func swxCommandMessage(t *testing.T, spec swxWireCommandSpec, testDict *dict.Parser) *Message {
 	t.Helper()
 	flags := uint8(0)
 	if spec.Proxiable {
@@ -292,7 +278,7 @@ func swxCommandMessage(t *testing.T, spec swxWireCommandSpec, parsers ...*dict.P
 		}
 		for i := 0; i < rule.Min; i++ {
 			a := swxFindAVP(t, rule.Name, testDict)
-			m.AddAVP(NewAVP(a.Code, swxWireFlags(t, a.Must)&^swxWireFlags(t, rule.MustNot), a.VendorID, swxSampleData(t, a, 0)))
+			m.AddAVP(NewAVP(a.Code, swxWireFlags(t, a.Must)&^swxWireFlags(t, rule.MustNot), a.VendorID, swxSampleData(t, testDict, a, 0)))
 		}
 	}
 	setCommandApplicationIDs(m)
@@ -370,13 +356,13 @@ func TestSWxCommandWireAndBoundaries(t *testing.T) {
 					}
 				}
 				for ; count < *rule.Max; count++ {
-					m.AddAVP(NewAVP(a.Code, swxWireFlags(t, a.Must)&^swxWireFlags(t, rule.MustNot), a.VendorID, swxSampleData(t, a, 0)))
+					m.AddAVP(NewAVP(a.Code, swxWireFlags(t, a.Must)&^swxWireFlags(t, rule.MustNot), a.VendorID, swxSampleData(t, testDict, a, 0)))
 				}
 				if err := m.ValidateOutgoing(); err != nil {
 					t.Fatalf("%s at maximum %d: %v", rule.Name, *rule.Max, err)
 				}
 				for ; count <= *rule.Max; count++ {
-					m.AddAVP(NewAVP(a.Code, swxWireFlags(t, a.Must)&^swxWireFlags(t, rule.MustNot), a.VendorID, swxSampleData(t, a, 0)))
+					m.AddAVP(NewAVP(a.Code, swxWireFlags(t, a.Must)&^swxWireFlags(t, rule.MustNot), a.VendorID, swxSampleData(t, testDict, a, 0)))
 				}
 				if err := m.Validate(); err == nil || err.ResultCode != AVPOccursTooManyTimes {
 					t.Errorf("too many %s (max %d): %v", rule.Name, *rule.Max, err)
@@ -444,7 +430,7 @@ func TestSWxGroupedBoundaries(t *testing.T) {
 				return validateAVPs(items, definition.Data.Rule, swxWireAppID, testDict.Snapshot())
 			}
 			fresh := func() []*AVP {
-				return swxSampleData(t, definition, 0).(*GroupedAVP).AVP
+				return swxSampleData(t, testDict, definition, 0).(*GroupedAVP).AVP
 			}
 			if err := check(fresh()); err != nil {
 				t.Fatalf("valid group: %v", err)
@@ -470,7 +456,7 @@ func TestSWxGroupedBoundaries(t *testing.T) {
 					inserted := false
 					insert := func() {
 						for i := 0; i < count; i++ {
-							items = append(items, NewAVP(child.Code, swxWireFlags(t, child.Must)&^swxWireFlags(t, rule.MustNot), child.VendorID, swxSampleData(t, child, 0)))
+							items = append(items, NewAVP(child.Code, swxWireFlags(t, child.Must)&^swxWireFlags(t, rule.MustNot), child.VendorID, swxSampleData(t, testDict, child, 0)))
 						}
 						inserted = true
 					}
@@ -536,7 +522,7 @@ func TestSWxScopedMemberFlags(t *testing.T) {
 				}
 				m := swxCommandMessage(t, command, testDict)
 				definition := swxFindAVP(t, rule.Name, testDict)
-				child := NewAVP(definition.Code, swxWireFlags(t, definition.Must)&^swxWireFlags(t, rule.MustNot), definition.VendorID, swxSampleData(t, definition, 0))
+				child := NewAVP(definition.Code, swxWireFlags(t, definition.Must)&^swxWireFlags(t, rule.MustNot), definition.VendorID, swxSampleData(t, testDict, definition, 0))
 				m.AddAVP(child)
 				if err := m.ValidateOutgoing(); err != nil {
 					t.Fatalf("%s permitted %s: %v", command.Section, rule.Name, err)
@@ -564,7 +550,7 @@ func TestSWxSupportedFeaturesFlagScope(t *testing.T) {
 			for _, bit := range []uint8{0, avp.Mbit} {
 				m := swxCommandMessage(t, command, testDict)
 				definition := swxFindAVP(t, rule.Name, testDict)
-				m.AddAVP(NewAVP(definition.Code, swxWireFlags(t, definition.Must)|bit, definition.VendorID, swxSampleData(t, definition, 0)))
+				m.AddAVP(NewAVP(definition.Code, swxWireFlags(t, definition.Must)|bit, definition.VendorID, swxSampleData(t, testDict, definition, 0)))
 				err := m.ValidateOutgoing()
 				if !command.Request && bit != 0 {
 					if err == nil || err.ResultCode != InvalidAVPBits {
