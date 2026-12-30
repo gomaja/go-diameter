@@ -6,7 +6,7 @@ gen_diam:
 test: gen_diam
 	go test ./...
 
-# Every check that gates a change; CI runs only the tests on macOS.
+# Run the full set of local checks.
 check:
 	scripts/check.sh
 

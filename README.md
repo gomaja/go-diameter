@@ -56,7 +56,7 @@ github.com/gomaja/go-sctp@main`.
 - Gates every change on formatting, tests on both supported Go releases with
   SCTP, race tests, vet across architectures, static analysis, vulnerability
   scanning, Windows tests, secret detection and CodeQL, run locally with
-  `make check`; CI runs the tests on macOS.
+  `make check`. CI runs the short test suite in a Linux container.
 
 ## Quick Start
 
@@ -657,7 +657,7 @@ The tests open SCTP sockets, so they run in Docker containers of the official
 `golang` images, each in its own network namespace; the host only needs the
 `sctp` kernel module loaded. The script also needs network access, the tools
 listed at its top and, for the Windows tests, WSL. `SKIP=` skips named checks
-and reports them. CI runs only what cannot run there: the tests on macOS, for
+and reports them. CI runs the short test suite in a Linux container for
 pull requests that change more than documentation.
 
 Between changes, Dependabot alerts and security updates cover new advisories,
