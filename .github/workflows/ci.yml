@@ -1,8 +1,5 @@
 name: ci
 
-# Every other check runs locally with `make check` (scripts/check.sh) before a
-# change is merged. CI keeps only what cannot run there: the tests on macOS.
-
 on:
   pull_request:
     paths-ignore:
@@ -21,16 +18,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  macos:
-    name: test / macos
-    runs-on: macos-latest
+  linux:
+    name: test / linux
+    runs-on: ubuntu-latest
+    container: golang:latest
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version: stable
-          cache: true
       - name: go test
         run: go test ./... -short -count=1

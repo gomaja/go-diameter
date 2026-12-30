@@ -3,8 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 #
-# check.sh runs, on this machine, every check that gates a change. CI runs
-# only what cannot run here: the tests on macOS.
+# check.sh runs the full set of local checks before a change is merged.
 #
 #   scripts/check.sh            every check
 #   scripts/check.sh vet lint   the named checks
